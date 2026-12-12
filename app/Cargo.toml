@@ -1,0 +1,19 @@
+[package]
+name = "apix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apix-core.workspace = true
+apix-http.workspace = true
+apix-format.workspace = true
+rune = { path = "../vendor/rune", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }
+rune-kit = { path = "../vendor/rune-kit" }
+
+[dev-dependencies]
+png = "0.18"

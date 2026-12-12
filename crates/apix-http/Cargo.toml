@@ -1,0 +1,13 @@
+[package]
+name = "apix-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+apix-core.workspace = true
+thiserror.workspace = true

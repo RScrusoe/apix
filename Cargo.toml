@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "app"]
+exclude = ["rune", "vendor"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+version = "0.1.0"
+publish = false
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.dependencies]
+apix-core = { path = "crates/apix-core" }
+apix-curl = { path = "crates/apix-curl" }
+apix-http = { path = "crates/apix-http" }
+apix-format = { path = "crates/apix-format" }
+apix-store = { path = "crates/apix-store" }
+apix-postman = { path = "crates/apix-postman" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
