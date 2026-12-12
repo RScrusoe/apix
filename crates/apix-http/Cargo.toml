@@ -10,4 +10,28 @@ workspace = true
 
 [dependencies]
 apix-core.workspace = true
+brotli = "9.1.5"
+bytes = "1.12.2"
+flate2 = "1.1.11"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+mime_guess = "2.0.5"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+ruzstd = "0.9.1"
 thiserror.workspace = true
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "io-util", "fs", "sync", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+url = "2.5.9"
+
+[dev-dependencies]
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["server-auto", "tokio"] }
+rcgen = "0.14.12"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3.27.0"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

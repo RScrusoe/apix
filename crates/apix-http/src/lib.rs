@@ -1,8 +1,17 @@
-//! Instrumented HTTP engine. API contract is fixed; bodies are stubs until implemented.
+//! Instrumented HTTP engine: hyper + rustls with per-phase timing, manual redirects and decoding.
+
+mod body;
+mod connector;
+mod decode;
+mod engine;
+mod exchange;
+mod pool;
+mod redirect;
+mod timing;
 
 use std::time::Duration;
 
-use apix_core::{Request, Response};
+pub use engine::{Engine, InFlight};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendOptions {
@@ -41,38 +50,4 @@ pub enum SendError {
     File { path: String, message: String },
     #[error("{0}")]
     Other(String),
-}
-
-/// Owns the connection pool and a lazily started runtime; one per app.
-pub struct Engine {}
-
-impl Engine {
-    pub fn new() -> Self {
-        Self {}
-    }
-
-    /// Starts a request off the calling thread. `done` runs exactly once, on a worker thread,
-    /// unless the request was cancelled first (then it runs with `SendError::Cancelled`).
-    pub fn send(
-        &self,
-        request: Request,
-        options: SendOptions,
-        done: impl FnOnce(Result<Response, SendError>) + Send + 'static,
-    ) -> InFlight {
-        let _ = (request, options, done);
-        todo!("apix-http send")
-    }
-}
-
-impl Default for Engine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Handle to a running request; dropping it does not cancel.
-pub struct InFlight {}
-
-impl InFlight {
-    pub fn cancel(&self) {}
 }
