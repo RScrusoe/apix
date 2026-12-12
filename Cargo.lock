@@ -162,6 +162,7 @@ dependencies = [
  "apix-core",
  "apix-format",
  "apix-http",
+ "apix-store",
  "bytes",
  "http-body-util",
  "hyper",
@@ -169,7 +170,11 @@ dependencies = [
  "png",
  "rune",
  "rune-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

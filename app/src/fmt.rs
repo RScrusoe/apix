@@ -17,6 +17,17 @@ pub fn duration(value: Duration) -> String {
     }
 }
 
+/// "just now", "5m ago", "2h ago", "3d ago".
+pub fn ago(now: u64, at: u64) -> String {
+    let secs = now.saturating_sub(at);
+    match secs {
+        0..=44 => "just now".into(),
+        45..=3_599 => format!("{}m ago", (secs / 60).max(1)),
+        3_600..=86_399 => format!("{}h ago", secs / 3_600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
 pub fn bytes(count: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     if count < 1024 {
@@ -76,5 +87,25 @@ mod tests {
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(2048), "2.0 KB");
         assert_eq!(bytes(50 * 1024 * 1024), "50.0 MB");
+    }
+}
+
+#[cfg(test)]
+mod ago_tests {
+    use super::ago;
+
+    #[test]
+    fn relative_ages_step_through_the_units() {
+        assert_eq!(ago(100, 100), "just now");
+        assert_eq!(ago(144, 100), "just now");
+        assert_eq!(ago(100 + 45, 100), "1m ago");
+        assert_eq!(ago(100 + 3 * 60, 100), "3m ago");
+        assert_eq!(ago(100 + 2 * 3_600, 100), "2h ago");
+        assert_eq!(ago(100 + 3 * 86_400, 100), "3d ago");
+        assert_eq!(
+            ago(50, 100),
+            "just now",
+            "a clock behind the entry never underflows"
+        );
     }
 }

@@ -1,0 +1,253 @@
+//! The sidebar's tree: every collection in the workspace folder, built from `apix-store`.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use apix_core::{Collection, Item, Method, Request};
+use apix_store::{PathNode, load_collection, save_collection};
+use rune_kit::TreeModel;
+
+pub const TREE_KEY: &str = "sidebar-tree";
+pub const FIRST_COLLECTION: &str = "Scratch";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Collection,
+    Folder,
+    /// The request as last read or saved, so opening it needs no disk access.
+    Request(Box<Request>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub name: String,
+    pub kind: Kind,
+    /// Directory name of the collection under the workspace root.
+    pub collection: String,
+    /// Path inside the collection, `/`-separated, empty for the collection itself.
+    pub rel: String,
+}
+
+impl Node {
+    pub fn id(&self) -> String {
+        node_id(&self.collection, &self.rel)
+    }
+
+    pub fn is_request(&self) -> bool {
+        matches!(self.kind, Kind::Request(_))
+    }
+
+    pub fn request(&self) -> Option<&Request> {
+        match &self.kind {
+            Kind::Request(request) => Some(request),
+            _ => None,
+        }
+    }
+
+    pub fn method(&self) -> Option<&Method> {
+        self.request().map(|request| &request.method)
+    }
+
+    /// The folder new items go into when this row is selected: a folder or collection itself,
+    /// a request's parent.
+    pub fn container_rel(&self) -> String {
+        match self.kind {
+            Kind::Request(_) => self
+                .rel
+                .rsplit_once('/')
+                .map_or(String::new(), |(parent, _)| parent.to_string()),
+            _ => self.rel.clone(),
+        }
+    }
+}
+
+pub fn node_id(collection: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        collection.to_string()
+    } else {
+        format!("{collection}/{rel}")
+    }
+}
+
+pub fn label(node: &Node) -> &str {
+    &node.name
+}
+
+pub fn new_tree() -> TreeModel<Node> {
+    TreeModel::new().key(TREE_KEY)
+}
+
+/// Reads every collection folder under `root`, creating the root and a first empty
+/// collection when the workspace is new.
+pub fn load(root: &Path) -> io::Result<TreeModel<Node>> {
+    fs::create_dir_all(root)?;
+    let mut dirs = collection_dirs(root)?;
+    if dirs.is_empty() {
+        let first = root.join(FIRST_COLLECTION);
+        save_collection(
+            &first,
+            &Collection {
+                name: FIRST_COLLECTION.into(),
+                items: Vec::new(),
+            },
+        )
+        .map_err(io::Error::other)?;
+        dirs.push(FIRST_COLLECTION.into());
+    }
+    let mut tree = new_tree();
+    for dir_name in dirs {
+        let Ok(loaded) = load_collection(&root.join(&dir_name)) else {
+            continue;
+        };
+        let collection = Node {
+            name: loaded.collection.name.clone(),
+            kind: Kind::Collection,
+            collection: dir_name.clone(),
+            rel: String::new(),
+        };
+        let id = collection.id();
+        tree.insert(None, id.clone(), collection);
+        insert_items(
+            &mut tree,
+            &id,
+            &dir_name,
+            &loaded.collection.items,
+            &loaded.paths,
+        );
+        tree.set_expanded(&id, true);
+    }
+    Ok(tree)
+}
+
+fn collection_dirs(root: &Path) -> io::Result<Vec<String>> {
+    let mut names: Vec<String> = fs::read_dir(root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    Ok(names)
+}
+
+fn insert_items(
+    tree: &mut TreeModel<Node>,
+    parent: &str,
+    collection: &str,
+    items: &[Item],
+    paths: &[PathNode],
+) {
+    for (item, path) in items.iter().zip(paths) {
+        let rel = path.rel_path.to_string_lossy().replace('\\', "/");
+        let (name, kind) = match item {
+            Item::Folder { name, .. } => (name.clone(), Kind::Folder),
+            Item::Request(request) => (
+                request.name.clone(),
+                Kind::Request(Box::new(request.clone())),
+            ),
+        };
+        let node = Node {
+            name,
+            kind,
+            collection: collection.to_string(),
+            rel,
+        };
+        let id = node.id();
+        tree.insert(Some(parent), id.clone(), node);
+        if let Item::Folder { items, .. } = item {
+            insert_items(tree, &id, collection, items, &path.children);
+        }
+    }
+}
+
+pub fn has_requests(tree: &TreeModel<Node>) -> bool {
+    tree.children(None)
+        .any(|root| tree.subtree(root).any(Node::is_request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apix_core::Request;
+    use apix_store::{create_folder, create_request};
+
+    fn named(name: &str, method: Method) -> Request {
+        Request {
+            name: name.into(),
+            method,
+            url: "https://example.com".into(),
+            ..Request::default()
+        }
+    }
+
+    fn ids(tree: &TreeModel<Node>) -> Vec<String> {
+        (0..tree.visible_len())
+            .filter_map(|row| tree.visible_id(row).map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn a_new_workspace_is_created_with_one_empty_scratch_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("collections");
+        let tree = load(&root).unwrap();
+        assert!(root.join("Scratch").is_dir());
+        assert_eq!(ids(&tree), vec!["Scratch"]);
+        assert!(!has_requests(&tree));
+    }
+
+    #[test]
+    fn loading_again_does_not_seed_a_second_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path()).unwrap();
+        let tree = load(dir.path()).unwrap();
+        assert_eq!(ids(&tree), vec!["Scratch"]);
+    }
+
+    #[test]
+    fn collections_folders_and_requests_nest_with_path_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("Scratch");
+        load(dir.path()).unwrap();
+        let folder = create_folder(&scratch, Path::new(""), "Users").unwrap();
+        create_request(&scratch, &folder, &named("List users", Method::Get)).unwrap();
+        create_request(&scratch, Path::new(""), &named("Ping", Method::Post)).unwrap();
+
+        let tree = load(dir.path()).unwrap();
+        assert_eq!(
+            ids(&tree),
+            vec!["Scratch", "Scratch/ping.toml", "Scratch/users",],
+            "folders start collapsed, so their requests are not rows yet"
+        );
+        let ping = tree.get("Scratch/ping.toml").unwrap();
+        assert_eq!(ping.method(), Some(&Method::Post));
+        assert_eq!(
+            tree.get("Scratch/users/list-users.toml").unwrap().name,
+            "List users"
+        );
+        assert!(has_requests(&tree));
+    }
+
+    #[test]
+    fn a_container_is_the_folder_itself_or_a_requests_parent() {
+        let request = Node {
+            name: "r".into(),
+            kind: Kind::Request(Box::default()),
+            collection: "C".into(),
+            rel: "a/b/r.toml".into(),
+        };
+        assert_eq!(request.container_rel(), "a/b");
+        let folder = Node {
+            kind: Kind::Folder,
+            rel: "a/b".into(),
+            ..request.clone()
+        };
+        assert_eq!(folder.container_rel(), "a/b");
+        let top = Node {
+            rel: "r.toml".into(),
+            ..request
+        };
+        assert_eq!(top.container_rel(), "");
+    }
+}

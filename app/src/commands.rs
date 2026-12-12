@@ -20,6 +20,15 @@ pub enum CommandId {
     Find,
     Palette,
     CheatSheet,
+    ToggleSidebar,
+    FocusSidebar,
+    NewRequest,
+    NewFolder,
+    RenameItem,
+    DeleteItem,
+    HistoryPrev,
+    HistoryNext,
+    Preferences,
 }
 
 pub struct Command {
@@ -30,6 +39,8 @@ pub struct Command {
     pub enabled: fn(&State) -> bool,
     /// Overlay toggles stay live while an overlay is open; everything else waits behind it.
     pub works_in_overlay: bool,
+    /// Only while the tree has focus or nothing does, so text fields keep their own chords.
+    pub sidebar_only: bool,
 }
 
 fn always(_: &State) -> bool {
@@ -44,6 +55,22 @@ fn is_sending(s: &State) -> bool {
     s.is_sending()
 }
 
+fn has_workspace(s: &State) -> bool {
+    s.sidebar.loaded && s.sidebar.pane.is_open() && !s.sidebar.tree.is_empty()
+}
+
+fn has_selection(s: &State) -> bool {
+    s.sidebar.cursor().is_some()
+}
+
+fn has_older(s: &State) -> bool {
+    s.history.can_step(true)
+}
+
+fn has_newer(s: &State) -> bool {
+    s.history.can_step(false)
+}
+
 fn has_response(s: &State) -> bool {
     s.reply().is_some()
 }
@@ -55,6 +82,7 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+enter",
         enabled: can_send,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::Cancel,
@@ -62,13 +90,15 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+., escape",
         enabled: is_sending,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::FocusUrl,
         title: "Focus URL",
-        keys: "mod+l",
+        keys: "mod+l, mod+2",
         enabled: always,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::NextMethod,
@@ -76,6 +106,7 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+m",
         enabled: always,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::PrevMethod,
@@ -83,6 +114,7 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+shift+m",
         enabled: always,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::CopyBody,
@@ -90,6 +122,7 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+shift+c",
         enabled: has_response,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::ToggleWrap,
@@ -97,6 +130,7 @@ pub const REGISTRY: &[Command] = &[
         keys: "alt+z",
         enabled: has_response,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::Find,
@@ -104,6 +138,7 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+f",
         enabled: has_response,
         works_in_overlay: false,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::Palette,
@@ -111,6 +146,7 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+k",
         enabled: always,
         works_in_overlay: true,
+        sidebar_only: false,
     },
     Command {
         id: CommandId::CheatSheet,
@@ -118,6 +154,79 @@ pub const REGISTRY: &[Command] = &[
         keys: "mod+/",
         enabled: always,
         works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ToggleSidebar,
+        title: "Toggle sidebar",
+        keys: "mod+b",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::FocusSidebar,
+        title: "Focus sidebar",
+        keys: "mod+1",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::NewRequest,
+        title: "New request",
+        keys: "mod+n",
+        enabled: has_workspace,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::NewFolder,
+        title: "New folder",
+        keys: "mod+shift+n",
+        enabled: has_workspace,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::RenameItem,
+        title: "Rename selected item",
+        keys: "f2",
+        enabled: has_selection,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
+        id: CommandId::DeleteItem,
+        title: "Delete selected item",
+        keys: "mod+backspace",
+        enabled: has_selection,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
+        id: CommandId::HistoryPrev,
+        title: "Older response",
+        keys: "mod+[",
+        enabled: has_older,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::HistoryNext,
+        title: "Newer response",
+        keys: "mod+]",
+        enabled: has_newer,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::Preferences,
+        title: "Preferences",
+        keys: "mod+comma",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
     },
 ];
 
@@ -162,14 +271,34 @@ pub fn chord_labels(id: CommandId) -> Vec<String> {
 /// Runs the command bound to `ev`, if any is enabled. Returns whether the key was consumed.
 pub fn dispatch(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let overlay_open = s.overlay_open();
+    let tree_has_focus = matches!(tx.focused(), None | Some(crate::workspace::TREE_KEY));
     let hit = REGISTRY.iter().find(|command| {
         (!overlay_open || command.works_in_overlay)
+            && (!command.sidebar_only || tree_has_focus)
             && (command.enabled)(s)
             && keybind(command.id).matches_tx(ev, tx)
     });
-    let Some(command) = hit else { return false };
-    effects::dispatch(s, Action::Run(command.id), tx);
-    true
+    if let Some(command) = hit {
+        effects::dispatch(s, Action::Run(command.id), tx);
+        return true;
+    }
+    route_to_sidebar(s, ev, tx)
+}
+
+/// ⌘1 cannot move rune's focus onto the tree, so while nothing else has focus the sidebar
+/// takes the keys itself.
+fn route_to_sidebar(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.sidebar.keys || s.overlay_open() || s.sidebar.rename.is_some() || tx.focused().is_some() {
+        return false;
+    }
+    match s.sidebar.tree.handle_key(ev, crate::workspace::label, tx) {
+        rune_kit::TreeKey::Ignored => false,
+        rune_kit::TreeKey::Handled => true,
+        rune_kit::TreeKey::Open(id) => {
+            effects::dispatch(s, Action::OpenNode(id), tx);
+            true
+        }
+    }
 }
 
 /// Commands whose title contains the query as a subsequence, best match first; registry order
@@ -230,6 +359,15 @@ mod tests {
             CommandId::Find,
             CommandId::Palette,
             CommandId::CheatSheet,
+            CommandId::ToggleSidebar,
+            CommandId::FocusSidebar,
+            CommandId::NewRequest,
+            CommandId::NewFolder,
+            CommandId::RenameItem,
+            CommandId::DeleteItem,
+            CommandId::HistoryPrev,
+            CommandId::HistoryNext,
+            CommandId::Preferences,
         ];
         for id in ids {
             assert_eq!(

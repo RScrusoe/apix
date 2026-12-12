@@ -59,6 +59,11 @@ fn start_send(s: &mut State, id: u64, request: apix_core::Request) {
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     crate::startup::report_first_frame_if_requested();
     let was_sending = s.is_sending();
+    let loading = s.paths.is_some() && !s.sidebar.loaded;
+    if loading && s.sidebar.armed {
+        dispatch(s, Action::LoadWorkspace, tx);
+    }
+    s.sidebar.armed = true;
     dispatch(s, Action::Tick(now), tx);
-    was_sending
+    was_sending || loading
 }

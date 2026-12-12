@@ -8,6 +8,7 @@ use apix_format::Document;
 use apix_http::{Engine, SendError, SendOptions};
 
 /// A finished exchange: the response with its body moved into prepared lines.
+#[derive(Clone)]
 pub struct Reply {
     pub response: Response,
     /// Whether the request used TLS; a reused connection cannot tell us from its timing alone.

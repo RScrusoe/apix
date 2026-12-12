@@ -12,11 +12,16 @@ workspace = true
 apix-core.workspace = true
 apix-http.workspace = true
 apix-format.workspace = true
+apix-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
 rune = { path = "../vendor/rune", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }
 rune-kit = { path = "../vendor/rune-kit" }
 
 [dev-dependencies]
 png = "0.18"
+tempfile = "3"
 bytes = "1.12.2"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["server", "http1"] }

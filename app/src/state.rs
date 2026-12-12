@@ -10,6 +10,10 @@ use rune_kit::Kit;
 
 use crate::commands::{self, CommandId};
 use crate::effects::Runner;
+use crate::history::{self, Entry, History};
+use crate::paths::Paths;
+use crate::prefs::{self, Preferences};
+use crate::sidebar::{self, OpenRequest, PendingSave, Sidebar};
 use crate::theme::Theme;
 use crate::transport::{Cancel, Reply};
 
@@ -56,6 +60,24 @@ pub struct State {
     pub notice: Option<String>,
     pub runner: Option<Runner>,
     pub cancel: Option<Cancel>,
+    /// `None` keeps tests and scenes away from the real disk.
+    pub paths: Option<Paths>,
+    pub prefs: Preferences,
+    pub sidebar: Sidebar,
+    pub open: Option<OpenRequest>,
+    pub autosave: Option<PendingSave>,
+    pub history: History,
+    pub history_menu: bool,
+    pub preferences: bool,
+    pub kept_edit: TextEdit,
+    /// Unix seconds; injectable so relative timestamps are stable in tests and scenes.
+    pub clock: fn() -> u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl Default for State {
@@ -77,6 +99,29 @@ impl Default for State {
             notice: None,
             runner: None,
             cancel: None,
+            paths: None,
+            prefs: Preferences::default(),
+            sidebar: Sidebar::new(prefs::DEFAULT_SIDEBAR_WIDTH),
+            open: None,
+            autosave: None,
+            history: History::default(),
+            history_menu: false,
+            preferences: false,
+            kept_edit: TextEdit::new(""),
+            clock: unix_now,
+        }
+    }
+}
+
+impl State {
+    /// A state wired to a workspace on disk. The tree itself loads after the first frame.
+    pub fn with_paths(paths: Paths) -> Self {
+        let preferences = Preferences::load(&paths.preferences_file());
+        Self {
+            sidebar: Sidebar::new(preferences.sidebar_width),
+            prefs: preferences,
+            paths: Some(paths),
+            ..Self::default()
         }
     }
 }
@@ -96,6 +141,19 @@ pub enum Action {
     PaletteRunSelected,
     PaletteRun(CommandId),
     Dismiss,
+    LoadWorkspace,
+    OpenNode(String),
+    ClickNode(String),
+    RenameCommit,
+    RenameCancel,
+    ConfirmDelete,
+    SidebarWidth(f32),
+    SidebarWidthSettled,
+    SidebarWidthReset,
+    SetKept(u32),
+    HistorySelect(usize),
+    HistoryMenu(bool),
+    TreeKey(String),
 }
 
 pub enum Effect {
@@ -129,7 +187,11 @@ impl State {
     }
 
     pub fn overlay_open(&self) -> bool {
-        self.palette.is_some() || self.cheat_sheet
+        self.palette.is_some()
+            || self.cheat_sheet
+            || self.preferences
+            || self.history_menu
+            || self.sidebar.confirm_delete.is_some()
     }
 
     pub fn palette_matches(&self) -> Vec<&'static commands::Command> {
@@ -140,7 +202,11 @@ impl State {
         Request {
             method: self.method.clone(),
             url: normalize_url(&self.url.text),
-            ..Request::default()
+            ..self
+                .open
+                .as_ref()
+                .map(|o| o.saved.clone())
+                .unwrap_or_default()
         }
     }
 }
@@ -202,8 +268,103 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::Dismiss => {
             s.palette = None;
             s.cheat_sheet = false;
+            s.preferences = false;
+            s.history_menu = false;
+            s.sidebar.confirm_delete = None;
             Vec::new()
         }
+        Action::LoadWorkspace => {
+            sidebar::load_workspace(s);
+            Vec::new()
+        }
+        Action::OpenNode(id) => sidebar::open_node(s, &id),
+        Action::ClickNode(id) => {
+            sidebar::cancel_rename(s);
+            s.sidebar.keys = false;
+            s.sidebar.tree.select(&id);
+            sidebar::open_node(s, &id)
+        }
+        Action::RenameCommit => {
+            sidebar::commit_rename(s);
+            Vec::new()
+        }
+        Action::RenameCancel => {
+            sidebar::cancel_rename(s);
+            Vec::new()
+        }
+        Action::ConfirmDelete => {
+            sidebar::confirm_delete(s);
+            Vec::new()
+        }
+        Action::SidebarWidth(width) => {
+            sidebar::set_width(s, width);
+            Vec::new()
+        }
+        Action::SidebarWidthSettled => {
+            save_sidebar_width(s);
+            Vec::new()
+        }
+        Action::SidebarWidthReset => {
+            s.sidebar.pane.reset_width();
+            save_sidebar_width(s);
+            Vec::new()
+        }
+        Action::SetKept(n) => {
+            set_kept(s, n);
+            Vec::new()
+        }
+        Action::HistorySelect(at) => {
+            s.history_menu = false;
+            show_history(s, at);
+            Vec::new()
+        }
+        Action::HistoryMenu(open) => {
+            s.history_menu = open && !s.history.is_empty();
+            Vec::new()
+        }
+        Action::TreeKey(id) => sidebar::open_node(s, &id),
+    }
+}
+
+fn save_sidebar_width(s: &mut State) {
+    s.prefs.sidebar_width = s.sidebar.pane.width();
+    save_prefs(s);
+}
+
+fn save_prefs(s: &State) {
+    if let Some(paths) = &s.paths {
+        let _ = s.prefs.save(&paths.preferences_file());
+    }
+}
+
+/// Applies a new limit, trimming what is kept in memory and on disk.
+fn set_kept(s: &mut State, n: u32) {
+    let n = n.min(prefs::MAX_KEPT);
+    s.prefs.responses_kept = n;
+    s.history.trim(n as usize);
+    persist_history(s);
+    if let Some(paths) = s.paths.clone() {
+        history::trim_all(&paths.history_root(), n as usize);
+    }
+    save_prefs(s);
+}
+
+fn persist_history(s: &State) {
+    let (Some(paths), Some(open)) = (&s.paths, &s.open) else {
+        return;
+    };
+    let _ = history::save(&paths.history_file(&open.collection, &open.rel), &s.history);
+}
+
+pub fn show_history(s: &mut State, at: usize) {
+    if let Some(entry) = s.history.select(at) {
+        s.outcome = Some(Outcome::Done(Box::new(entry.reply.clone())));
+    }
+}
+
+fn step_history(s: &mut State, older: bool) {
+    if let Some(entry) = s.history.step(older) {
+        s.outcome = Some(Outcome::Done(Box::new(entry.reply.clone())));
     }
 }
 
@@ -221,6 +382,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         CommandId::Send => send(s),
         CommandId::Cancel => cancel(s),
         CommandId::FocusUrl => {
+            s.sidebar.keys = false;
             let end = s.url.text.len();
             s.url.set_selection(0, end);
             s.url.focused = true;
@@ -259,6 +421,46 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             s.cheat_sheet = !s.cheat_sheet;
             Vec::new()
         }
+        CommandId::ToggleSidebar => {
+            sidebar::toggle(s);
+            Vec::new()
+        }
+        CommandId::FocusSidebar => {
+            sidebar::focus(s);
+            Vec::new()
+        }
+        CommandId::NewRequest => {
+            sidebar::new_request(s);
+            Vec::new()
+        }
+        CommandId::NewFolder => {
+            sidebar::new_folder(s);
+            Vec::new()
+        }
+        CommandId::RenameItem => {
+            sidebar::begin_rename(s);
+            Vec::new()
+        }
+        CommandId::DeleteItem => {
+            sidebar::begin_delete(s);
+            Vec::new()
+        }
+        CommandId::HistoryPrev => {
+            step_history(s, true);
+            Vec::new()
+        }
+        CommandId::HistoryNext => {
+            step_history(s, false);
+            Vec::new()
+        }
+        CommandId::Preferences => {
+            s.palette = None;
+            s.cheat_sheet = false;
+            s.url.focused = false;
+            s.kept_edit = TextEdit::new(s.prefs.responses_kept.to_string());
+            s.preferences = !s.preferences;
+            Vec::new()
+        }
     }
 }
 
@@ -288,7 +490,7 @@ fn send(s: &mut State) -> Vec<Effect> {
     ]
 }
 
-fn cancel(s: &mut State) -> Vec<Effect> {
+pub fn cancel(s: &mut State) -> Vec<Effect> {
     if !s.is_sending() {
         return Vec::new();
     }
@@ -305,24 +507,45 @@ fn complete(s: &mut State, id: u64, result: Result<Reply, SendError>) -> Vec<Eff
     s.flight = Flight::Idle;
     s.cancel = None;
     s.outcome = Some(match result {
-        Ok(reply) => Outcome::Done(Box::new(reply)),
-        Err(error) => Outcome::Failed(error),
+        Ok(reply) => {
+            remember(s, &reply);
+            Outcome::Done(Box::new(reply))
+        }
+        Err(error) => {
+            s.history.clear_view();
+            Outcome::Failed(error)
+        }
     });
     Vec::new()
 }
 
+fn remember(s: &mut State, reply: &Reply) {
+    if s.open.is_none() || s.prefs.responses_kept == 0 {
+        return;
+    }
+    let entry = Entry {
+        at: (s.clock)(),
+        reply: reply.clone(),
+        truncated: false,
+    };
+    s.history.push(entry, s.prefs.responses_kept as usize);
+    persist_history(s);
+}
+
 fn tick(s: &mut State, now: f64) -> Vec<Effect> {
+    let mut effects = sidebar::autosave_tick(s, now);
     let Flight::Sending {
         clock_start,
         elapsed,
         ..
     } = &mut s.flight
     else {
-        return Vec::new();
+        return effects;
     };
     let start = *clock_start.get_or_insert(now);
     *elapsed = (now - start).max(0.0);
-    vec![Effect::WakeAfter(TICK)]
+    effects.push(Effect::WakeAfter(TICK));
+    effects
 }
 
 #[cfg(test)]
@@ -579,5 +802,151 @@ mod tests {
         apply(&mut s, Action::Run(CommandId::CheatSheet));
         apply(&mut s, Action::Dismiss);
         assert!(!s.overlay_open());
+    }
+
+    /// A workspace with Scratch/ping.toml open, ready to send.
+    fn with_open_request() -> (tempfile::TempDir, State) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = Paths::under(dir.path());
+        let scratch = paths.collection_dir("Scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        apix_store::create_request(
+            &scratch,
+            std::path::Path::new(""),
+            &apix_core::Request {
+                name: "ping".into(),
+                url: "http://a.test".into(),
+                ..apix_core::Request::default()
+            },
+        )
+        .unwrap();
+        let mut s = State::with_paths(paths);
+        sidebar::load_workspace(&mut s);
+        s.sidebar.tree.set_expanded("Scratch", true);
+        sidebar::open_node(&mut s, "Scratch/ping.toml");
+        (dir, s)
+    }
+
+    fn send_and_complete(s: &mut State, body: &str) {
+        apply(s, Action::Run(CommandId::Send));
+        let id = sending(s);
+        apply(
+            s,
+            Action::Completed {
+                id,
+                result: Ok(reply(body)),
+            },
+        );
+    }
+
+    fn history_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        Paths::under(dir.path()).history_file("Scratch", "ping.toml")
+    }
+
+    #[test]
+    fn completed_sends_of_an_open_request_enter_history_and_persist() {
+        let (dir, mut s) = with_open_request();
+        send_and_complete(&mut s, "one");
+        send_and_complete(&mut s, "two");
+        assert_eq!(s.history.len(), 2);
+        assert_eq!(s.history.viewing(), Some(0));
+        assert_eq!(history::load(&history_file(&dir)).len(), 2);
+    }
+
+    #[test]
+    fn a_request_not_from_the_sidebar_leaves_no_history() {
+        let mut s = typed("http://a.test");
+        send_and_complete(&mut s, "x");
+        assert!(s.history.is_empty());
+    }
+
+    #[test]
+    fn history_keeps_only_the_configured_count() {
+        let (_dir, mut s) = with_open_request();
+        apply(&mut s, Action::SetKept(2));
+        for body in ["a", "b", "c"] {
+            send_and_complete(&mut s, body);
+        }
+        assert_eq!(s.history.len(), 2);
+    }
+
+    #[test]
+    fn keeping_zero_responses_records_nothing() {
+        let (dir, mut s) = with_open_request();
+        apply(&mut s, Action::SetKept(0));
+        send_and_complete(&mut s, "a");
+        assert!(s.history.is_empty());
+        assert!(!history_file(&dir).exists());
+    }
+
+    #[test]
+    fn stepping_back_and_forward_shows_older_and_newer_responses() {
+        let (_dir, mut s) = with_open_request();
+        for body in ["one", "two", "three"] {
+            send_and_complete(&mut s, body);
+        }
+        let shown = |s: &State| s.reply().unwrap().lines.text().to_string();
+        assert_eq!(shown(&s), "three");
+        apply(&mut s, Action::Run(CommandId::HistoryPrev));
+        assert_eq!(s.history.viewing(), Some(1));
+        assert_eq!(shown(&s), "two");
+        apply(&mut s, Action::Run(CommandId::HistoryPrev));
+        assert_eq!(s.history.viewing(), Some(2));
+        apply(&mut s, Action::Run(CommandId::HistoryPrev));
+        assert_eq!(s.history.viewing(), Some(2), "stops at the oldest");
+        apply(&mut s, Action::Run(CommandId::HistoryNext));
+        apply(&mut s, Action::Run(CommandId::HistoryNext));
+        assert_eq!(s.history.viewing(), Some(0));
+        assert_eq!(shown(&s), "three");
+        apply(&mut s, Action::HistorySelect(2));
+        assert_eq!(s.history.viewing(), Some(2));
+    }
+
+    #[test]
+    fn lowering_the_kept_count_trims_memory_and_every_history_on_disk() {
+        let (dir, mut s) = with_open_request();
+        for body in ["a", "b", "c", "d"] {
+            send_and_complete(&mut s, body);
+        }
+        let other = Paths::under(dir.path()).history_file("Scratch", "other.toml");
+        let mut elsewhere = History::default();
+        for at in 1..=4 {
+            elsewhere.push(
+                Entry {
+                    at,
+                    reply: reply("x"),
+                    truncated: false,
+                },
+                5,
+            );
+        }
+        history::save(&other, &elsewhere).unwrap();
+
+        apply(&mut s, Action::SetKept(2));
+        assert_eq!(s.history.len(), 2);
+        assert_eq!(history::load(&history_file(&dir)).len(), 2);
+        assert_eq!(history::load(&other).len(), 2);
+    }
+
+    #[test]
+    fn the_kept_count_clamps_and_survives_a_restart() {
+        let (dir, mut s) = with_open_request();
+        apply(&mut s, Action::SetKept(500));
+        assert_eq!(s.prefs.responses_kept, prefs::MAX_KEPT);
+        apply(&mut s, Action::SetKept(7));
+        let again = State::with_paths(Paths::under(dir.path()));
+        assert_eq!(again.prefs.responses_kept, 7);
+    }
+
+    #[test]
+    fn the_preferences_command_toggles_the_sheet_and_dismiss_closes_it() {
+        let mut s = State::default();
+        apply(&mut s, Action::Run(CommandId::Preferences));
+        assert!(s.preferences && s.overlay_open());
+        apply(&mut s, Action::Run(CommandId::Preferences));
+        assert!(!s.preferences);
+        apply(&mut s, Action::Run(CommandId::Preferences));
+        apply(&mut s, Action::Dismiss);
+        assert!(!s.preferences);
     }
 }

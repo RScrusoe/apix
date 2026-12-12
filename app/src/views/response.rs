@@ -7,7 +7,7 @@ use crate::state::{Action, Outcome, State, Tab};
 use crate::theme::{font, radius, space};
 use crate::transport::Reply;
 
-use super::{body_viewer, empty, error, hairline, headers, timing};
+use super::{body_viewer, empty, error, hairline, headers, history, timing};
 
 pub fn view(s: &State) -> El {
     let content = match (&s.outcome, s.is_sending()) {
@@ -61,7 +61,9 @@ fn success(s: &State, reply: &Reply) -> El {
                 .key("size")
                 .font(font::NUMERIC)
                 .color(t.text_muted),
-        );
+        )
+        .child(el().grow(1.0))
+        .child(history::strip(s));
 
     let header = col()
         .gap(space::MD)

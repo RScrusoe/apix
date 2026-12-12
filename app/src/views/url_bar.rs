@@ -1,6 +1,6 @@
 //! Method pill, URL field and the Send / Cancel button.
 
-use rune::{El, KeyEvent, Tx, row, text, text_input};
+use rune::{El, KeyEvent, Tx, icon, row, text, text_input};
 use rune_kit::Spinner;
 
 use crate::commands::{self, CommandId};
@@ -21,9 +21,33 @@ pub fn view(s: &State, clearance: Clearance) -> El {
         .pr(clearance.trailing)
         .center_y()
         .window_drag()
+        .child(sidebar_toggle(s))
         .child(method_pill(s))
         .child(url_field(s))
         .child(send_button(s))
+}
+
+fn sidebar_toggle(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("sidebar-toggle")
+        .role("button")
+        .label("Toggle sidebar")
+        .help("Toggle sidebar (⌘B)")
+        .size(32.0, 32.0)
+        .center()
+        .radius(radius::MD)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, t.focus_ring)
+        .child(
+            icon(&rune_kit::shell::SIDEBAR, 18.0).color(if s.sidebar.pane.is_open() {
+                t.text
+            } else {
+                t.text_muted
+            }),
+        )
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::ToggleSidebar), tx))
 }
 
 fn method_pill(s: &State) -> El {

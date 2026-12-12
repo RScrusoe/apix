@@ -1,12 +1,17 @@
 mod commands;
 mod effects;
 mod fmt;
+mod history;
+mod paths;
+mod prefs;
 mod scenes;
+mod sidebar;
 mod startup;
 mod state;
 mod theme;
 mod transport;
 mod views;
+mod workspace;
 
 #[cfg(test)]
 mod e2e;
@@ -31,6 +36,12 @@ fn main() {
             ("empty", scenes::empty),
             ("success", scenes::success),
             ("error", scenes::error),
+            ("sidebar", scenes::sidebar),
+            ("sidebar-collapsed", scenes::sidebar_collapsed),
+            ("sidebar-empty", scenes::sidebar_empty),
+            ("history-menu", scenes::history_menu),
+            ("preferences", scenes::preferences),
+            ("confirm-delete", scenes::confirm_delete),
         ],
         poll: Some(effects::poll),
         on_key: Some(on_key),
@@ -44,7 +55,7 @@ fn main() {
     let transport = Arc::new(HttpTransport::default());
     app.init(move || State {
         runner: Some(Runner { transport, deliver }),
-        ..State::default()
+        ..paths::Paths::system().map_or_else(State::default, State::with_paths)
     })
     .run();
 }

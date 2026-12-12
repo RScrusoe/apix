@@ -39,6 +39,7 @@ pub mod font {
         .lh(20.0)
         .family(Family::SystemMono);
     pub const NUMERIC: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).features("'tnum' 1");
+    pub const TAG: TextStyle = TextStyle::new(9.5, 700.0).lh(12.0).tracking(0.4);
     pub const KEYCAP: TextStyle = TextStyle::new(11.5, 500.0).lh(16.0).features("'tnum' 1");
 
     /// Advance of one monospace glyph in points, for sizing horizontal scroll extents.

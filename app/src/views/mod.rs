@@ -2,11 +2,15 @@
 
 mod body_viewer;
 mod cheat_sheet;
+mod confirm_delete;
 mod empty;
 mod error;
 mod headers;
+mod history;
 mod palette;
+mod preferences;
 mod response;
+mod sidebar;
 mod timing;
 mod url_bar;
 
@@ -18,12 +22,29 @@ use crate::theme::{Theme, font, radius, space};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = &s.theme;
-    let base = col()
-        .key("app")
-        .fill(t.bg)
-        .child(url_bar::view(s, window_controls_clearance(cx)))
+    let clearance = window_controls_clearance(cx);
+    let sidebar_open = s.sidebar.pane.is_open();
+    let main_clearance = Clearance {
+        leading: if sidebar_open {
+            space::LG
+        } else {
+            clearance.leading
+        },
+        trailing: clearance.trailing,
+    };
+    let main = col()
+        .key("main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(url_bar::view(s, main_clearance))
         .child(hairline(t))
         .child(response::view(s));
+    let base = row()
+        .key("app")
+        .fill(t.bg)
+        .child(sidebar::view(s, clearance))
+        .child(main);
 
     let mut layers = Vec::new();
     if s.palette.is_some() {
@@ -31,6 +52,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.cheat_sheet {
         layers.extend(cheat_sheet::view(s));
+    }
+    if s.preferences {
+        layers.extend(preferences::view(s));
+    }
+    if s.sidebar.confirm_delete.is_some() {
+        layers.extend(confirm_delete::view(s));
+    }
+    if s.history_menu {
+        layers.extend(history::menu(s));
     }
     el().key("root")
         .w_full()
@@ -40,7 +70,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// Space the window's own controls take at each end of the titlebar band. Whichever pane sits
-/// left-most (the top bar now, a sidebar later) pads its leading edge by `leading`.
+/// left-most (the sidebar when open, else the top bar) pads its leading edge by `leading`.
 #[derive(Clone, Copy)]
 pub(crate) struct Clearance {
     pub leading: f32,
