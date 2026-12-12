@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Auth;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Method {
+    #[default]
     Get,
     Post,
     Put,
@@ -52,12 +53,6 @@ impl Method {
             Method::Options => "OPTIONS",
             Method::Other(name) => name,
         }
-    }
-}
-
-impl Default for Method {
-    fn default() -> Self {
-        Method::Get
     }
 }
 

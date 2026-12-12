@@ -1,0 +1,65 @@
+{
+  "variables": [],
+  "info": {
+    "name": "Legacy API",
+    "_postman_id": "aaaa-bbbb",
+    "description": "v2.0 collection",
+    "schema": "https://schema.getpostman.com/json/collection/v2.0.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": { "token": "legacy-token" }
+  },
+  "item": [
+    {
+      "name": "Users",
+      "description": "folder",
+      "item": [
+        {
+          "name": "Get user",
+          "request": {
+            "url": "https://legacy.test/users/:id",
+            "method": "GET",
+            "header": "Accept: application/json\nX-Trace: 1",
+            "body": { "mode": "raw", "raw": "" },
+            "description": "ignored"
+          },
+          "response": []
+        },
+        {
+          "name": "Basic user",
+          "request": {
+            "url": { "raw": "https://legacy.test/basic", "protocol": "https", "host": ["legacy", "test"], "path": ["basic"] },
+            "method": "POST",
+            "auth": { "type": "basic", "basic": { "username": "u", "password": "p" } },
+            "header": [{ "key": "Content-Type", "value": "application/json", "description": "x" }],
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [{ "key": "a", "value": "1", "type": "text" }]
+            }
+          }
+        },
+        {
+          "name": "Digest user",
+          "request": {
+            "url": "https://legacy.test/digest",
+            "method": "GET",
+            "auth": { "type": "digest", "digest": { "username": "u" } }
+          }
+        }
+      ]
+    },
+    {
+      "name": "String request",
+      "request": "https://legacy.test/plain"
+    },
+    {
+      "name": "Query key",
+      "request": {
+        "url": "https://legacy.test/q",
+        "method": "GET",
+        "auth": { "type": "apikey", "apikey": { "key": "token", "value": "{{k}}", "in": "query" } }
+      }
+    }
+  ]
+}

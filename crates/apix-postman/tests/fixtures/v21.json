@@ -1,0 +1,271 @@
+{
+  "info": {
+    "_postman_id": "11111111-2222-3333-4444-555555555555",
+    "name": "Acme Shop API",
+    "description": "ignored description",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+  },
+  "event": [
+    { "listen": "prerequest", "script": { "type": "text/javascript", "exec": ["console.log('hi')"] } }
+  ],
+  "variable": [
+    { "key": "baseUrl", "value": "https://api.acme.test" },
+    { "key": "token", "value": "abc123", "type": "string" },
+    { "key": "retries", "value": 3 }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/health"
+      }
+    },
+    {
+      "name": "Catalog",
+      "item": [
+        {
+          "name": "List products",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json" },
+              { "key": "X-Debug", "value": "1", "disabled": true }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/products?page=1&limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["products"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "20" },
+                { "key": "sort", "value": "name", "disabled": true }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get product",
+          "request": {
+            "method": "GET",
+            "url": {
+              "protocol": "https",
+              "host": ["api", "acme", "test"],
+              "port": "8443",
+              "path": ["products", ":id", { "type": "string", "value": "details" }],
+              "query": [{ "key": "expand", "value": "reviews" }, { "key": "flag", "value": null }],
+              "variable": [{ "key": "id", "value": "42" }]
+            }
+          }
+        },
+        {
+          "name": "Create product",
+          "event": [{ "listen": "test", "script": { "exec": ["pm.test('ok')"] } }],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Widget\",\n  \"price\": 9.99\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/products"
+          }
+        },
+        {
+          "name": "Import XML",
+          "request": {
+            "method": "POST",
+            "body": { "mode": "raw", "raw": "<a/>", "options": { "raw": { "language": "xml" } } },
+            "url": "{{baseUrl}}/import"
+          }
+        },
+        {
+          "name": "Raw HTML",
+          "request": {
+            "method": "PUT",
+            "body": { "mode": "raw", "raw": "<p>x</p>", "options": { "raw": { "language": "html" } } },
+            "url": "{{baseUrl}}/page"
+          }
+        },
+        {
+          "name": "Raw JS",
+          "request": {
+            "method": "PUT",
+            "body": { "mode": "raw", "raw": "var a = 1;", "options": { "raw": { "language": "javascript" } } },
+            "url": "{{baseUrl}}/script"
+          }
+        },
+        {
+          "name": "Raw text",
+          "request": {
+            "method": "PATCH",
+            "body": { "mode": "raw", "raw": "plain words" },
+            "url": "{{baseUrl}}/note"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Admin",
+      "auth": {
+        "type": "basic",
+        "basic": [
+          { "key": "username", "value": "admin", "type": "string" },
+          { "key": "password", "value": "{{adminPassword}}", "type": "string" }
+        ]
+      },
+      "item": [
+        {
+          "name": "Inherits folder basic",
+          "request": { "method": "GET", "auth": null, "url": "{{baseUrl}}/admin/users" }
+        },
+        {
+          "name": "Missing auth also inherits",
+          "request": { "method": "GET", "url": "{{baseUrl}}/admin/roles" }
+        },
+        {
+          "name": "Opts out",
+          "request": { "method": "GET", "auth": { "type": "noauth" }, "url": "{{baseUrl}}/admin/open" }
+        },
+        {
+          "name": "Header API key",
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "apikey",
+              "apikey": [
+                { "key": "key", "value": "X-Api-Key" },
+                { "key": "value", "value": "k-1" },
+                { "key": "in", "value": "header" }
+              ]
+            },
+            "url": "{{baseUrl}}/admin/keyed"
+          }
+        },
+        {
+          "name": "Query API key",
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "apikey",
+              "apikey": [
+                { "key": "key", "value": "api_key" },
+                { "key": "value", "value": "k-2" },
+                { "key": "in", "value": "query" }
+              ]
+            },
+            "url": "{{baseUrl}}/admin/keyed-query"
+          }
+        },
+        {
+          "name": "Deeper",
+          "item": [
+            {
+              "name": "Deep inherits basic",
+              "request": { "method": "DELETE", "url": "{{baseUrl}}/admin/deep" }
+            },
+            {
+              "name": "Own bearer",
+              "request": {
+                "method": "GET",
+                "auth": { "type": "bearer", "bearer": [{ "key": "token", "value": "own" }] },
+                "url": "{{baseUrl}}/admin/deep/own"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Public",
+      "auth": { "type": "noauth" },
+      "item": [
+        {
+          "name": "Open endpoint",
+          "request": { "method": "GET", "url": "{{baseUrl}}/public" }
+        },
+        {
+          "name": "OAuth endpoint",
+          "request": {
+            "method": "GET",
+            "auth": { "type": "oauth2", "oauth2": [{ "key": "accessToken", "value": "x" }] },
+            "url": "{{baseUrl}}/oauth"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Bodies",
+      "item": [
+        {
+          "name": "Login form",
+          "request": {
+            "method": "POST",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                { "key": "user", "value": "me" },
+                { "key": "pass", "value": "{{pw}}" },
+                { "key": "remember", "value": "1", "disabled": true }
+              ]
+            },
+            "url": "{{baseUrl}}/login"
+          }
+        },
+        {
+          "name": "Upload",
+          "request": {
+            "method": "POST",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "title", "value": "Cat", "type": "text" },
+                { "key": "image", "type": "file", "src": "/tmp/cat.png", "contentType": "image/png" },
+                { "key": "extra", "type": "file", "src": ["/tmp/a.bin", "/tmp/b.bin"] },
+                { "key": "draft", "value": "yes", "type": "text", "disabled": true },
+                { "key": "empty", "type": "file", "src": null }
+              ]
+            },
+            "url": "{{baseUrl}}/upload"
+          }
+        },
+        {
+          "name": "Binary upload",
+          "request": {
+            "method": "PUT",
+            "body": { "mode": "file", "file": { "src": "/tmp/blob.bin" } },
+            "url": "{{baseUrl}}/blob"
+          }
+        },
+        {
+          "name": "GraphQL",
+          "request": {
+            "method": "POST",
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "query($id: ID!) {\n  product(id: $id) { name }\n}",
+                "variables": "{\"id\": \"42\"}"
+              }
+            },
+            "url": "{{baseUrl}}/graphql"
+          }
+        },
+        {
+          "name": "GraphQL bad vars",
+          "request": {
+            "method": "POST",
+            "body": { "mode": "graphql", "graphql": { "query": "{ a }", "variables": "not json" } },
+            "url": "{{baseUrl}}/graphql"
+          }
+        }
+      ]
+    }
+  ]
+}
