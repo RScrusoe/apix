@@ -7,12 +7,12 @@ use apix_core::{Request, Response};
 use apix_format::Document;
 use apix_http::{Engine, SendError, SendOptions};
 
-use crate::lines::Lines;
-
 /// A finished exchange: the response with its body moved into prepared lines.
 pub struct Reply {
     pub response: Response,
-    pub lines: Arc<dyn Lines>,
+    /// Whether the request used TLS; a reused connection cannot tell us from its timing alone.
+    pub secure: bool,
+    pub lines: Arc<Document>,
 }
 
 pub type Done = Box<dyn FnOnce(Result<Reply, SendError>) + Send>;
@@ -30,22 +30,28 @@ pub struct HttpTransport {
 
 impl Transport for HttpTransport {
     fn send(&self, request: Request, done: Done) -> Cancel {
+        let secure = request
+            .url
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("https:");
         let in_flight = self
             .engine
             .send(request, SendOptions::default(), move |result| {
-                done(result.map(prepare_reply));
+                done(result.map(|response| prepare_reply(response, secure)));
             });
         Box::new(move || in_flight.cancel())
     }
 }
 
 /// Runs on the engine's worker so the UI thread never touches body bytes.
-fn prepare_reply(mut response: Response) -> Reply {
+fn prepare_reply(mut response: Response, secure: bool) -> Reply {
     let body = std::mem::take(&mut response.body);
     let content_type = response.content_type().map(str::to_owned);
     let document = Document::prepare(content_type.as_deref(), &body);
     Reply {
         response,
+        secure,
         lines: Arc::new(document),
     }
 }

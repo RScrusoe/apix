@@ -1,8 +1,8 @@
 mod commands;
 mod effects;
 mod fmt;
-mod lines;
 mod scenes;
+mod startup;
 mod state;
 mod theme;
 mod transport;
@@ -12,16 +12,19 @@ mod views;
 mod e2e;
 #[cfg(test)]
 mod fake_transport;
+#[cfg(test)]
+mod test_server;
 
 use std::sync::Arc;
 
-use rune::{App, AppSpec};
+use rune::{App, AppSpec, Titlebar};
 
 use crate::effects::{Job, Runner};
 use crate::state::State;
 use crate::transport::HttpTransport;
 
 fn main() {
+    startup::mark_process_start();
     rune::prewarm_gpu();
     let app = App::new(AppSpec {
         scenes: &[
@@ -33,7 +36,8 @@ fn main() {
         on_key: Some(on_key),
         min_size: Some((900.0, 560.0)),
         ..AppSpec::new("apix", (1280.0, 820.0), State::default, views::view)
-    });
+    })
+    .titlebar(Titlebar::new(theme::space::TITLEBAR));
     let handle = app.handle();
     let deliver: effects::Deliver =
         Arc::new(move |job: Job| handle.update(move |s, tx| job(s, tx)));

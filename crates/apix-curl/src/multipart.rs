@@ -15,18 +15,29 @@ pub fn parse_field(raw: &str, interpret_special: bool, notes: &mut Vec<String>) 
         notes.push(format!("form field `{raw}` has no `=` and was ignored"));
         return None;
     };
-    let part = |value| Some(Part { name: name.to_string(), value, enabled: true });
+    let part = |value| {
+        Some(Part {
+            name: name.to_string(),
+            value,
+            enabled: true,
+        })
+    };
     if !interpret_special {
         return part(PartValue::Text(rest.to_string()));
     }
     if rest.starts_with('<') {
-        notes.push(format!("form field `{name}` reads its content from a file and was ignored"));
+        notes.push(format!(
+            "form field `{name}` reads its content from a file and was ignored"
+        ));
         return None;
     }
     let is_file = rest.starts_with('@');
     let (content, params) = split_content_and_params(rest.strip_prefix('@').unwrap_or(rest));
     let param = |key: &str| {
-        params.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| value.clone())
+        params
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.clone())
     };
     if is_file {
         return part(PartValue::File {
@@ -46,13 +57,25 @@ pub fn parse_field(raw: &str, interpret_special: bool, notes: &mut Vec<String>) 
 pub fn export_field(part: &Part) -> String {
     match &part.value {
         PartValue::Text(text) => {
-            let needs_literal_mode = text.starts_with(['@', '<', '"'])
-                || find_param_start(text) < text.len();
-            let flag = if needs_literal_mode { "--form-string" } else { "-F" };
+            let needs_literal_mode =
+                text.starts_with(['@', '<', '"']) || find_param_start(text) < text.len();
+            let flag = if needs_literal_mode {
+                "--form-string"
+            } else {
+                "-F"
+            };
             format!("{flag} {}", shell_quote(&format!("{}={text}", part.name)))
         }
-        PartValue::File { path, filename, content_type } => {
-            let mut spec = format!("{}=@{}", part.name, quote_if_needed(&path.to_string_lossy()));
+        PartValue::File {
+            path,
+            filename,
+            content_type,
+        } => {
+            let mut spec = format!(
+                "{}=@{}",
+                part.name,
+                quote_if_needed(&path.to_string_lossy())
+            );
             if let Some(content_type) = content_type {
                 spec.push_str(&format!(";type={}", quote_if_needed(content_type)));
             }
@@ -76,7 +99,9 @@ fn find_param_start(text: &str) -> usize {
     text.match_indices(';')
         .find(|(index, _)| {
             let after = text[index + 1..].to_ascii_lowercase();
-            PARAM_KEYS.iter().any(|key| after.starts_with(&format!("{key}=")))
+            PARAM_KEYS
+                .iter()
+                .any(|key| after.starts_with(&format!("{key}=")))
         })
         .map_or(text.len(), |(index, _)| index)
 }
@@ -92,7 +117,11 @@ fn split_content_and_params(text: &str) -> (String, Vec<(String, String)>) {
         .into_iter()
         .filter_map(|segment| {
             let (key, value) = segment.split_once('=')?;
-            let value = if value.starts_with('"') { read_quoted(value).0 } else { value.to_string() };
+            let value = if value.starts_with('"') {
+                read_quoted(value).0
+            } else {
+                value.to_string()
+            };
             Some((key.trim().to_string(), value))
         })
         .collect();
@@ -137,7 +166,10 @@ fn split_outside_quotes(text: &str, separator: char) -> Vec<String> {
             last.push(ch);
         }
     }
-    segments.into_iter().filter(|segment| !segment.is_empty()).collect()
+    segments
+        .into_iter()
+        .filter(|segment| !segment.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -165,7 +197,10 @@ mod tests {
     fn file_field_with_type_and_filename() {
         let part = parse("up=@/tmp/a.png;type=image/png;filename=x.png").unwrap();
         assert_eq!(part.name, "up");
-        assert_eq!(part.value, file("/tmp/a.png", Some("x.png"), Some("image/png")));
+        assert_eq!(
+            part.value,
+            file("/tmp/a.png", Some("x.png"), Some("image/png"))
+        );
     }
 
     #[test]
@@ -177,12 +212,18 @@ mod tests {
     #[test]
     fn semicolon_without_known_param_stays_in_content() {
         assert_eq!(parse("a=x;y").unwrap().value, PartValue::Text("x;y".into()));
-        assert_eq!(parse("f=@/tmp/a;b").unwrap().value, file("/tmp/a;b", None, None));
+        assert_eq!(
+            parse("f=@/tmp/a;b").unwrap().value,
+            file("/tmp/a;b", None, None)
+        );
     }
 
     #[test]
     fn quoted_text_value_is_unquoted() {
-        assert_eq!(parse(r#"a="x;y""#).unwrap().value, PartValue::Text("x;y".into()));
+        assert_eq!(
+            parse(r#"a="x;y""#).unwrap().value,
+            PartValue::Text("x;y".into())
+        );
     }
 
     #[test]
@@ -210,10 +251,26 @@ mod tests {
     #[test]
     fn export_round_trips_through_parse() {
         let parts = [
-            Part { name: "a".into(), value: PartValue::Text("plain".into()), enabled: true },
-            Part { name: "b".into(), value: PartValue::Text("@looks;type=like-file".into()), enabled: true },
-            Part { name: "c".into(), value: file("/p/a;b.txt", Some("n\"q.txt"), Some("text/plain")), enabled: true },
-            Part { name: "d".into(), value: file("/p/plain", None, None), enabled: true },
+            Part {
+                name: "a".into(),
+                value: PartValue::Text("plain".into()),
+                enabled: true,
+            },
+            Part {
+                name: "b".into(),
+                value: PartValue::Text("@looks;type=like-file".into()),
+                enabled: true,
+            },
+            Part {
+                name: "c".into(),
+                value: file("/p/a;b.txt", Some("n\"q.txt"), Some("text/plain")),
+                enabled: true,
+            },
+            Part {
+                name: "d".into(),
+                value: file("/p/plain", None, None),
+                enabled: true,
+            },
         ];
         for part in parts {
             let exported = export_field(&part);
@@ -225,7 +282,11 @@ mod tests {
 
     #[test]
     fn export_picks_form_string_only_when_needed() {
-        let text = |value: &str| Part { name: "n".into(), value: PartValue::Text(value.into()), enabled: true };
+        let text = |value: &str| Part {
+            name: "n".into(),
+            value: PartValue::Text(value.into()),
+            enabled: true,
+        };
         assert_eq!(export_field(&text("v")), "-F 'n=v'");
         assert_eq!(export_field(&text("@v")), "--form-string 'n=@v'");
     }

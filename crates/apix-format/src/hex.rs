@@ -15,7 +15,12 @@ pub(crate) fn dump(bytes: &[u8]) -> String {
         write_row(&mut out, row * BYTES_PER_ROW, chunk);
     }
     if bytes.len() > shown.len() {
-        let _ = write!(out, "-- {} bytes total, first {} shown --", bytes.len(), shown.len());
+        let _ = write!(
+            out,
+            "-- {} bytes total, first {} shown --",
+            bytes.len(),
+            shown.len()
+        );
     } else {
         let _ = write!(out, "-- {} bytes total --", bytes.len());
     }
@@ -36,11 +41,21 @@ fn write_row(out: &mut String, offset: usize, chunk: &[u8]) {
         }
     }
     out.push_str("  |");
-    out.extend(chunk.iter().map(|&byte| if (0x20..0x7F).contains(&byte) { byte as char } else { '.' }));
+    out.extend(chunk.iter().map(|&byte| {
+        if (0x20..0x7F).contains(&byte) {
+            byte as char
+        } else {
+            '.'
+        }
+    }));
     out.push_str("|\n");
 }
 
-pub(crate) fn highlight_line(line: &str, is_summary: bool, emit: &mut impl FnMut(Range<usize>, Token)) {
+pub(crate) fn highlight_line(
+    line: &str,
+    is_summary: bool,
+    emit: &mut impl FnMut(Range<usize>, Token),
+) {
     if is_summary {
         emit(0..line.len(), Token::Comment);
         return;
@@ -78,7 +93,9 @@ mod tests {
         let dump = dump(&bytes);
         let lines: Vec<&str> = dump.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("00000000  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  |"));
+        assert!(
+            lines[0].starts_with("00000000  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  |")
+        );
         assert!(lines[1].starts_with("00000010  10 11 12 13 "));
     }
 
@@ -92,7 +109,11 @@ mod tests {
         let bytes = vec![7u8; MAX_DUMPED_BYTES + 100];
         let dump = dump(&bytes);
         assert_eq!(dump.lines().count(), MAX_DUMPED_BYTES / 16 + 1);
-        assert!(dump.ends_with(&format!("-- {} bytes total, first {} shown --", bytes.len(), MAX_DUMPED_BYTES)));
+        assert!(dump.ends_with(&format!(
+            "-- {} bytes total, first {} shown --",
+            bytes.len(),
+            MAX_DUMPED_BYTES
+        )));
     }
 
     #[test]

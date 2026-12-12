@@ -57,6 +57,7 @@ fn start_send(s: &mut State, id: u64, request: apix_core::Request) {
 /// The frame-start hook: advances the elapsed clock. Returns whether the screen needs a redraw,
 /// which is only ever true while a request is in flight.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    crate::startup::report_first_frame_if_requested();
     let was_sending = s.is_sending();
     dispatch(s, Action::Tick(now), tx);
     was_sending

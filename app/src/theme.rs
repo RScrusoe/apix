@@ -12,6 +12,8 @@ pub mod space {
     pub const MD: f32 = 12.0;
     pub const LG: f32 = 16.0;
     pub const XL: f32 = 24.0;
+    /// Height of the integrated titlebar: the top bar of the left-most pane.
+    pub const TITLEBAR: f32 = 60.0;
 }
 
 pub mod radius {

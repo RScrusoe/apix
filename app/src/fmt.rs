@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use apix_core::Size;
+
 pub fn duration(value: Duration) -> String {
     let micros = value.as_micros();
     if micros < 1_000 {
@@ -29,6 +31,16 @@ pub fn bytes(count: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// "1.2 KB body · 312 B headers", noting the wire size when content encoding shrank the body.
+pub fn size_summary(size: &Size) -> String {
+    let mut summary = format!("{} body", bytes(size.body_decoded));
+    if size.body_wire != size.body_decoded {
+        summary.push_str(&format!(" ({} on wire)", bytes(size.body_wire)));
+    }
+    summary.push_str(&format!(" · {} headers", bytes(size.headers)));
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,6 +51,24 @@ mod tests {
         assert_eq!(duration(Duration::from_millis(42)), "42 ms");
         assert_eq!(duration(Duration::from_millis(1_234)), "1.23 s");
         assert_eq!(duration(Duration::from_secs(65)), "1m 05s");
+    }
+
+    #[test]
+    fn size_summary_mentions_wire_size_only_when_it_differs() {
+        let plain = Size {
+            headers: 300,
+            body_wire: 2048,
+            body_decoded: 2048,
+        };
+        assert_eq!(size_summary(&plain), "2.0 KB body · 300 B headers");
+        let compressed = Size {
+            body_wire: 1024,
+            ..plain
+        };
+        assert_eq!(
+            size_summary(&compressed),
+            "2.0 KB body (1.0 KB on wire) · 300 B headers"
+        );
     }
 
     #[test]

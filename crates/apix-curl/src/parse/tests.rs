@@ -5,7 +5,9 @@ use apix_core::{Auth, Body, KeyValue, Method, PartValue, Request};
 use super::*;
 
 fn req(command: &str) -> Request {
-    parse(command).unwrap_or_else(|error| panic!("{command}: {error}")).request
+    parse(command)
+        .unwrap_or_else(|error| panic!("{command}: {error}"))
+        .request
 }
 
 fn notes(command: &str) -> Vec<String> {
@@ -13,11 +15,18 @@ fn notes(command: &str) -> Vec<String> {
 }
 
 fn header_pairs(request: &Request) -> Vec<(&str, &str)> {
-    request.headers.iter().map(|h| (h.name.as_str(), h.value.as_str())).collect()
+    request
+        .headers
+        .iter()
+        .map(|h| (h.name.as_str(), h.value.as_str()))
+        .collect()
 }
 
 fn raw(text: &str, content_type: &str) -> Body {
-    Body::Raw { text: text.into(), content_type: content_type.into() }
+    Body::Raw {
+        text: text.into(),
+        content_type: content_type.into(),
+    }
 }
 
 fn form(rows: &[(&str, &str)]) -> Body {
@@ -36,7 +45,10 @@ fn errors() {
     assert_eq!(parse(""), Err(ParseError::NotCurl));
     assert_eq!(parse("curl -s"), Err(ParseError::MissingUrl));
     assert_eq!(parse("curl 'x"), Err(ParseError::UnterminatedQuote('\'')));
-    assert_eq!(parse("curl x -H"), Err(ParseError::MissingOptionValue("--header".into())));
+    assert_eq!(
+        parse("curl x -H"),
+        Err(ParseError::MissingOptionValue("--header".into()))
+    );
     assert_eq!(ParseError::NotCurl.to_string(), "not a curl command");
 }
 
@@ -93,7 +105,14 @@ fn headers_forms_and_edge_cases() {
     );
     assert_eq!(
         header_pairs(&request),
-        [("A", "1"), ("B", "2"), ("C", "3"), ("D", "4"), ("E", ""), ("F", "has: colon")]
+        [
+            ("A", "1"),
+            ("B", "2"),
+            ("C", "3"),
+            ("D", "4"),
+            ("E", ""),
+            ("F", "has: colon")
+        ]
     );
 }
 
@@ -113,7 +132,13 @@ fn data_makes_a_post_unless_method_given() {
 
 #[test]
 fn every_data_flag_name_is_accepted() {
-    for flag in ["-d", "--data", "--data-raw", "--data-ascii", "--data-binary"] {
+    for flag in [
+        "-d",
+        "--data",
+        "--data-raw",
+        "--data-ascii",
+        "--data-binary",
+    ] {
         let request = req(&format!("curl x {flag} a=1"));
         assert_eq!(request.body, form(&[("a", "1")]), "{flag}");
     }
@@ -121,7 +146,10 @@ fn every_data_flag_name_is_accepted() {
 
 #[test]
 fn multiple_data_flags_join_with_ampersand() {
-    assert_eq!(req("curl x -d a=1 -d b=2 --data c=3").body, form(&[("a", "1"), ("b", "2"), ("c", "3")]));
+    assert_eq!(
+        req("curl x -d a=1 -d b=2 --data c=3").body,
+        form(&[("a", "1"), ("b", "2"), ("c", "3")])
+    );
 }
 
 #[test]
@@ -134,16 +162,28 @@ fn urlencoded_data_decodes_into_form_rows() {
 
 #[test]
 fn data_without_pairs_stays_raw_with_form_content_type() {
-    assert_eq!(req("curl x -d 'hello world'").body, raw("hello world", URLENCODED));
-    assert_eq!(req(r#"curl x -d '{"a":"b=c"}'"#).body, raw(r#"{"a":"b=c"}"#, URLENCODED));
-    assert_eq!(req("curl x -d 'a=1&&b=2'").body, raw("a=1&&b=2", URLENCODED));
+    assert_eq!(
+        req("curl x -d 'hello world'").body,
+        raw("hello world", URLENCODED)
+    );
+    assert_eq!(
+        req(r#"curl x -d '{"a":"b=c"}'"#).body,
+        raw(r#"{"a":"b=c"}"#, URLENCODED)
+    );
+    assert_eq!(
+        req("curl x -d 'a=1&&b=2'").body,
+        raw("a=1&&b=2", URLENCODED)
+    );
     assert_eq!(req("curl x -d ''").body, raw("", URLENCODED));
 }
 
 #[test]
 fn content_type_header_drives_raw_body() {
     let request = req(r#"curl x -H 'content-type: application/json; charset=utf-8' -d '{"a":1}'"#);
-    assert_eq!(request.body, raw(r#"{"a":1}"#, "application/json; charset=utf-8"));
+    assert_eq!(
+        request.body,
+        raw(r#"{"a":1}"#, "application/json; charset=utf-8")
+    );
     assert!(request.headers.is_empty());
 }
 
@@ -157,20 +197,32 @@ fn form_content_type_header_still_parses_pairs() {
 #[test]
 fn removed_content_type_gives_empty_raw_type() {
     assert_eq!(req("curl x -H 'Content-Type:' -d a=1").body, raw("a=1", ""));
-    assert_eq!(req("curl x -H 'Content-Type: a/b' -H 'Content-Type:' -d x").body, raw("x", ""));
-    assert_eq!(req("curl x -H 'Content-Type:' -H 'Content-Type: a/b' -d x").body, raw("x", "a/b"));
+    assert_eq!(
+        req("curl x -H 'Content-Type: a/b' -H 'Content-Type:' -d x").body,
+        raw("x", "")
+    );
+    assert_eq!(
+        req("curl x -H 'Content-Type:' -H 'Content-Type: a/b' -d x").body,
+        raw("x", "a/b")
+    );
 }
 
 #[test]
 fn content_type_without_body_stays_a_header() {
     let request = req("curl x -H 'Content-Type: application/json'");
-    assert_eq!(header_pairs(&request), [("Content-Type", "application/json")]);
+    assert_eq!(
+        header_pairs(&request),
+        [("Content-Type", "application/json")]
+    );
     assert_eq!(request.body, Body::None);
 }
 
 #[test]
 fn data_raw_does_not_read_files() {
-    assert_eq!(req("curl x --data-raw '@not-a-file'").body, raw("@not-a-file", URLENCODED));
+    assert_eq!(
+        req("curl x --data-raw '@not-a-file'").body,
+        raw("@not-a-file", URLENCODED)
+    );
 }
 
 #[test]
@@ -187,15 +239,27 @@ fn data_binary_file_alone_is_a_binary_body() {
     assert_eq!(request.method, Method::Post);
     assert_eq!(
         request.body,
-        Body::Binary { path: PathBuf::from("/tmp/a.bin"), content_type: Some("image/png".into()) }
+        Body::Binary {
+            path: PathBuf::from("/tmp/a.bin"),
+            content_type: Some("image/png".into())
+        }
     );
     assert!(request.headers.is_empty());
 }
 
 #[test]
 fn binary_body_without_type_and_with_octet_stream_has_none() {
-    for command in ["curl x --data-binary @f", "curl x --data-binary @f -H 'Content-Type: application/octet-stream'"] {
-        assert_eq!(req(command).body, Body::Binary { path: "f".into(), content_type: None });
+    for command in [
+        "curl x --data-binary @f",
+        "curl x --data-binary @f -H 'Content-Type: application/octet-stream'",
+    ] {
+        assert_eq!(
+            req(command).body,
+            Body::Binary {
+                path: "f".into(),
+                content_type: None
+            }
+        );
     }
 }
 
@@ -208,8 +272,14 @@ fn data_binary_file_with_other_data_is_noted() {
 
 #[test]
 fn data_urlencode_forms() {
-    assert_eq!(req("curl x --data-urlencode 'a=b c&d'").body, form(&[("a", "b c&d")]));
-    assert_eq!(req("curl x --data-urlencode '=b c' -d z=1").body, raw("b%20c&z=1", URLENCODED));
+    assert_eq!(
+        req("curl x --data-urlencode 'a=b c&d'").body,
+        form(&[("a", "b c&d")])
+    );
+    assert_eq!(
+        req("curl x --data-urlencode '=b c' -d z=1").body,
+        raw("b%20c&z=1", URLENCODED)
+    );
 }
 
 #[test]
@@ -235,9 +305,13 @@ fn json_flag_respects_explicit_headers_and_concatenates() {
 
 #[test]
 fn multipart_text_and_file_fields() {
-    let request = req("curl x -F a=1 --form 'f=@/tmp/p.png;type=image/png;filename=q.png' --form-string 'lit=@x'");
+    let request = req(
+        "curl x -F a=1 --form 'f=@/tmp/p.png;type=image/png;filename=q.png' --form-string 'lit=@x'",
+    );
     assert_eq!(request.method, Method::Post);
-    let Body::Multipart(parts) = request.body else { panic!("expected multipart") };
+    let Body::Multipart(parts) = request.body else {
+        panic!("expected multipart")
+    };
     assert_eq!(parts.len(), 3);
     assert_eq!(parts[0].value, PartValue::Text("1".into()));
     assert_eq!(
@@ -253,7 +327,8 @@ fn multipart_text_and_file_fields() {
 
 #[test]
 fn multipart_drops_its_content_type_header_but_keeps_others() {
-    let request = req("curl x -F a=1 -H 'Content-Type: multipart/form-data; boundary=zz' -H 'X: y'");
+    let request =
+        req("curl x -F a=1 -H 'Content-Type: multipart/form-data; boundary=zz' -H 'X: y'");
     assert_eq!(header_pairs(&request), [("X", "y")]);
 }
 
@@ -267,21 +342,41 @@ fn multipart_wins_over_data() {
 #[test]
 fn basic_auth_from_user_flag() {
     for command in ["curl x -u me:pw", "curl x --user me:pw", "curl x -ume:pw"] {
-        assert_eq!(req(command).auth, Auth::Basic { username: "me".into(), password: "pw".into() });
+        assert_eq!(
+            req(command).auth,
+            Auth::Basic {
+                username: "me".into(),
+                password: "pw".into()
+            }
+        );
     }
-    assert_eq!(req("curl x -u 'a:b:c'").auth, Auth::Basic { username: "a".into(), password: "b:c".into() });
+    assert_eq!(
+        req("curl x -u 'a:b:c'").auth,
+        Auth::Basic {
+            username: "a".into(),
+            password: "b:c".into()
+        }
+    );
 }
 
 #[test]
 fn user_without_password_is_noted() {
     let parsed = parse("curl x -u me").unwrap();
-    assert_eq!(parsed.request.auth, Auth::Basic { username: "me".into(), password: String::new() });
+    assert_eq!(
+        parsed.request.auth,
+        Auth::Basic {
+            username: "me".into(),
+            password: String::new()
+        }
+    );
     assert_eq!(parsed.notes.len(), 1);
 }
 
 #[test]
 fn bearer_from_flag_and_header() {
-    let expected = Auth::Bearer { token: "tok".into() };
+    let expected = Auth::Bearer {
+        token: "tok".into(),
+    };
     assert_eq!(req("curl x --oauth2-bearer tok").auth, expected);
     let from_header = req("curl x -H 'Authorization: Bearer tok'");
     assert_eq!(from_header.auth, expected);
@@ -292,13 +387,25 @@ fn bearer_from_flag_and_header() {
 #[test]
 fn basic_header_is_decoded_into_auth() {
     let request = req("curl x -H 'Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=='");
-    assert_eq!(request.auth, Auth::Basic { username: "Aladdin".into(), password: "open sesame".into() });
+    assert_eq!(
+        request.auth,
+        Auth::Basic {
+            username: "Aladdin".into(),
+            password: "open sesame".into()
+        }
+    );
     assert!(request.headers.is_empty());
 }
 
 #[test]
 fn undecodable_or_unknown_authorization_headers_stay_headers() {
-    for value in ["Basic !!!", "Basic Zm9v", "Digest abc", "Bearer", "Token xyz"] {
+    for value in [
+        "Basic !!!",
+        "Basic Zm9v",
+        "Digest abc",
+        "Bearer",
+        "Token xyz",
+    ] {
         let request = req(&format!("curl x -H 'Authorization: {value}'"));
         assert_eq!(request.auth, Auth::None, "{value}");
         assert_eq!(request.headers.len(), 1, "{value}");
@@ -308,7 +415,13 @@ fn undecodable_or_unknown_authorization_headers_stay_headers() {
 #[test]
 fn explicit_auth_flag_beats_authorization_header() {
     let request = req("curl x -u a:b -H 'Authorization: Bearer t'");
-    assert_eq!(request.auth, Auth::Basic { username: "a".into(), password: "b".into() });
+    assert_eq!(
+        request.auth,
+        Auth::Basic {
+            username: "a".into(),
+            password: "b".into()
+        }
+    );
     assert_eq!(header_pairs(&request), [("Authorization", "Bearer t")]);
 }
 
@@ -322,9 +435,15 @@ fn get_flag_moves_data_into_the_query() {
 
 #[test]
 fn get_flag_appends_to_existing_query_and_before_fragment() {
-    assert_eq!(req("curl -G 'x.io/p?z=0#top' -d a=1").url, "x.io/p?z=0&a=1#top");
+    assert_eq!(
+        req("curl -G 'x.io/p?z=0#top' -d a=1").url,
+        "x.io/p?z=0&a=1#top"
+    );
     assert_eq!(req("curl -G 'x.io/p?' -d a=1").url, "x.io/p?a=1");
-    assert_eq!(req("curl --get x.io -X DELETE -d a=1").method, Method::Delete);
+    assert_eq!(
+        req("curl --get x.io -X DELETE -d a=1").method,
+        Method::Delete
+    );
 }
 
 #[test]
@@ -336,17 +455,30 @@ fn head_flag() {
 
 #[test]
 fn cookie_flag_becomes_cookie_header_and_merges() {
-    assert_eq!(header_pairs(&req("curl x -b 'a=1; b=2'")), [("Cookie", "a=1; b=2")]);
-    assert_eq!(header_pairs(&req("curl x -H 'Cookie: a=1' --cookie b=2")), [("Cookie", "a=1; b=2")]);
+    assert_eq!(
+        header_pairs(&req("curl x -b 'a=1; b=2'")),
+        [("Cookie", "a=1; b=2")]
+    );
+    assert_eq!(
+        header_pairs(&req("curl x -H 'Cookie: a=1' --cookie b=2")),
+        [("Cookie", "a=1; b=2")]
+    );
     assert_eq!(notes("curl x -b jar.txt").len(), 1);
 }
 
 #[test]
 fn user_agent_and_referer_flags() {
-    let request = req("curl x -A 'my-agent/1.0' --user-agent ua2 -e 'https://r.io;auto' --referer https://s.io");
+    let request = req(
+        "curl x -A 'my-agent/1.0' --user-agent ua2 -e 'https://r.io;auto' --referer https://s.io",
+    );
     assert_eq!(
         header_pairs(&request),
-        [("User-Agent", "my-agent/1.0"), ("User-Agent", "ua2"), ("Referer", "https://r.io"), ("Referer", "https://s.io")]
+        [
+            ("User-Agent", "my-agent/1.0"),
+            ("User-Agent", "ua2"),
+            ("Referer", "https://r.io"),
+            ("Referer", "https://s.io")
+        ]
     );
 }
 
@@ -362,8 +494,15 @@ fn silent_flags_do_not_affect_the_request() {
 
 #[test]
 fn unsupported_flags_are_noted() {
-    let parsed = parse("curl --digest -u a:b --proxy http://p:8 --weird --resolve h:80:1.2.3.4 x").unwrap();
-    assert_eq!(parsed.request.auth, Auth::Basic { username: "a".into(), password: "b".into() });
+    let parsed =
+        parse("curl --digest -u a:b --proxy http://p:8 --weird --resolve h:80:1.2.3.4 x").unwrap();
+    assert_eq!(
+        parsed.request.auth,
+        Auth::Basic {
+            username: "a".into(),
+            password: "b".into()
+        }
+    );
     assert_eq!(parsed.notes.len(), 4);
     assert!(parsed.notes.iter().any(|n| n.contains("--digest")));
 }
@@ -385,7 +524,10 @@ fn pipes_and_continuations_and_prompts() {
 
 #[test]
 fn fenced_markdown_block() {
-    assert_eq!(req("```bash\ncurl -X DELETE https://x.io/1\n```").method, Method::Delete);
+    assert_eq!(
+        req("```bash\ncurl -X DELETE https://x.io/1\n```").method,
+        Method::Delete
+    );
 }
 
 #[test]
@@ -408,8 +550,16 @@ fn chrome_copy_as_curl() {
     let request = req(command);
     assert_eq!(request.method, Method::Post);
     assert_eq!(request.url, "https://api.example.com/v1/items?limit=10");
-    assert_eq!(request.auth, Auth::Bearer { token: "eyJhbGciOi.payload.sig".into() });
-    assert_eq!(request.body, raw(r#"{"name":"it's","tags":["a","b"]}"#, "application/json"));
+    assert_eq!(
+        request.auth,
+        Auth::Bearer {
+            token: "eyJhbGciOi.payload.sig".into()
+        }
+    );
+    assert_eq!(
+        request.body,
+        raw(r#"{"name":"it's","tags":["a","b"]}"#, "application/json")
+    );
     assert_eq!(request.headers.len(), 4);
 }
 
@@ -420,7 +570,10 @@ fn chrome_ansi_c_body_with_unicode_and_newlines() {
     );
     assert_eq!(
         request.body,
-        raw("{\"msg\":\"caf\u{e9}\\n\",\"text\":\"line1\nline2\",\"q\":\"it's\"}", "application/json")
+        raw(
+            "{\"msg\":\"caf\u{e9}\\n\",\"text\":\"line1\nline2\",\"q\":\"it's\"}",
+            "application/json"
+        )
     );
 }
 
@@ -433,7 +586,10 @@ fn firefox_copy_as_curl() {
     assert_eq!(
         header_pairs(&request),
         [
-            ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0"),
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0"
+            ),
             ("Accept", "*/*"),
             ("Cookie", "sid=abc; theme=dark")
         ]
@@ -451,34 +607,115 @@ struct Snippet {
 #[test]
 fn real_world_snippet_table() {
     let snippets = [
-        Snippet { command: "curl https://api.github.com/repos/rust-lang/rust", method: Method::Get, url: "https://api.github.com/repos/rust-lang/rust", header_count: 0, has_body: false },
-        Snippet { command: "curl -H \"Accept: application/vnd.github+json\" -H \"X-GitHub-Api-Version: 2022-11-28\" https://api.github.com/user", method: Method::Get, url: "https://api.github.com/user", header_count: 2, has_body: false },
-        Snippet { command: "curl -X POST https://hooks.slack.com/services/T0/B0/xx -H 'Content-type: application/json' --data '{\"text\":\"Hello, World!\"}'", method: Method::Post, url: "https://hooks.slack.com/services/T0/B0/xx", header_count: 0, has_body: true },
-        Snippet { command: "curl https://api.stripe.com/v1/charges -u sk_test_abc: -d amount=2000 -d currency=usd -d source=tok_visa", method: Method::Post, url: "https://api.stripe.com/v1/charges", header_count: 0, has_body: true },
-        Snippet { command: "curl -sS -X DELETE 'https://api.example.com/items/42' -H \"Authorization: Bearer $TOKEN\"", method: Method::Delete, url: "https://api.example.com/items/42", header_count: 0, has_body: false },
-        Snippet { command: "curl -i -L -o /dev/null -w '%{http_code}' http://localhost:3000/health", method: Method::Get, url: "http://localhost:3000/health", header_count: 0, has_body: false },
-        Snippet { command: "curl -T file.bin https://up.example.com/f", method: Method::Get, url: "https://up.example.com/f", header_count: 0, has_body: false },
-        Snippet { command: "curl -X PATCH 'https://x.io/u/1' -H 'Content-Type: application/merge-patch+json' -d '{\"a\":null}'", method: Method::Patch, url: "https://x.io/u/1", header_count: 0, has_body: true },
-        Snippet { command: "curl -X OPTIONS https://x.io -H 'Origin: https://a.io' -H 'Access-Control-Request-Method: POST'", method: Method::Options, url: "https://x.io", header_count: 2, has_body: false },
-        Snippet { command: "curl localhost:8080/api -d 'k=v' --header 'X-Trace: 1'", method: Method::Post, url: "localhost:8080/api", header_count: 1, has_body: true },
+        Snippet {
+            command: "curl https://api.github.com/repos/rust-lang/rust",
+            method: Method::Get,
+            url: "https://api.github.com/repos/rust-lang/rust",
+            header_count: 0,
+            has_body: false,
+        },
+        Snippet {
+            command: "curl -H \"Accept: application/vnd.github+json\" -H \"X-GitHub-Api-Version: 2022-11-28\" https://api.github.com/user",
+            method: Method::Get,
+            url: "https://api.github.com/user",
+            header_count: 2,
+            has_body: false,
+        },
+        Snippet {
+            command: "curl -X POST https://hooks.slack.com/services/T0/B0/xx -H 'Content-type: application/json' --data '{\"text\":\"Hello, World!\"}'",
+            method: Method::Post,
+            url: "https://hooks.slack.com/services/T0/B0/xx",
+            header_count: 0,
+            has_body: true,
+        },
+        Snippet {
+            command: "curl https://api.stripe.com/v1/charges -u sk_test_abc: -d amount=2000 -d currency=usd -d source=tok_visa",
+            method: Method::Post,
+            url: "https://api.stripe.com/v1/charges",
+            header_count: 0,
+            has_body: true,
+        },
+        Snippet {
+            command: "curl -sS -X DELETE 'https://api.example.com/items/42' -H \"Authorization: Bearer $TOKEN\"",
+            method: Method::Delete,
+            url: "https://api.example.com/items/42",
+            header_count: 0,
+            has_body: false,
+        },
+        Snippet {
+            command: "curl -i -L -o /dev/null -w '%{http_code}' http://localhost:3000/health",
+            method: Method::Get,
+            url: "http://localhost:3000/health",
+            header_count: 0,
+            has_body: false,
+        },
+        Snippet {
+            command: "curl -T file.bin https://up.example.com/f",
+            method: Method::Get,
+            url: "https://up.example.com/f",
+            header_count: 0,
+            has_body: false,
+        },
+        Snippet {
+            command: "curl -X PATCH 'https://x.io/u/1' -H 'Content-Type: application/merge-patch+json' -d '{\"a\":null}'",
+            method: Method::Patch,
+            url: "https://x.io/u/1",
+            header_count: 0,
+            has_body: true,
+        },
+        Snippet {
+            command: "curl -X OPTIONS https://x.io -H 'Origin: https://a.io' -H 'Access-Control-Request-Method: POST'",
+            method: Method::Options,
+            url: "https://x.io",
+            header_count: 2,
+            has_body: false,
+        },
+        Snippet {
+            command: "curl localhost:8080/api -d 'k=v' --header 'X-Trace: 1'",
+            method: Method::Post,
+            url: "localhost:8080/api",
+            header_count: 1,
+            has_body: true,
+        },
     ];
     for snippet in snippets {
         let request = req(snippet.command);
         assert_eq!(request.method, snippet.method, "{}", snippet.command);
         assert_eq!(request.url, snippet.url, "{}", snippet.command);
-        assert_eq!(request.headers.len(), snippet.header_count, "{}", snippet.command);
-        assert_eq!(request.body != Body::None, snippet.has_body, "{}", snippet.command);
+        assert_eq!(
+            request.headers.len(),
+            snippet.header_count,
+            "{}",
+            snippet.command
+        );
+        assert_eq!(
+            request.body != Body::None,
+            snippet.has_body,
+            "{}",
+            snippet.command
+        );
     }
 }
 
 #[test]
 fn stripe_style_empty_password_basic_auth() {
     let request = req("curl https://x.io -u sk_test_abc:");
-    assert_eq!(request.auth, Auth::Basic { username: "sk_test_abc".into(), password: String::new() });
+    assert_eq!(
+        request.auth,
+        Auth::Basic {
+            username: "sk_test_abc".into(),
+            password: String::new()
+        }
+    );
 }
 
 #[test]
 fn environment_variables_are_not_expanded() {
     let request = req("curl -H \"Authorization: Bearer $TOKEN\" https://x.io");
-    assert_eq!(request.auth, Auth::Bearer { token: "$TOKEN".into() });
+    assert_eq!(
+        request.auth,
+        Auth::Bearer {
+            token: "$TOKEN".into()
+        }
+    );
 }

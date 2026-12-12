@@ -3,18 +3,30 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use apix_core::Method;
+use apix_format::{Document, Kind};
 use apix_http::SendError;
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{ChromeInsets, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 
 use crate::commands::{self, REGISTRY};
 use crate::effects::{self, Deliver, Job, Runner};
 use crate::fake_transport::FakeTransport;
-use crate::lines::TextLines;
 use crate::scenes;
 use crate::state::{Outcome, State};
+use crate::test_server::TestServer;
+use crate::theme;
+use crate::transport::{HttpTransport, Transport};
 use crate::views;
+
+/// macOS traffic lights at the default titlebar position: 16 + 2 * 23 pitch + 14 wide = 76.
+fn mac_window_controls() -> ChromeInsets {
+    let mut insets = ChromeInsets::default();
+    insets.leading = 76.0;
+    insets.height = theme::space::TITLEBAR;
+    insets
+}
 
 struct Harness {
     rt: Runtime<State>,
@@ -24,18 +36,21 @@ struct Harness {
 
 impl Harness {
     fn new(fake: FakeTransport) -> Self {
+        Self::over(Arc::new(fake.clone()), fake)
+    }
+
+    /// `fake` only backs the assertions of fake-based tests; real-transport tests pass a blank one.
+    fn over(transport: Arc<dyn Transport>, fake: FakeTransport) -> Self {
         let mailbox: Arc<Mutex<Vec<Job>>> = Arc::default();
         let sink = mailbox.clone();
         let deliver: Deliver = Arc::new(move |job| sink.lock().unwrap().push(job));
         let state = State {
-            runner: Some(Runner {
-                transport: Arc::new(fake.clone()),
-                deliver,
-            }),
+            runner: Some(Runner { transport, deliver }),
             ..State::default()
         };
         let mut rt = Runtime::new(state, views::view, (1280.0, 820.0), Env::new(true, 1.0));
         rt.use_clipboard(&rune::clipboard::memory());
+        rt.set_chrome_insets(mac_window_controls());
         rt.poll = Some(effects::poll);
         rt.on_key = Some(commands::dispatch);
         let mut harness = Self { rt, fake, mailbox };
@@ -262,7 +277,7 @@ fn only_visible_lines_mount_for_a_200k_line_document() {
         .collect::<Vec<_>>()
         .join("\n");
     let mut reply = scenes::sample_reply();
-    reply.lines = Arc::new(TextLines::plain(body));
+    reply.lines = Arc::new(Document::from_text(Kind::Text, &body));
     h.rt.state.outcome = Some(Outcome::Done(Box::new(reply)));
     h.rt.state.next_request_id += 1;
     h.rt.invalidate();
@@ -395,4 +410,74 @@ fn a_deferred_reply_renders_when_it_arrives_and_the_clock_stops() {
     assert!(!h.rt.state.is_sending());
     assert_eq!(h.text_of("status"), "200");
     assert!(!h.has("elapsed"));
+}
+
+#[test]
+fn sending_through_the_real_transport_shows_status_timing_size_and_a_formatted_body() {
+    let server = TestServer::json(r#"{"user":{"id":7,"name":"Ada"},"tags":["a","b"]}"#);
+    let mut h = Harness::over(Arc::new(HttpTransport::default()), FakeTransport::default());
+    h.chord('l');
+    h.type_text(&server.url());
+    h.press(
+        Key::Enter,
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.has("status") {
+        assert!(Instant::now() < deadline, "no response within 10 s");
+        std::thread::sleep(Duration::from_millis(10));
+        h.settle();
+    }
+
+    assert_eq!(h.text_of("status"), "200");
+    assert!(h.has("timing-legend-ttfb") && h.has("timing-legend-download"));
+    assert!(!h.has("timing-legend-tls"), "plain http has no tls phase");
+    assert_eq!(
+        h.text_of("timing-legend-connect"),
+        "connect",
+        "a fresh connection is timed, not marked reused"
+    );
+    assert!(h.text_of("size").contains("body"), "size summary is shown");
+    assert!(
+        h.any_text_contains("\"name\": \"Ada\""),
+        "the compact body is pretty-printed one member per line"
+    );
+}
+
+#[test]
+fn the_top_bar_clears_the_traffic_lights_and_is_a_titlebar_tall_drag_band() {
+    let mut h = Harness::with_ok_reply();
+    let elements = h.elements();
+    let rect_of = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+            .rect
+    };
+    let [method_x, ..] = rect_of("method");
+    assert!(
+        method_x >= 76.0,
+        "method pill starts at {method_x}, inside the traffic lights"
+    );
+    let [_, bar_y, _, bar_height] = rect_of("url-bar");
+    assert_eq!((bar_y, bar_height), (0.0, theme::space::TITLEBAR));
+
+    h.rt.set_chrome_insets(ChromeInsets::default());
+    h.settle();
+    for _ in 0..60 {
+        h.rt.frame(1.0 / 60.0);
+    }
+    let method_x = h
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("method"))
+        .unwrap()
+        .rect[0];
+    assert_eq!(method_x, theme::space::LG, "no inset in full screen");
 }

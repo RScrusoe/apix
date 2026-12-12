@@ -3,9 +3,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use apix_format::Document;
 use rune::{El, Span, col, row, text};
 
-use crate::lines::Lines;
 use crate::state::State;
 use crate::theme::{Theme, font, space};
 
@@ -17,26 +17,27 @@ fn gutter_width(count: usize) -> f32 {
     digits * font::MONO_ADVANCE + space::LG
 }
 
-fn line_spans(theme: &Theme, lines: &dyn Lines, index: usize) -> Vec<Span> {
-    lines
+fn line_spans(theme: &Theme, document: &Document, index: usize) -> Vec<Span> {
+    document
         .spans(index)
         .into_iter()
-        .map(|(range, token)| Span {
-            start: range.start as u32,
-            end: range.end as u32,
-            color: Some(theme.token_color(token)),
+        .map(|span| Span {
+            start: span.range.start as u32,
+            end: span.range.end as u32,
+            color: Some(theme.token_color(span.token)),
             ..Default::default()
         })
         .collect()
 }
 
-pub fn view(s: &State, lines: &Arc<dyn Lines>) -> El {
-    let count = lines.count();
+pub fn view(s: &State, document: &Arc<Document>) -> El {
+    let count = document.line_count();
     let gutter = gutter_width(count);
     let wrap = s.wrap;
     let content_width =
-        (gutter + lines.max_chars() as f32 * font::MONO_ADVANCE + space::XL).min(MAX_ROW_WIDTH);
-    let shared = lines.clone();
+        (gutter + document.max_line_chars() as f32 * font::MONO_ADVANCE + space::XL)
+            .min(MAX_ROW_WIDTH);
+    let shared = document.clone();
     let theme = s.theme;
 
     let rows = col()

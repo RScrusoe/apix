@@ -16,12 +16,12 @@ use crate::commands::{self, CommandId};
 use crate::state::State;
 use crate::theme::{Theme, font, radius, space};
 
-pub fn view(s: &State, _: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = &s.theme;
     let base = col()
         .key("app")
         .fill(t.bg)
-        .child(url_bar::view(s))
+        .child(url_bar::view(s, window_controls_clearance(cx)))
         .child(hairline(t))
         .child(response::view(s));
 
@@ -37,6 +37,29 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .child(base.w_full().h_full())
         .children(layers)
+}
+
+/// Space the window's own controls take at each end of the titlebar band. Whichever pane sits
+/// left-most (the top bar now, a sidebar later) pads its leading edge by `leading`.
+#[derive(Clone, Copy)]
+pub(crate) struct Clearance {
+    pub leading: f32,
+    pub trailing: f32,
+}
+
+pub(crate) fn window_controls_clearance(cx: &Cx<State>) -> Clearance {
+    let insets = cx.chrome_insets();
+    let edge = |controls: f32| {
+        if controls > 0.0 {
+            controls + space::MD
+        } else {
+            space::LG
+        }
+    };
+    Clearance {
+        leading: edge(insets.leading),
+        trailing: edge(insets.trailing),
+    }
 }
 
 pub(crate) fn hairline(t: &Theme) -> El {

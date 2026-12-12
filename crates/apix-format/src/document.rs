@@ -49,12 +49,22 @@ impl Document {
             Kind::Text => (decode_text(body).into_owned(), false),
         };
         let line_starts = index_lines(&text);
-        let line_states = if needs_line_states { scan_line_states(kind, &text, &line_starts) } else { Vec::new() };
+        let line_states = if needs_line_states {
+            scan_line_states(kind, &text, &line_starts)
+        } else {
+            Vec::new()
+        };
         let max_line_chars = (0..line_starts.len() - 1)
             .map(|index| count_chars(line_at(&text, &line_starts, index)))
             .max()
             .unwrap_or(0);
-        Document { kind, text, line_starts, line_states, max_line_chars }
+        Document {
+            kind,
+            text,
+            line_starts,
+            line_states,
+            max_line_chars,
+        }
     }
 
     pub fn kind(&self) -> Kind {
@@ -118,7 +128,10 @@ impl Document {
             let Some(start) = next_match(haystack, needle, from, case_insensitive) else {
                 break;
             };
-            let line = self.line_starts.partition_point(|&line_start| line_start <= start) - 1;
+            let line = self
+                .line_starts
+                .partition_point(|&line_start| line_start <= start)
+                - 1;
             let line_start = self.line_starts[line];
             hits.push((line, start - line_start..start - line_start + needle.len()));
             from = start + needle.len();
@@ -131,7 +144,12 @@ impl Document {
     }
 }
 
-fn next_match(haystack: &[u8], needle: &[u8], from: usize, case_insensitive: bool) -> Option<usize> {
+fn next_match(
+    haystack: &[u8],
+    needle: &[u8],
+    from: usize,
+    case_insensitive: bool,
+) -> Option<usize> {
     if !case_insensitive {
         return memchr::memmem::find(&haystack[from..], needle).map(|found| from + found);
     }
@@ -140,7 +158,10 @@ fn next_match(haystack: &[u8], needle: &[u8], from: usize, case_insensitive: boo
     let mut at = from;
     loop {
         let found = at + memchr2(first_lower, first_upper, haystack.get(at..)?)?;
-        if haystack.get(found..found + needle.len())?.eq_ignore_ascii_case(needle) {
+        if haystack
+            .get(found..found + needle.len())?
+            .eq_ignore_ascii_case(needle)
+        {
             return Some(found);
         }
         at = found + 1;
@@ -170,9 +191,17 @@ fn index_lines(text: &str) -> Vec<usize> {
     let bytes = text.as_bytes();
     let mut starts = Vec::with_capacity(bytes.len() / 24 + 2);
     starts.push(0);
-    starts.extend(memchr_iter(b'\n', bytes).map(|newline| newline + 1).filter(|&start| start < bytes.len()));
+    starts.extend(
+        memchr_iter(b'\n', bytes)
+            .map(|newline| newline + 1)
+            .filter(|&start| start < bytes.len()),
+    );
     let ends_with_newline = bytes.last() == Some(&b'\n');
-    starts.push(if ends_with_newline { bytes.len() } else { bytes.len() + 1 });
+    starts.push(if ends_with_newline {
+        bytes.len()
+    } else {
+        bytes.len() + 1
+    });
     starts
 }
 
@@ -202,7 +231,9 @@ fn scan_line_states(kind: Kind, text: &str, line_starts: &[usize]) -> Vec<LineSt
 
 fn push_merged(spans: &mut Vec<Span>, range: Range<usize>, token: Token) {
     match spans.last_mut() {
-        Some(last) if last.token == token && last.range.end == range.start => last.range.end = range.end,
+        Some(last) if last.token == token && last.range.end == range.start => {
+            last.range.end = range.end
+        }
         _ => spans.push(Span { range, token }),
     }
 }
@@ -212,7 +243,9 @@ mod tests {
     use super::*;
 
     fn lines(document: &Document) -> Vec<&str> {
-        (0..document.line_count()).map(|index| document.line(index)).collect()
+        (0..document.line_count())
+            .map(|index| document.line(index))
+            .collect()
     }
 
     fn assert_spans_cover_lines(document: &Document) {
@@ -221,21 +254,48 @@ mod tests {
             let spans = document.spans(index);
             let mut expected_start = 0;
             for span in &spans {
-                assert_eq!(span.range.start, expected_start, "gap in line {line:?}: {spans:?}");
-                assert!(span.range.end > span.range.start, "empty span in {line:?}: {spans:?}");
-                assert!(line.is_char_boundary(span.range.start), "{line:?} {spans:?}");
+                assert_eq!(
+                    span.range.start, expected_start,
+                    "gap in line {line:?}: {spans:?}"
+                );
+                assert!(
+                    span.range.end > span.range.start,
+                    "empty span in {line:?}: {spans:?}"
+                );
+                assert!(
+                    line.is_char_boundary(span.range.start),
+                    "{line:?} {spans:?}"
+                );
                 assert!(line.is_char_boundary(span.range.end), "{line:?} {spans:?}");
                 expected_start = span.range.end;
             }
-            assert_eq!(expected_start, line.len(), "short coverage of {line:?}: {spans:?}");
+            assert_eq!(
+                expected_start,
+                line.len(),
+                "short coverage of {line:?}: {spans:?}"
+            );
         }
     }
 
     #[test]
     fn json_is_pretty_printed_and_indexed() {
-        let document = Document::prepare(Some("application/json"), r#"{"a":[1,2],"b":"é"}"#.as_bytes());
+        let document = Document::prepare(
+            Some("application/json"),
+            r#"{"a":[1,2],"b":"é"}"#.as_bytes(),
+        );
         assert_eq!(document.kind(), Kind::Json);
-        assert_eq!(lines(&document), vec!["{", "  \"a\": [", "    1,", "    2", "  ],", "  \"b\": \"é\"", "}"]);
+        assert_eq!(
+            lines(&document),
+            vec![
+                "{",
+                "  \"a\": [",
+                "    1,",
+                "    2",
+                "  ],",
+                "  \"b\": \"é\"",
+                "}"
+            ]
+        );
         assert_eq!(document.text(), lines(&document).join("\n"));
         assert_eq!(document.max_line_chars(), 10);
     }
@@ -247,16 +307,35 @@ mod tests {
         let line = document.line(1);
         let token_of = |text: &str| {
             let at = line.find(text).unwrap();
-            spans.iter().find(|span| span.range.contains(&at)).unwrap().token
+            spans
+                .iter()
+                .find(|span| span.range.contains(&at))
+                .unwrap()
+                .token
         };
         assert_eq!(token_of("\"k\""), Token::Key);
         assert_eq!(token_of("\"v\""), Token::String);
         assert_eq!(token_of(":"), Token::Punct);
         let number_line = document.line(2);
         assert_eq!(document.spans(2)[1].token, Token::Key, "{number_line}");
-        assert!(document.spans(2).iter().any(|span| span.token == Token::Number));
-        assert!(document.spans(3).iter().any(|span| span.token == Token::Literal));
-        assert!(document.spans(4).iter().any(|span| span.token == Token::Literal));
+        assert!(
+            document
+                .spans(2)
+                .iter()
+                .any(|span| span.token == Token::Number)
+        );
+        assert!(
+            document
+                .spans(3)
+                .iter()
+                .any(|span| span.token == Token::Literal)
+        );
+        assert!(
+            document
+                .spans(4)
+                .iter()
+                .any(|span| span.token == Token::Literal)
+        );
     }
 
     #[test]
@@ -267,8 +346,17 @@ mod tests {
         assert_eq!(document.text(), body);
         assert_eq!(document.line_count(), 3);
         assert_spans_cover_lines(&document);
-        assert!(document.spans(2).iter().any(|span| span.token == Token::Error));
-        assert_eq!(document.spans(2)[0].token, Token::String, "continuation of the multi-line string");
+        assert!(
+            document
+                .spans(2)
+                .iter()
+                .any(|span| span.token == Token::Error)
+        );
+        assert_eq!(
+            document.spans(2)[0].token,
+            Token::String,
+            "continuation of the multi-line string"
+        );
     }
 
     #[test]
@@ -286,7 +374,13 @@ mod tests {
         let document = Document::prepare(Some("text/plain"), b"a\n\nb\n");
         assert_eq!(lines(&document), vec!["a", "", "b"]);
         assert!(document.spans(1).is_empty());
-        assert_eq!(document.spans(0), vec![Span { range: 0..1, token: Token::Plain }]);
+        assert_eq!(
+            document.spans(0),
+            vec![Span {
+                range: 0..1,
+                token: Token::Plain
+            }]
+        );
         assert_eq!(document.line(99), "");
         assert!(document.spans(99).is_empty());
     }
@@ -319,26 +413,49 @@ mod tests {
 
     #[test]
     fn xml_document_highlights_and_tracks_multiline_comment() {
-        let document = Document::prepare(Some("application/xml"), b"<a><!-- one\ntwo --><b x=\"1\"/></a>");
+        let document = Document::prepare(
+            Some("application/xml"),
+            b"<a><!-- one\ntwo --><b x=\"1\"/></a>",
+        );
         assert_eq!(document.kind(), Kind::Xml);
-        assert_eq!(lines(&document), vec!["<a>", "  <!-- one", "two -->", "  <b x=\"1\"/>", "</a>"]);
+        assert_eq!(
+            lines(&document),
+            vec!["<a>", "  <!-- one", "two -->", "  <b x=\"1\"/>", "</a>"]
+        );
         assert_eq!(document.spans(1)[1].token, Token::Comment);
         assert_eq!(document.spans(2)[0].token, Token::Comment);
-        assert!(document.spans(3).iter().any(|span| span.token == Token::Attr));
+        assert!(
+            document
+                .spans(3)
+                .iter()
+                .any(|span| span.token == Token::Attr)
+        );
         assert_spans_cover_lines(&document);
     }
 
     #[test]
     fn html_document_with_script_lines() {
-        let document = Document::prepare(Some("text/html"), b"<script>\nif (a<b) {}\n</script><p>x</p>");
-        assert_eq!(document.spans(1), vec![Span { range: 0..11, token: Token::Plain }]);
+        let document = Document::prepare(
+            Some("text/html"),
+            b"<script>\nif (a<b) {}\n</script><p>x</p>",
+        );
+        assert_eq!(
+            document.spans(1),
+            vec![Span {
+                range: 0..11,
+                token: Token::Plain
+            }]
+        );
         assert_spans_cover_lines(&document);
     }
 
     #[test]
     fn find_is_per_line_capped_and_case_aware() {
         let document = Document::from_text(Kind::Text, "Foo foo\nbar FOO\nfoofoo");
-        assert_eq!(document.find("foo", false), vec![(0, 4..7), (2, 0..3), (2, 3..6)]);
+        assert_eq!(
+            document.find("foo", false),
+            vec![(0, 4..7), (2, 0..3), (2, 3..6)]
+        );
         assert_eq!(
             document.find("foo", true),
             vec![(0, 0..3), (0, 4..7), (1, 4..7), (2, 0..3), (2, 3..6)]
@@ -371,13 +488,56 @@ mod tests {
     }
 
     const FRAGMENTS: &[&str] = &[
-        "{", "}", "[", "]", ",", ":", "\"", "\\", "\"k\"", "\"é日本\"", "12.5e+3", "-", "true", "null", "nul", "<", ">", "</", "/>",
-        "<a", "<b x=\"1\">", "</a>", "<!--", "-->", "<![CDATA[", "]]>", "<?xml", "?>", "<script>", "</script>", "<style>",
-        "'", "=", "&amp;", " ", "  ", "\t", "é", "日本語", "😀", "text", "\n", "\n", "\r\n",
+        "{",
+        "}",
+        "[",
+        "]",
+        ",",
+        ":",
+        "\"",
+        "\\",
+        "\"k\"",
+        "\"é日本\"",
+        "12.5e+3",
+        "-",
+        "true",
+        "null",
+        "nul",
+        "<",
+        ">",
+        "</",
+        "/>",
+        "<a",
+        "<b x=\"1\">",
+        "</a>",
+        "<!--",
+        "-->",
+        "<![CDATA[",
+        "]]>",
+        "<?xml",
+        "?>",
+        "<script>",
+        "</script>",
+        "<style>",
+        "'",
+        "=",
+        "&amp;",
+        " ",
+        "  ",
+        "\t",
+        "é",
+        "日本語",
+        "😀",
+        "text",
+        "\n",
+        "\n",
+        "\r\n",
     ];
 
     fn random_text(rng: &mut Rng) -> String {
-        (0..rng.next() % 40).map(|_| FRAGMENTS[rng.next() % FRAGMENTS.len()]).collect()
+        (0..rng.next() % 40)
+            .map(|_| FRAGMENTS[rng.next() % FRAGMENTS.len()])
+            .collect()
     }
 
     #[test]
@@ -424,12 +584,15 @@ mod tests {
             2 => "true".to_string(),
             3 => "null".to_string(),
             4 => {
-                let items: Vec<String> = (0..rng.next() % 4).map(|_| random_json(rng, depth + 1)).collect();
+                let items: Vec<String> = (0..rng.next() % 4)
+                    .map(|_| random_json(rng, depth + 1))
+                    .collect();
                 format!("[{}]", items.join(","))
             }
             _ => {
-                let items: Vec<String> =
-                    (0..rng.next() % 4).map(|index| format!("\"k{index}\":{}", random_json(rng, depth + 1))).collect();
+                let items: Vec<String> = (0..rng.next() % 4)
+                    .map(|index| format!("\"k{index}\":{}", random_json(rng, depth + 1)))
+                    .collect();
                 format!("{{{}}}", items.join(","))
             }
         }

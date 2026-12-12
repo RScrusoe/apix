@@ -162,9 +162,14 @@ dependencies = [
  "apix-core",
  "apix-format",
  "apix-http",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "png",
  "rune",
  "rune-kit",
+ "tokio",
 ]
 
 [[package]]

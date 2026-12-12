@@ -73,8 +73,15 @@ impl Printer<'_> {
                         return None;
                     }
                     self.out.push(bytes[at] as char);
-                    self.stack.push(Frame { is_object, has_items: false });
-                    self.expect = if is_object { Expect::KeyOrEnd } else { Expect::ArrayItemOrEnd };
+                    self.stack.push(Frame {
+                        is_object,
+                        has_items: false,
+                    });
+                    self.expect = if is_object {
+                        Expect::KeyOrEnd
+                    } else {
+                        Expect::ArrayItemOrEnd
+                    };
                     at += 1;
                 }
                 b'}' | b']' => {
@@ -87,7 +94,11 @@ impl Printer<'_> {
                     }
                     let in_object = self.stack.last()?.is_object;
                     self.out.push(',');
-                    self.expect = if in_object { Expect::Key } else { Expect::ArrayItem };
+                    self.expect = if in_object {
+                        Expect::Key
+                    } else {
+                        Expect::ArrayItem
+                    };
                     at += 1;
                 }
                 b':' => {
@@ -131,7 +142,8 @@ impl Printer<'_> {
     fn close(&mut self, is_object: bool) -> Option<()> {
         let allowed_here = matches!(
             (is_object, self.expect),
-            (true, Expect::KeyOrEnd | Expect::CommaOrEnd) | (false, Expect::ArrayItemOrEnd | Expect::CommaOrEnd)
+            (true, Expect::KeyOrEnd | Expect::CommaOrEnd)
+                | (false, Expect::ArrayItemOrEnd | Expect::CommaOrEnd)
         );
         let frame = self.stack.pop()?;
         if !allowed_here || frame.is_object != is_object {
@@ -160,7 +172,11 @@ impl Printer<'_> {
     }
 
     fn after_value(&self) -> Expect {
-        if self.stack.is_empty() { Expect::Done } else { Expect::CommaOrEnd }
+        if self.stack.is_empty() {
+            Expect::Done
+        } else {
+            Expect::CommaOrEnd
+        }
     }
 
     fn newline_and_indent(&mut self, depth: usize) {
@@ -206,7 +222,12 @@ fn number_end(bytes: &[u8], start: usize) -> usize {
 }
 
 fn is_valid_number(text: &[u8]) -> bool {
-    let digits = |from: usize| text[from..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let digits = |from: usize| {
+        text[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
     let mut at = usize::from(text.first() == Some(&b'-'));
     match text.get(at) {
         Some(b'0') => at += 1,
@@ -260,7 +281,10 @@ pub(crate) fn lex_line(
     while at < bytes.len() {
         let byte = bytes[at];
         let (end, token) = match byte {
-            b' ' | b'\t' | b'\r' => (run(bytes, at, |b| matches!(b, b' ' | b'\t' | b'\r')), Token::Plain),
+            b' ' | b'\t' | b'\r' => (
+                run(bytes, at, |b| matches!(b, b' ' | b'\t' | b'\r')),
+                Token::Plain,
+            ),
             b'{' | b'}' | b'[' | b']' | b',' | b':' => (at + 1, Token::Punct),
             b'"' => match closing_quote(bytes, at + 1) {
                 Some(end) => (end, string_or_key(bytes, end)),
@@ -270,11 +294,15 @@ pub(crate) fn lex_line(
                 }
             },
             b'-' | b'+' | b'.' | b'0'..=b'9' => (
-                run(bytes, at, |b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')),
+                run(bytes, at, |b| {
+                    matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                }),
                 Token::Number,
             ),
             _ if byte.is_ascii_alphabetic() => {
-                let end = run(bytes, at, |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
+                let end = run(bytes, at, |b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+                });
                 let token = if matches!(&bytes[at..end], b"true" | b"false" | b"null") {
                     Token::Literal
                 } else {
@@ -291,14 +319,29 @@ pub(crate) fn lex_line(
 }
 
 fn run(bytes: &[u8], start: usize, belongs: impl Fn(u8) -> bool) -> usize {
-    start + bytes[start..].iter().take_while(|&&byte| belongs(byte)).count()
+    start
+        + bytes[start..]
+            .iter()
+            .take_while(|&&byte| belongs(byte))
+            .count()
 }
 
 fn is_unclassified(byte: u8) -> bool {
     !(byte.is_ascii_alphanumeric()
         || matches!(
             byte,
-            b' ' | b'\t' | b'\r' | b'{' | b'}' | b'[' | b']' | b',' | b':' | b'"' | b'-' | b'+' | b'.'
+            b' ' | b'\t'
+                | b'\r'
+                | b'{'
+                | b'}'
+                | b'['
+                | b']'
+                | b','
+                | b':'
+                | b'"'
+                | b'-'
+                | b'+'
+                | b'.'
         ))
 }
 
@@ -315,8 +358,14 @@ fn closing_quote(bytes: &[u8], from: usize) -> Option<usize> {
 }
 
 fn string_or_key(bytes: &[u8], end: usize) -> Token {
-    let next = bytes[end..].iter().find(|byte| !matches!(byte, b' ' | b'\t' | b'\r'));
-    if next == Some(&b':') { Token::Key } else { Token::String }
+    let next = bytes[end..]
+        .iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r'));
+    if next == Some(&b':') {
+        Token::Key
+    } else {
+        Token::String
+    }
 }
 
 #[cfg(test)]
@@ -362,7 +411,14 @@ mod tests {
     #[test]
     fn preserves_exact_number_text() {
         let out = pretty("[12345678901234567890123,1.0,-0.0,1E+10,2e-3,0.10]");
-        for number in ["12345678901234567890123", "1.0", "-0.0", "1E+10", "2e-3", "0.10"] {
+        for number in [
+            "12345678901234567890123",
+            "1.0",
+            "-0.0",
+            "1E+10",
+            "2e-3",
+            "0.10",
+        ] {
             assert!(out.contains(number), "{number} in {out}");
         }
     }
@@ -383,9 +439,34 @@ mod tests {
     #[test]
     fn rejects_invalid_json() {
         for input in [
-            "", "   ", "{", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "{1:2}", "[1 2]", "01", "1.", "-", "1e", "tru",
-            "truex", "{\"a\":1}}", "[1] [2]", "\"abc", "\"a\nb\"", "\"\\x\"", "\"\\u12G4\"", "}", "[}", "{]", ",",
-            "{\"a\":}", "nul", "[\"a\":1]", "{\"a\",1}",
+            "",
+            "   ",
+            "{",
+            "[1,]",
+            "{\"a\":1,}",
+            "{\"a\" 1}",
+            "{1:2}",
+            "[1 2]",
+            "01",
+            "1.",
+            "-",
+            "1e",
+            "tru",
+            "truex",
+            "{\"a\":1}}",
+            "[1] [2]",
+            "\"abc",
+            "\"a\nb\"",
+            "\"\\x\"",
+            "\"\\u12G4\"",
+            "}",
+            "[}",
+            "{]",
+            ",",
+            "{\"a\":}",
+            "nul",
+            "[\"a\":1]",
+            "{\"a\",1}",
         ] {
             assert!(pretty_print(input).is_none(), "should reject {input:?}");
         }
@@ -401,17 +482,28 @@ mod tests {
 
     fn lex(line: &str, state: LineState) -> (Vec<(String, Token)>, LineState) {
         let mut spans = Vec::new();
-        let end = lex_line(line, state, &mut |range, token| spans.push((line[range].to_string(), token)));
+        let end = lex_line(line, state, &mut |range, token| {
+            spans.push((line[range].to_string(), token))
+        });
         (spans, end)
     }
 
     #[test]
     fn lexes_key_value_line() {
-        let (spans, end) = lex("  \"a\": [1, -2.5e3, true, null, \"s\"],", LineState::Normal);
+        let (spans, end) = lex(
+            "  \"a\": [1, -2.5e3, true, null, \"s\"],",
+            LineState::Normal,
+        );
         let tokens: Vec<Token> = spans.iter().map(|(_, token)| *token).collect();
         assert_eq!(spans[1], ("\"a\"".to_string(), Token::Key));
         assert!(tokens.contains(&Token::Number));
-        assert_eq!(spans.iter().filter(|(_, token)| *token == Token::Literal).count(), 2);
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|(_, token)| *token == Token::Literal)
+                .count(),
+            2
+        );
         assert_eq!(spans.last().unwrap(), &(",".to_string(), Token::Punct));
         assert_eq!(end, LineState::Normal);
     }
@@ -432,6 +524,10 @@ mod tests {
     fn unknown_text_is_error_token() {
         let (spans, _) = lex("hello é!", LineState::Normal);
         assert_eq!(spans[0], ("hello".to_string(), Token::Error));
-        assert!(spans.iter().any(|(text, token)| text.contains('é') && *token == Token::Error));
+        assert!(
+            spans
+                .iter()
+                .any(|(text, token)| text.contains('é') && *token == Token::Error)
+        );
     }
 }

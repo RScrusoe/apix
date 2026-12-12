@@ -194,7 +194,9 @@ fn push_ansi_escape(escape: char, chars: &mut Input, bytes: &mut Vec<u8>) {
 fn take_digits(chars: &mut Input, radix: u32, max: usize) -> Option<u32> {
     let mut value: Option<u32> = None;
     for _ in 0..max {
-        let Some(digit) = chars.peek().and_then(|next| next.to_digit(radix)) else { break };
+        let Some(digit) = chars.peek().and_then(|next| next.to_digit(radix)) else {
+            break;
+        };
         chars.next();
         value = Some(value.unwrap_or(0).saturating_mul(radix) + digit);
     }
@@ -261,7 +263,10 @@ mod tests {
 
     #[test]
     fn ansi_c_json_body_like_chrome_emits() {
-        assert_eq!(words(r#"$'{"a":"it\'s","b":"é"}'"#), [r#"{"a":"it's","b":"é"}"#]);
+        assert_eq!(
+            words(r#"$'{"a":"it\'s","b":"é"}'"#),
+            [r#"{"a":"it's","b":"é"}"#]
+        );
     }
 
     #[test]
@@ -292,14 +297,22 @@ mod tests {
 
     #[test]
     fn stops_at_shell_operators() {
-        for input in ["curl a | jq .", "curl a && echo", "curl a; echo", "curl a & bg"] {
+        for input in [
+            "curl a | jq .",
+            "curl a && echo",
+            "curl a; echo",
+            "curl a & bg",
+        ] {
             assert_eq!(words(input), ["curl", "a"], "{input}");
         }
     }
 
     #[test]
     fn operators_inside_quotes_do_not_stop() {
-        assert_eq!(words("curl 'a|b;c&d' \"e&&f\""), ["curl", "a|b;c&d", "e&&f"]);
+        assert_eq!(
+            words("curl 'a|b;c&d' \"e&&f\""),
+            ["curl", "a|b;c&d", "e&&f"]
+        );
     }
 
     #[test]

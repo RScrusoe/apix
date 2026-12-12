@@ -35,7 +35,12 @@ pub fn detect(content_type: Option<&str>, body: &[u8]) -> Kind {
 }
 
 fn classify_media_type(content_type: &str) -> Declared {
-    let essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let Some((main_type, subtype)) = essence.split_once('/') else {
         return Declared::Unknown;
     };
@@ -45,7 +50,12 @@ fn classify_media_type(content_type: &str) -> Declared {
         Declared::Kind(Kind::Html)
     } else if subtype == "xml" || subtype.ends_with("+xml") {
         Declared::Kind(Kind::Xml)
-    } else if main_type == "text" || matches!(subtype, "javascript" | "x-javascript" | "ecmascript" | "css") {
+    } else if main_type == "text"
+        || matches!(
+            subtype,
+            "javascript" | "x-javascript" | "ecmascript" | "css"
+        )
+    {
         Declared::Kind(Kind::Text)
     } else if BINARY_TYPES.contains(&main_type) || BINARY_SUBTYPES.contains(&subtype) {
         Declared::Binary
@@ -86,7 +96,10 @@ fn sniff_markup(content: &[u8]) -> Kind {
 }
 
 fn trim_leading_whitespace(bytes: &[u8]) -> &[u8] {
-    let start = bytes.iter().position(|byte| !byte.is_ascii_whitespace()).unwrap_or(bytes.len());
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
     &bytes[start..]
 }
 
@@ -95,7 +108,10 @@ fn looks_binary(body: &[u8]) -> bool {
     if sample.contains(&0) {
         return true;
     }
-    let invalid_bytes: usize = sample.utf8_chunks().map(|chunk| chunk.invalid().len()).sum();
+    let invalid_bytes: usize = sample
+        .utf8_chunks()
+        .map(|chunk| chunk.invalid().len())
+        .sum();
     invalid_bytes * 100 > sample.len() * INVALID_UTF8_BINARY_PERCENT
 }
 
@@ -123,7 +139,12 @@ mod tests {
 
     #[test]
     fn xml_media_types() {
-        for ct in ["application/xml", "text/xml; charset=utf-8", "application/atom+xml", "image/svg+xml"] {
+        for ct in [
+            "application/xml",
+            "text/xml; charset=utf-8",
+            "application/atom+xml",
+            "image/svg+xml",
+        ] {
             assert_eq!(kind(ct, b"<a/>"), Kind::Xml, "{ct}");
         }
     }
@@ -136,14 +157,25 @@ mod tests {
 
     #[test]
     fn text_media_types() {
-        for ct in ["text/plain", "text/csv", "application/javascript", "text/css", "application/x-javascript"] {
+        for ct in [
+            "text/plain",
+            "text/csv",
+            "application/javascript",
+            "text/css",
+            "application/x-javascript",
+        ] {
             assert_eq!(kind(ct, b"hello"), Kind::Text, "{ct}");
         }
     }
 
     #[test]
     fn declared_binary_media_types() {
-        for ct in ["image/png", "application/pdf", "audio/mpeg", "application/zip"] {
+        for ct in [
+            "image/png",
+            "application/pdf",
+            "audio/mpeg",
+            "application/zip",
+        ] {
             assert_eq!(kind(ct, b"plain ascii"), Kind::Binary, "{ct}");
         }
     }
@@ -158,7 +190,10 @@ mod tests {
     fn sniffs_when_content_type_missing_or_generic() {
         assert_eq!(detect(None, b"  {\"a\":1}"), Kind::Json);
         assert_eq!(detect(None, b"[1,2]"), Kind::Json);
-        assert_eq!(detect(Some("application/octet-stream"), b"{\"a\":1}"), Kind::Json);
+        assert_eq!(
+            detect(Some("application/octet-stream"), b"{\"a\":1}"),
+            Kind::Json
+        );
         assert_eq!(detect(None, b"<?xml version=\"1.0\"?><a/>"), Kind::Xml);
         assert_eq!(detect(None, b"<root><a/></root>"), Kind::Xml);
         assert_eq!(detect(None, b"<!DOCTYPE html><html></html>"), Kind::Html);
@@ -175,8 +210,14 @@ mod tests {
 
     #[test]
     fn sniffs_binary() {
-        assert_eq!(detect(None, &[0x89, b'P', b'N', b'G', 0, 1, 2]), Kind::Binary);
-        assert_eq!(detect(None, &[0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8]), Kind::Binary);
+        assert_eq!(
+            detect(None, &[0x89, b'P', b'N', b'G', 0, 1, 2]),
+            Kind::Binary
+        );
+        assert_eq!(
+            detect(None, &[0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8]),
+            Kind::Binary
+        );
     }
 
     #[test]

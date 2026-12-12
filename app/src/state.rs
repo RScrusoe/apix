@@ -330,18 +330,19 @@ mod tests {
     use std::sync::Arc;
 
     use apix_core::Response;
+    use apix_format::{Document, Kind};
 
     use super::*;
-    use crate::lines::TextLines;
 
     fn reply(body: &str) -> Reply {
         Reply {
+            secure: false,
             response: Response {
                 status: 200,
                 reason: "OK".into(),
                 ..Response::default()
             },
-            lines: Arc::new(TextLines::plain(body)),
+            lines: Arc::new(Document::from_text(Kind::Text, body)),
         }
     }
 

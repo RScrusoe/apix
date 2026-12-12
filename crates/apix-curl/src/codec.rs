@@ -15,8 +15,10 @@ pub fn percent_encode(raw: &str) -> String {
 }
 
 pub fn percent_decode(raw: &str) -> String {
-    let plus_as_space: Vec<u8> =
-        raw.bytes().map(|byte| if byte == b'+' { b' ' } else { byte }).collect();
+    let plus_as_space: Vec<u8> = raw
+        .bytes()
+        .map(|byte| if byte == b'+' { b' ' } else { byte })
+        .collect();
     decode_escapes(&plus_as_space)
 }
 
@@ -25,7 +27,9 @@ fn decode_escapes(input: &[u8]) -> String {
     let mut index = 0;
     while index < input.len() {
         let hex = |offset: usize| {
-            input.get(index + offset).and_then(|byte| (*byte as char).to_digit(16))
+            input
+                .get(index + offset)
+                .and_then(|byte| (*byte as char).to_digit(16))
         };
         if let (b'%', Some(high), Some(low)) = (input[index], hex(1), hex(2)) {
             decoded.push((high * 16 + low) as u8);
@@ -70,8 +74,14 @@ pub fn shell_quote(raw: &str) -> String {
 /// Bare when every character is shell-safe, quoted otherwise.
 pub fn shell_word(raw: &str) -> String {
     let safe = !raw.is_empty()
-        && raw.chars().all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch));
-    if safe { raw.to_string() } else { shell_quote(raw) }
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch));
+    if safe {
+        raw.to_string()
+    } else {
+        shell_quote(raw)
+    }
 }
 
 #[cfg(test)]

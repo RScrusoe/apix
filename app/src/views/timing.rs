@@ -15,8 +15,9 @@ pub struct Segment {
     pub duration: Option<Duration>,
 }
 
-/// dns/connect/tls are `None` when a pooled connection was reused; tls is also `None` on plain http.
-pub fn segments(timing: &Timing) -> Vec<Segment> {
+/// dns/connect/tls are `None` when a pooled connection was reused; plain http never has a tls
+/// phase, so it is hidden there rather than shown as "reused".
+pub fn segments(timing: &Timing, secure: bool) -> Vec<Segment> {
     let mut all = vec![
         Segment {
             label: "dns",
@@ -27,7 +28,7 @@ pub fn segments(timing: &Timing) -> Vec<Segment> {
             duration: timing.connect,
         },
     ];
-    if timing.tls.is_some() || timing.connect.is_none() {
+    if secure {
         all.push(Segment {
             label: "tls",
             duration: timing.tls,
@@ -54,9 +55,9 @@ fn color_of(t: &Theme, label: &str) -> Color {
     }
 }
 
-pub fn view(s: &State, timing: &Timing) -> El {
+pub fn view(s: &State, timing: &Timing, secure: bool) -> El {
     let t = &s.theme;
-    let parts = segments(timing);
+    let parts = segments(timing, secure);
     let mut bar = row().key("timing-bar").w_full().h(6.0).gap(2.0).radius(3.0);
     for part in parts.iter().filter(|p| p.duration.is_some()) {
         let micros = part.duration.map_or(0, |d| d.as_micros()).max(1) as f32;
@@ -115,7 +116,7 @@ mod tests {
             download: ms(4),
             total: ms(69),
         };
-        let labels: Vec<_> = segments(&timing).iter().map(|p| p.label).collect();
+        let labels: Vec<_> = segments(&timing, true).iter().map(|p| p.label).collect();
         assert_eq!(labels, ["dns", "connect", "tls", "ttfb", "download"]);
     }
 
@@ -129,9 +130,9 @@ mod tests {
             download: ms(4),
             total: ms(34),
         };
-        let all = segments(&timing);
-        assert_eq!(all[0].duration, None);
-        assert_eq!(all[1].duration, None);
+        let all = segments(&timing, true);
+        assert!(all[..3].iter().all(|p| p.duration.is_none()));
+        assert_eq!(all.len(), 5);
     }
 
     #[test]
@@ -144,6 +145,6 @@ mod tests {
             download: ms(4),
             total: ms(49),
         };
-        assert!(segments(&timing).iter().all(|p| p.label != "tls"));
+        assert!(segments(&timing, false).iter().all(|p| p.label != "tls"));
     }
 }

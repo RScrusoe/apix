@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apix_core::{Method, Response, Size, Timing};
+use apix_format::{Document, Kind};
 use apix_http::SendError;
 use rune::TextEdit;
 
-use crate::lines::TextLines;
 use crate::state::{Outcome, State};
 use crate::transport::Reply;
 
@@ -71,7 +71,8 @@ pub fn reply_with_body(body: &str) -> Reply {
     };
     Reply {
         response,
-        lines: Arc::new(TextLines::json(body)),
+        secure: true,
+        lines: Arc::new(Document::from_text(Kind::Json, body)),
     }
 }
 

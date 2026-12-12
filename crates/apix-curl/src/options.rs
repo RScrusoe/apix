@@ -19,8 +19,18 @@ struct Spec {
     support: Support,
 }
 
-const fn spec(name: &'static str, short: Option<char>, takes_value: bool, support: Support) -> Spec {
-    Spec { name, short, takes_value, support }
+const fn spec(
+    name: &'static str,
+    short: Option<char>,
+    takes_value: bool,
+    support: Support,
+) -> Spec {
+    Spec {
+        name,
+        short,
+        takes_value,
+        support,
+    }
 }
 
 const fn used(name: &'static str, short: Option<char>, takes_value: bool) -> Spec {
@@ -278,11 +288,15 @@ fn take_value(
 fn record(spec: &Spec, value: Option<String>, args: &mut Args, notes: &mut Vec<String>) {
     match spec.support {
         Support::Used if spec.name == "next" => args.stopped_at_next = true,
-        Support::Used => args.occurrences.push(Occurrence { name: spec.name, value }),
+        Support::Used => args.occurrences.push(Occurrence {
+            name: spec.name,
+            value,
+        }),
         Support::Silent => {}
-        Support::Noted => {
-            push_note(notes, format!("`--{}` is not supported and was ignored", spec.name))
-        }
+        Support::Noted => push_note(
+            notes,
+            format!("`--{}` is not supported and was ignored", spec.name),
+        ),
     }
 }
 
@@ -308,7 +322,10 @@ mod tests {
     }
 
     fn pairs(args: &Args) -> Vec<(&'static str, Option<&str>)> {
-        args.occurrences.iter().map(|o| (o.name, o.value.as_deref())).collect()
+        args.occurrences
+            .iter()
+            .map(|o| (o.name, o.value.as_deref()))
+            .collect()
     }
 
     #[test]
@@ -316,7 +333,12 @@ mod tests {
         let (args, _) = scan("--request GET -X PUT --data-ascii a -d b");
         assert_eq!(
             pairs(&args),
-            [("request", Some("GET")), ("request", Some("PUT")), ("data", Some("a")), ("data", Some("b"))]
+            [
+                ("request", Some("GET")),
+                ("request", Some("PUT")),
+                ("data", Some("a")),
+                ("data", Some("b"))
+            ]
         );
     }
 

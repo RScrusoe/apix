@@ -34,9 +34,16 @@ fn formats_fifty_megabytes_of_json_in_under_a_second() {
     let document = Document::prepare(Some("application/json"), body.as_bytes());
     let elapsed = started.elapsed();
 
-    println!("prepared {} MB into {} lines in {elapsed:?}", body.len() / (1024 * 1024), document.line_count());
+    println!(
+        "prepared {} MB into {} lines in {elapsed:?}",
+        body.len() / (1024 * 1024),
+        document.line_count()
+    );
     assert_eq!(document.kind(), Kind::Json);
-    assert!(document.line_count() > 1_000_000, "should have been pretty printed");
+    assert!(
+        document.line_count() > 1_000_000,
+        "should have been pretty printed"
+    );
     assert_eq!(document.line(0), "[");
     assert!(!document.spans(5).is_empty());
     assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");

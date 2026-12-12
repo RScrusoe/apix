@@ -9,16 +9,18 @@ use crate::fmt;
 use crate::state::{Action, State};
 use crate::theme::{font, radius, space};
 
-use super::keycaps;
+use super::{Clearance, keycaps};
 
-pub fn view(s: &State) -> El {
+pub fn view(s: &State, clearance: Clearance) -> El {
     row()
         .key("url-bar")
         .w_full()
+        .h(space::TITLEBAR)
         .gap(space::SM)
-        .px(space::LG)
-        .py(space::MD)
+        .pl(clearance.leading)
+        .pr(clearance.trailing)
         .center_y()
+        .window_drag()
         .child(method_pill(s))
         .child(url_field(s))
         .child(send_button(s))

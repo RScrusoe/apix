@@ -72,7 +72,11 @@ pub struct KeyValue {
 
 impl KeyValue {
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { name: name.into(), value: value.into(), enabled: true }
+        Self {
+            name: name.into(),
+            value: value.into(),
+            enabled: true,
+        }
     }
 }
 
@@ -87,7 +91,11 @@ fn is_true(value: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartValue {
     Text(String),
-    File { path: PathBuf, filename: Option<String>, content_type: Option<String> },
+    File {
+        path: PathBuf,
+        filename: Option<String>,
+        content_type: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,11 +111,17 @@ pub enum Body {
     #[default]
     None,
     /// Raw text; the content type is a hint for editing and the default Content-Type header.
-    Raw { text: String, content_type: String },
+    Raw {
+        text: String,
+        content_type: String,
+    },
     /// application/x-www-form-urlencoded
     Form(Vec<KeyValue>),
     Multipart(Vec<Part>),
-    Binary { path: PathBuf, content_type: Option<String> },
+    Binary {
+        path: PathBuf,
+        content_type: Option<String>,
+    },
 }
 
 impl Body {
@@ -119,9 +133,11 @@ impl Body {
             Body::Raw { content_type, .. } if content_type.is_empty() => None,
             Body::Raw { content_type, .. } => Some(content_type),
             Body::Form(_) => Some("application/x-www-form-urlencoded"),
-            Body::Binary { content_type, .. } => {
-                Some(content_type.as_deref().unwrap_or("application/octet-stream"))
-            }
+            Body::Binary { content_type, .. } => Some(
+                content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+            ),
         }
     }
 }
@@ -139,7 +155,10 @@ pub struct Request {
 
 impl Request {
     pub fn get(url: impl Into<String>) -> Self {
-        Self { url: url.into(), ..Self::default() }
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
     }
 
     /// Headers on the wire before the client adds its own: enabled user headers, then auth,
@@ -152,13 +171,16 @@ impl Request {
             .map(|header| (header.name.clone(), header.value.clone()))
             .collect();
         if let Some(header) = self.auth.header() {
-            let taken = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(&header.0));
+            let taken = headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(&header.0));
             if !taken {
                 headers.push(header);
             }
         }
-        let has_content_type =
-            headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        let has_content_type = headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
         if let (false, Some(content_type)) = (has_content_type, self.body.default_content_type()) {
             headers.push(("Content-Type".to_string(), content_type.to_string()));
         }
@@ -241,11 +263,17 @@ mod tests {
         let request = Request {
             headers: vec![
                 KeyValue::new("Accept", "*/*"),
-                KeyValue { enabled: false, ..KeyValue::new("X-Off", "1") },
+                KeyValue {
+                    enabled: false,
+                    ..KeyValue::new("X-Off", "1")
+                },
                 KeyValue::new(" ", "blank"),
             ],
             auth: Auth::Bearer { token: "t".into() },
-            body: Body::Raw { text: "{}".into(), content_type: "application/json".into() },
+            body: Body::Raw {
+                text: "{}".into(),
+                content_type: "application/json".into(),
+            },
             ..Request::default()
         };
         assert_eq!(
@@ -274,7 +302,10 @@ mod tests {
 
     #[test]
     fn multipart_leaves_content_type_to_the_client() {
-        let request = Request { body: Body::Multipart(vec![]), ..Request::default() };
+        let request = Request {
+            body: Body::Multipart(vec![]),
+            ..Request::default()
+        };
         assert!(request.effective_headers().is_empty());
     }
 
@@ -292,7 +323,11 @@ mod tests {
             ("https://x.io/p#top", "https://x.io/p?api%20key=a%26b#top"),
         ];
         for (url, expected) in cases {
-            let request = Request { url: url.into(), auth: auth.clone(), ..Request::default() };
+            let request = Request {
+                url: url.into(),
+                auth: auth.clone(),
+                ..Request::default()
+            };
             assert_eq!(request.effective_url(), expected);
         }
     }

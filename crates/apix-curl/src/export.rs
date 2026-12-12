@@ -63,12 +63,18 @@ fn header_arguments(request: &Request) -> Vec<String> {
     let mut arguments: Vec<String> = headers
         .iter()
         .map(|(name, value)| {
-            let line = if value.is_empty() { format!("{name};") } else { format!("{name}: {value}") };
+            let line = if value.is_empty() {
+                format!("{name};")
+            } else {
+                format!("{name}: {value}")
+            };
             format!("-H {}", shell_quote(&line))
         })
         .collect();
-    let has_content_type =
-        request.effective_headers().iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    let has_content_type = request
+        .effective_headers()
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
     if matches!(&request.body, Body::Raw { .. }) && !has_content_type {
         arguments.push("-H 'Content-Type:'".to_string());
     }
@@ -81,9 +87,10 @@ fn basic_auth_argument(request: &Request) -> Option<String> {
         .iter()
         .any(|header| header.enabled && header.name.eq_ignore_ascii_case("authorization"));
     match &request.auth {
-        Auth::Basic { username, password } if !user_set_authorization => {
-            Some(format!("-u {}", shell_quote(&format!("{username}:{password}"))))
-        }
+        Auth::Basic { username, password } if !user_set_authorization => Some(format!(
+            "-u {}",
+            shell_quote(&format!("{username}:{password}"))
+        )),
         _ => None,
     }
 }
@@ -96,15 +103,24 @@ fn body_arguments(body: &Body) -> Vec<String> {
             .iter()
             .filter(|row| row.enabled)
             .map(|row| {
-                let pair = format!("{}={}", percent_encode(&row.name), percent_encode(&row.value));
+                let pair = format!(
+                    "{}={}",
+                    percent_encode(&row.name),
+                    percent_encode(&row.value)
+                );
                 format!("-d {}", shell_quote(&pair))
             })
             .collect(),
-        Body::Multipart(parts) => {
-            parts.iter().filter(|part| part.enabled).map(export_field).collect()
-        }
+        Body::Multipart(parts) => parts
+            .iter()
+            .filter(|part| part.enabled)
+            .map(export_field)
+            .collect(),
         Body::Binary { path, .. } => {
-            vec![format!("--data-binary {}", shell_quote(&format!("@{}", path.to_string_lossy())))]
+            vec![format!(
+                "--data-binary {}",
+                shell_quote(&format!("@{}", path.to_string_lossy()))
+            )]
         }
     }
 }

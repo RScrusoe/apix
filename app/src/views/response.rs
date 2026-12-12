@@ -57,7 +57,7 @@ fn success(s: &State, reply: &Reply) -> El {
                 .color(t.text_muted),
         )
         .child(
-            text(fmt::bytes(response.size.body_decoded))
+            text(fmt::size_summary(&response.size))
                 .key("size")
                 .font(font::NUMERIC)
                 .color(t.text_muted),
@@ -68,7 +68,7 @@ fn success(s: &State, reply: &Reply) -> El {
         .px(space::LG)
         .py(space::MD)
         .child(summary)
-        .child(timing::view(s, &response.timing));
+        .child(timing::view(s, &response.timing, reply.secure));
 
     let body = match s.tab {
         Tab::Body => body_viewer::view(s, &reply.lines),

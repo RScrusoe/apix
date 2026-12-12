@@ -44,7 +44,11 @@ pub fn looks_like_curl(input: &str) -> bool {
 }
 
 fn is_curl_program(word: &str) -> bool {
-    let program = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+    let program = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
     program == "curl" || program == "curl.exe"
 }
 
@@ -66,7 +70,11 @@ pub fn parse(input: &str) -> Result<Parsed, ParseError> {
     }
 
     let mut positionals = args.positionals.into_iter();
-    let url = draft.url.take().or_else(|| positionals.next()).ok_or(ParseError::MissingUrl)?;
+    let url = draft
+        .url
+        .take()
+        .or_else(|| positionals.next())
+        .ok_or(ParseError::MissingUrl)?;
     if positionals.next().is_some() {
         notes.push("several URLs were given; only the first was imported".to_string());
     }
@@ -110,7 +118,11 @@ impl Draft {
             "form" => self.form.extend(parse_field(value, true, notes)),
             "form-string" => self.form.extend(parse_field(value, false, notes)),
             "user" => self.auth = basic_auth(value, notes),
-            "oauth2-bearer" => self.auth = Auth::Bearer { token: value.to_string() },
+            "oauth2-bearer" => {
+                self.auth = Auth::Bearer {
+                    token: value.to_string(),
+                }
+            }
             "cookie" => self.add_cookie(value, notes),
             "user-agent" => self.headers.push(KeyValue::new("User-Agent", value)),
             "referer" => {
@@ -150,7 +162,8 @@ impl Draft {
     fn remove_builtin_header(&mut self, name: &str, notes: &mut Vec<String>) {
         if name.eq_ignore_ascii_case("content-type") {
             self.content_type_removed = true;
-            self.headers.retain(|header| !header.name.eq_ignore_ascii_case("content-type"));
+            self.headers
+                .retain(|header| !header.name.eq_ignore_ascii_case("content-type"));
         } else {
             notes.push(format!("removing the `{name}` header is not supported"));
         }
@@ -158,7 +171,10 @@ impl Draft {
 
     fn add_data(&mut self, value: &str, binary: bool) {
         match value.strip_prefix('@') {
-            Some(path) => self.data.push(DataSource::File { path: path.to_string(), binary }),
+            Some(path) => self.data.push(DataSource::File {
+                path: path.to_string(),
+                binary,
+            }),
             None => self.data.push(DataSource::Text(value.to_string())),
         }
     }
@@ -170,22 +186,32 @@ impl Draft {
             (Some(eq), at) if at.is_none_or(|at| eq < at) => {
                 let (name, content) = (&value[..eq], &value[eq + 1..]);
                 let encoded = percent_encode(content);
-                let text = if name.is_empty() { encoded } else { format!("{name}={encoded}") };
+                let text = if name.is_empty() {
+                    encoded
+                } else {
+                    format!("{name}={encoded}")
+                };
                 self.data.push(DataSource::Text(text));
             }
-            (_, Some(_)) => {
-                notes.push(format!("`--data-urlencode {value}` reads a file and was ignored"))
-            }
+            (_, Some(_)) => notes.push(format!(
+                "`--data-urlencode {value}` reads a file and was ignored"
+            )),
             _ => self.data.push(DataSource::Text(percent_encode(value))),
         }
     }
 
     fn add_cookie(&mut self, value: &str, notes: &mut Vec<String>) {
         if !value.contains('=') {
-            notes.push(format!("cookie file `{value}` is not read; cookies were not imported"));
+            notes.push(format!(
+                "cookie file `{value}` is not read; cookies were not imported"
+            ));
             return;
         }
-        match self.headers.iter_mut().find(|header| header.name.eq_ignore_ascii_case("cookie")) {
+        match self
+            .headers
+            .iter_mut()
+            .find(|header| header.name.eq_ignore_ascii_case("cookie"))
+        {
             Some(existing) => existing.value = format!("{}; {value}", existing.value),
             None => self.headers.push(KeyValue::new("Cookie", value)),
         }
@@ -195,8 +221,14 @@ impl Draft {
         self.promote_authorization_header();
         let had_data = !self.data.is_empty() || !self.form.is_empty();
         let (body, url) = self.build_body_and_url(url, notes);
-        if self.json && !self.headers.iter().any(|h| h.name.eq_ignore_ascii_case("accept")) {
-            self.headers.push(KeyValue::new("Accept", "application/json"));
+        if self.json
+            && !self
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("accept"))
+        {
+            self.headers
+                .push(KeyValue::new("Accept", "application/json"));
         }
         let inferred_method = if self.head {
             Method::Head
@@ -206,15 +238,24 @@ impl Draft {
             Method::Get
         };
         let method = self.method.take().unwrap_or(inferred_method);
-        Request { name: String::new(), method, url, headers: self.headers, auth: self.auth, body }
+        Request {
+            name: String::new(),
+            method,
+            url,
+            headers: self.headers,
+            auth: self.auth,
+            body,
+        }
     }
 
     fn promote_authorization_header(&mut self) {
         if self.auth != Auth::None {
             return;
         }
-        let Some(position) =
-            self.headers.iter().position(|h| h.name.eq_ignore_ascii_case("authorization"))
+        let Some(position) = self
+            .headers
+            .iter()
+            .position(|h| h.name.eq_ignore_ascii_case("authorization"))
         else {
             return;
         };
@@ -229,10 +270,12 @@ impl Draft {
             if !self.data.is_empty() {
                 notes.push("`--form` and `--data` cannot be combined; the data was ignored".into());
             }
-            self.headers.retain(|header| !is_multipart_content_type(header));
+            self.headers
+                .retain(|header| !is_multipart_content_type(header));
             return (Body::Multipart(std::mem::take(&mut self.form)), url);
         }
-        if let (false, [DataSource::File { path, binary: true }]) = (self.get, self.data.as_slice()) {
+        if let (false, [DataSource::File { path, binary: true }]) = (self.get, self.data.as_slice())
+        {
             let path = PathBuf::from(path);
             let content_type = self.take_content_type().filter(|ct| ct != OCTET_STREAM);
             return (Body::Binary { path, content_type }, url);
@@ -242,9 +285,9 @@ impl Draft {
         for source in std::mem::take(&mut self.data) {
             match source {
                 DataSource::Text(text) => texts.push(text),
-                DataSource::File { path, .. } => {
-                    notes.push(format!("body from file `@{path}` is not imported; use --data-binary on its own"))
-                }
+                DataSource::File { path, .. } => notes.push(format!(
+                    "body from file `@{path}` is not imported; use --data-binary on its own"
+                )),
             }
         }
         if texts.is_empty() {
@@ -266,7 +309,9 @@ impl Draft {
             None if self.content_type_removed => String::new(),
             None => URLENCODED.to_string(),
         };
-        let pairs = is_urlencoded(&content_type).then(|| parse_form_pairs(&text)).flatten();
+        let pairs = is_urlencoded(&content_type)
+            .then(|| parse_form_pairs(&text))
+            .flatten();
         match pairs {
             Some(pairs) => Body::Form(pairs),
             None => Body::Raw { text, content_type },
@@ -280,7 +325,8 @@ impl Draft {
             .rev()
             .find(|header| header.name.eq_ignore_ascii_case("content-type"))
             .map(|header| header.value.clone());
-        self.headers.retain(|header| !header.name.eq_ignore_ascii_case("content-type"));
+        self.headers
+            .retain(|header| !header.name.eq_ignore_ascii_case("content-type"));
         value
     }
 }
@@ -289,21 +335,34 @@ const OCTET_STREAM: &str = "application/octet-stream";
 
 fn is_multipart_content_type(header: &KeyValue) -> bool {
     header.name.eq_ignore_ascii_case("content-type")
-        && header.value.trim_start().to_ascii_lowercase().starts_with("multipart/form-data")
+        && header
+            .value
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/form-data")
 }
 
 fn is_urlencoded(content_type: &str) -> bool {
-    content_type.split(';').next().is_some_and(|essence| essence.trim().eq_ignore_ascii_case(URLENCODED))
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case(URLENCODED))
 }
 
 fn basic_auth(credentials: &str, notes: &mut Vec<String>) -> Auth {
     match credentials.split_once(':') {
-        Some((username, password)) => {
-            Auth::Basic { username: username.to_string(), password: password.to_string() }
-        }
+        Some((username, password)) => Auth::Basic {
+            username: username.to_string(),
+            password: password.to_string(),
+        },
         None => {
-            notes.push("`--user` without a password would prompt in curl; the password is empty".into());
-            Auth::Basic { username: credentials.to_string(), password: String::new() }
+            notes.push(
+                "`--user` without a password would prompt in curl; the password is empty".into(),
+            );
+            Auth::Basic {
+                username: credentials.to_string(),
+                password: String::new(),
+            }
         }
     }
 }
@@ -315,12 +374,17 @@ fn auth_from_header_value(value: &str) -> Option<Auth> {
         return None;
     }
     if scheme.eq_ignore_ascii_case("bearer") {
-        return Some(Auth::Bearer { token: credentials.to_string() });
+        return Some(Auth::Bearer {
+            token: credentials.to_string(),
+        });
     }
     if scheme.eq_ignore_ascii_case("basic") {
         let decoded = String::from_utf8(base64_decode(credentials)?).ok()?;
         let (username, password) = decoded.split_once(':')?;
-        return Some(Auth::Basic { username: username.to_string(), password: password.to_string() });
+        return Some(Auth::Basic {
+            username: username.to_string(),
+            password: password.to_string(),
+        });
     }
     None
 }
@@ -328,7 +392,8 @@ fn auth_from_header_value(value: &str) -> Option<Auth> {
 /// Only text that plainly looks like `a=1&b=2` becomes form rows; JSON or other payloads that
 /// happen to contain `=` must stay raw.
 fn parse_form_pairs(text: &str) -> Option<Vec<KeyValue>> {
-    let looks_structured = (text.starts_with('{') && !text.starts_with("{{")) || text.starts_with('[');
+    let looks_structured =
+        (text.starts_with('{') && !text.starts_with("{{")) || text.starts_with('[');
     if text.is_empty() || looks_structured || text.contains(['\n', '\r']) {
         return None;
     }
@@ -353,7 +418,9 @@ fn append_query(url: &str, query: &str) -> String {
     } else {
         "&"
     };
-    let fragment = fragment.map(|fragment| format!("#{fragment}")).unwrap_or_default();
+    let fragment = fragment
+        .map(|fragment| format!("#{fragment}"))
+        .unwrap_or_default();
     format!("{base}{separator}{query}{fragment}")
 }
 

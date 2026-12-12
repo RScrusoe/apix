@@ -7,7 +7,8 @@ use crate::line_state::{LineState, RawElement};
 
 const MAX_INDENT_DEPTH: usize = 128;
 const VOID_HTML_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
 ];
 /// Content of these is kept verbatim: whitespace is significant or it is not markup at all.
 const VERBATIM_ELEMENTS: &[&str] = &["script", "style", "pre", "textarea"];
@@ -31,8 +32,17 @@ enum Tok {
     Comment(usize, usize),
     Cdata(usize, usize),
     Declaration(usize, usize),
-    Open { start: usize, end: usize, name_end: usize, self_closing: bool },
-    Close { start: usize, end: usize, name_end: usize },
+    Open {
+        start: usize,
+        end: usize,
+        name_end: usize,
+        self_closing: bool,
+    },
+    Close {
+        start: usize,
+        end: usize,
+        name_end: usize,
+    },
     Verbatim(usize, usize),
 }
 
@@ -65,12 +75,14 @@ impl Lexer<'_> {
         }
         let rest = &bytes[start..];
         if rest.starts_with(b"<!--") {
-            let end = memmem::find(&bytes[start + 4..], b"-->").map_or(bytes.len(), |at| start + 4 + at + 3);
+            let end = memmem::find(&bytes[start + 4..], b"-->")
+                .map_or(bytes.len(), |at| start + 4 + at + 3);
             self.pos = end;
             return Some(Tok::Comment(start, end));
         }
         if rest.starts_with(b"<![CDATA[") {
-            let end = memmem::find(&bytes[start + 9..], b"]]>").map_or(bytes.len(), |at| start + 9 + at + 3);
+            let end = memmem::find(&bytes[start + 9..], b"]]>")
+                .map_or(bytes.len(), |at| start + 9 + at + 3);
             self.pos = end;
             return Some(Tok::Cdata(start, end));
         }
@@ -87,14 +99,26 @@ impl Lexer<'_> {
                 .take_while(|byte| !byte.is_ascii_whitespace() && !matches!(byte, b'>' | b'/'))
                 .count();
         if closing {
-            return Some(Tok::Close { start, end, name_end });
+            return Some(Tok::Close {
+                start,
+                end,
+                name_end,
+            });
         }
         let self_closing = end >= 2 && bytes[end - 2] == b'/';
         if !self_closing {
             let name = &self.src[name_start..name_end];
-            self.verbatim_until = VERBATIM_ELEMENTS.iter().copied().find(|verbatim| verbatim.eq_ignore_ascii_case(name));
+            self.verbatim_until = VERBATIM_ELEMENTS
+                .iter()
+                .copied()
+                .find(|verbatim| verbatim.eq_ignore_ascii_case(name));
         }
-        Some(Tok::Open { start, end, name_end, self_closing })
+        Some(Tok::Open {
+            start,
+            end,
+            name_end,
+            self_closing,
+        })
     }
 }
 
@@ -133,7 +157,9 @@ fn find_closing_tag(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
         let after_slash = lt + 2;
         let name_end = after_slash + name.len();
         if bytes.get(lt + 1) == Some(&b'/')
-            && bytes.get(after_slash..name_end).is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()))
+            && bytes
+                .get(after_slash..name_end)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()))
             && !bytes.get(name_end).is_some_and(u8::is_ascii_alphanumeric)
         {
             return Some(lt);
@@ -147,7 +173,11 @@ fn find_closing_tag(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
 /// elements untouched. Idempotent because re-indenting only ever changes whitespace between tokens.
 pub(crate) fn pretty_print(src: &str, is_html: bool) -> String {
     let mut out = String::with_capacity(src.len() + src.len() / 4);
-    let mut lexer = Lexer { src, pos: 0, verbatim_until: None };
+    let mut lexer = Lexer {
+        src,
+        pos: 0,
+        verbatim_until: None,
+    };
     let mut open_elements: Vec<&str> = Vec::new();
     while let Some(token) = lexer.next() {
         match token {
@@ -163,19 +193,34 @@ pub(crate) fn pretty_print(src: &str, is_html: bool) -> String {
                 out.push_str(&src[start..end]);
             }
             Tok::Verbatim(start, end) => out.push_str(&src[start..end]),
-            Tok::Close { start, end, name_end } => {
+            Tok::Close {
+                start,
+                end,
+                name_end,
+            } => {
                 let name = &src[start + 2..name_end];
-                if let Some(index) = open_elements.iter().rposition(|open| open.eq_ignore_ascii_case(name)) {
+                if let Some(index) = open_elements
+                    .iter()
+                    .rposition(|open| open.eq_ignore_ascii_case(name))
+                {
                     open_elements.truncate(index);
                 }
                 begin_line(&mut out, open_elements.len());
                 out.push_str(&src[start..end]);
             }
-            Tok::Open { start, end, name_end, self_closing } => {
+            Tok::Open {
+                start,
+                end,
+                name_end,
+                self_closing,
+            } => {
                 let name = &src[start + 1..name_end];
                 begin_line(&mut out, open_elements.len());
                 out.push_str(&src[start..end]);
-                let is_void = is_html && VOID_HTML_ELEMENTS.iter().any(|void| void.eq_ignore_ascii_case(name));
+                let is_void = is_html
+                    && VOID_HTML_ELEMENTS
+                        .iter()
+                        .any(|void| void.eq_ignore_ascii_case(name));
                 if self_closing || is_void {
                     continue;
                 }
@@ -204,7 +249,11 @@ fn write_inline_content(out: &mut String, src: &str, lexer: &mut Lexer, name: &s
         _ => ("", *lexer),
     };
     match before_close.next() {
-        Some(Tok::Close { start, end, name_end }) if src[start + 2..name_end].eq_ignore_ascii_case(name) => {
+        Some(Tok::Close {
+            start,
+            end,
+            name_end,
+        }) if src[start + 2..name_end].eq_ignore_ascii_case(name) => {
             out.push_str(content);
             out.push_str(&src[start..end]);
             *lexer = before_close;
@@ -277,7 +326,10 @@ pub(crate) fn lex_line(
                     }
                 }
             }
-            LineState::Tag { quote: Some(quote), raw } => match memchr(quote, &bytes[at..]) {
+            LineState::Tag {
+                quote: Some(quote),
+                raw,
+            } => match memchr(quote, &bytes[at..]) {
                 Some(found) => {
                     let end = at + found + 1;
                     emit(at..end, Token::String);
@@ -301,10 +353,16 @@ pub(crate) fn lex_line(
 }
 
 fn find_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window.eq_ignore_ascii_case(needle))
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn lex_text(bytes: &[u8], at: usize, emit: &mut impl FnMut(Range<usize>, Token)) -> (usize, LineState) {
+fn lex_text(
+    bytes: &[u8],
+    at: usize,
+    emit: &mut impl FnMut(Range<usize>, Token),
+) -> (usize, LineState) {
     let Some(found) = memchr(b'<', &bytes[at..]) else {
         emit(at..bytes.len(), Token::Plain);
         return (bytes.len(), LineState::Normal);
@@ -350,7 +408,11 @@ fn lex_text(bytes: &[u8], at: usize, emit: &mut impl FnMut(Range<usize>, Token))
     if name_len > 0 {
         emit(name_start..name_end, Token::Tag);
     }
-    let raw = if opens_element { RawElement::from_tag_name(&bytes[name_start..name_end]) } else { None };
+    let raw = if opens_element {
+        RawElement::from_tag_name(&bytes[name_start..name_end])
+    } else {
+        None
+    };
     (name_end, LineState::Tag { quote: None, raw })
 }
 
@@ -364,7 +426,11 @@ fn lex_in_tag(
     let byte = bytes[at];
     match byte {
         b if b.is_ascii_whitespace() => {
-            let end = at + bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+            let end = at
+                + bytes[at..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
             emit(at..end, Token::Plain);
             (end, in_tag)
         }
@@ -376,7 +442,13 @@ fn lex_in_tag(
             }
             None => {
                 emit(at..bytes.len(), Token::String);
-                (bytes.len(), LineState::Tag { quote: Some(byte), raw })
+                (
+                    bytes.len(),
+                    LineState::Tag {
+                        quote: Some(byte),
+                        raw,
+                    },
+                )
             }
         },
         b'>' => {
@@ -398,7 +470,10 @@ fn lex_in_tag(
                 return (value_start, in_tag);
             }
             let end = value_start
-                + bytes[value_start..].iter().take_while(|b| !b.is_ascii_whitespace() && **b != b'>').count();
+                + bytes[value_start..]
+                    .iter()
+                    .take_while(|b| !b.is_ascii_whitespace() && **b != b'>')
+                    .count();
             emit(value_start..end, Token::String);
             (end, in_tag)
         }
@@ -410,7 +485,9 @@ fn lex_in_tag(
             let end = at
                 + bytes[at..]
                     .iter()
-                    .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'=' | b'>' | b'/' | b'"' | b'\''))
+                    .take_while(|b| {
+                        !b.is_ascii_whitespace() && !matches!(b, b'=' | b'>' | b'/' | b'"' | b'\'')
+                    })
                     .count();
             emit(at..end, Token::Attr);
             (end, in_tag)
@@ -440,12 +517,18 @@ mod tests {
 
     #[test]
     fn keeps_attributes_verbatim() {
-        assert_eq!(xml(r#"<a  x="1 > 2"   y='z'><b/></a>"#), "<a  x=\"1 > 2\"   y='z'>\n  <b/>\n</a>");
+        assert_eq!(
+            xml(r#"<a  x="1 > 2"   y='z'><b/></a>"#),
+            "<a  x=\"1 > 2\"   y='z'>\n  <b/>\n</a>"
+        );
     }
 
     #[test]
     fn empty_element_and_whitespace_only_element_stay_inline() {
-        assert_eq!(xml("<a><b></b><c> \n </c></a>"), "<a>\n  <b></b>\n  <c></c>\n</a>");
+        assert_eq!(
+            xml("<a><b></b><c> \n </c></a>"),
+            "<a>\n  <b></b>\n  <c></c>\n</a>"
+        );
     }
 
     #[test]
@@ -473,7 +556,9 @@ mod tests {
     #[test]
     fn html_void_elements_do_not_nest() {
         assert_eq!(
-            html("<!DOCTYPE html><html><head><meta charset=utf-8><title>T</title></head><body><br><img src=a.png><p>x</p></body></html>"),
+            html(
+                "<!DOCTYPE html><html><head><meta charset=utf-8><title>T</title></head><body><br><img src=a.png><p>x</p></body></html>"
+            ),
             "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=utf-8>\n    <title>T</title>\n  </head>\n  <body>\n    <br>\n    <img src=a.png>\n    <p>x</p>\n  </body>\n</html>"
         );
     }
@@ -499,7 +584,18 @@ mod tests {
 
     #[test]
     fn mismatched_and_unclosed_tags_do_not_panic() {
-        for src in ["</a>", "<a><b></a>", "<a", "<a x=\"1", "<!-- open", "<![CDATA[ x", "<script>x", "<>", "<", "a<"] {
+        for src in [
+            "</a>",
+            "<a><b></a>",
+            "<a",
+            "<a x=\"1",
+            "<!-- open",
+            "<![CDATA[ x",
+            "<script>x",
+            "<>",
+            "<",
+            "a<",
+        ] {
             let _ = xml(src);
             let _ = html(src);
         }
@@ -526,12 +622,17 @@ mod tests {
 
     fn lex(line: &str, state: LineState) -> (Vec<(String, Token)>, LineState) {
         let mut spans = Vec::new();
-        let end = lex_line(line, state, &mut |range, token| spans.push((line[range].to_string(), token)));
+        let end = lex_line(line, state, &mut |range, token| {
+            spans.push((line[range].to_string(), token))
+        });
         (spans, end)
     }
 
     fn tokens(spans: &[(String, Token)]) -> Vec<(&str, Token)> {
-        spans.iter().map(|(text, token)| (text.as_str(), *token)).collect()
+        spans
+            .iter()
+            .map(|(text, token)| (text.as_str(), *token))
+            .collect()
     }
 
     #[test]
@@ -563,7 +664,10 @@ mod tests {
     #[test]
     fn comment_state_carries_across_lines() {
         let (spans, state) = lex("x <!-- start", LineState::Normal);
-        assert_eq!(spans.last().unwrap(), &("<!-- start".to_string(), Token::Comment));
+        assert_eq!(
+            spans.last().unwrap(),
+            &("<!-- start".to_string(), Token::Comment)
+        );
         assert_eq!(state, LineState::Comment);
         let (spans, state) = lex("end --> <b/>", state);
         assert_eq!(spans[0], ("end -->".to_string(), Token::Comment));
@@ -579,7 +683,13 @@ mod tests {
         assert_eq!(state, LineState::Normal);
 
         let (_, state) = lex("<a title=\"one", LineState::Normal);
-        assert_eq!(state, LineState::Tag { quote: Some(b'"'), raw: None });
+        assert_eq!(
+            state,
+            LineState::Tag {
+                quote: Some(b'"'),
+                raw: None
+            }
+        );
         let (spans, state) = lex("two\" b>", state);
         assert_eq!(spans[0], ("two\"".to_string(), Token::String));
         assert_eq!(state, LineState::Normal);
