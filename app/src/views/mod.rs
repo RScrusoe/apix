@@ -1,5 +1,6 @@
 //! Window composition and the small pieces several views share.
 
+mod ai_panel;
 mod body_viewer;
 mod cheat_sheet;
 mod confirm_delete;
@@ -15,6 +16,7 @@ mod request_editor;
 mod request_history;
 mod response;
 mod sidebar;
+mod tabs;
 mod timing;
 mod toast;
 mod trash;
@@ -60,14 +62,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .child(url_bar::view(s, main_clearance))
         .child(hairline(t))
+        .child(tabs::view(s))
         .child(request_editor::view(s, frame_height))
         .child(request_resize_grip(s))
         .child(response::view(s));
-    let base = row()
+    let mut app = row()
         .key("app")
         .fill(t.bg)
         .child(sidebar::view(s, clearance))
         .child(main);
+    if s.ai.open && !s.prefs.ai_disabled {
+        app = app.child(ai_panel::view(s));
+    }
+    let base = app;
 
     let mut layers = Vec::new();
     if s.palette.is_some() {
@@ -159,6 +166,33 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             effects::dispatch(s, Action::SetContentType(id.to_owned()), tx)
         })
         .on_close(|s: &mut State| s.content_type_menu = false)
+        .build(&s.kit, &mut layers);
+    const AI_MODELS: [(&str, &str); 4] = [
+        ("Default model", "default"),
+        ("Sonnet", "sonnet"),
+        ("Opus", "opus"),
+        ("Haiku", "haiku"),
+    ];
+    let active_model =
+        s.ai.model_choice
+            .as_deref()
+            .and_then(|choice| AI_MODELS.iter().position(|(_, value)| *value == choice));
+    PopupList::new("ai-model-menu", "ai-model-chip")
+        .open(s.ai.open && s.ai.model_menu && !s.prefs.ai_disabled)
+        .side(Side::Top)
+        .align(Align::Start)
+        .width(200.0)
+        .items(
+            AI_MODELS
+                .into_iter()
+                .map(|(label, value)| PopupItem::new(value, label)),
+        )
+        .active(active_model)
+        .on_choose(|s: &mut State, id, tx| {
+            let choice = (id != "default").then(|| id.to_string());
+            effects::dispatch(s, Action::AiModelSelect(choice), tx)
+        })
+        .on_close(|s: &mut State| s.ai.model_menu = false)
         .build(&s.kit, &mut layers);
     const HEADER_CONTENT_TYPES: [&str; 9] = [
         "application/json",

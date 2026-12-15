@@ -24,6 +24,9 @@ use crate::theme::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
+    /// Shown in the theme picker; the file stem is used when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(alias = "bg")]
     pub background_color: String,
     #[serde(alias = "surface")]
@@ -258,6 +261,14 @@ pub struct MetricsConfig {
     pub sidebar_grip_width: f32,
     pub method_menu_width: f32,
     pub toast_max_width: f32,
+    /// Draggable strip on the AI panel's leading edge.
+    pub ai_grip_width: f32,
+    /// Space between AI transcript messages.
+    pub ai_message_gap: f32,
+    /// Tallest the AI composer grows before it scrolls.
+    pub ai_composer_max_height: f32,
+    /// Characters of a tool result the AI transcript shows.
+    pub ai_tool_result_preview: f32,
 }
 
 fn parse(value: &str, fallback: Color) -> Color {
@@ -280,6 +291,7 @@ impl ThemeConfig {
     /// Every token of `theme`, as text.
     pub fn from_theme(theme: &Theme) -> Self {
         Self {
+            name: None,
             background_color: theme.bg.hex(),
             panel_surface_color: theme.surface.hex(),
             raised_surface_color: theme.surface_raised.hex(),
@@ -368,6 +380,10 @@ impl ThemeConfig {
                 sidebar_grip_width: theme.metrics.sidebar_grip_width,
                 method_menu_width: theme.metrics.method_menu_width,
                 toast_max_width: theme.metrics.toast_max_width,
+                ai_grip_width: theme.metrics.ai_grip_width,
+                ai_message_gap: theme.metrics.ai_message_gap,
+                ai_composer_max_height: theme.metrics.ai_composer_max_height,
+                ai_tool_result_preview: theme.metrics.ai_tool_result_preview,
             },
         }
     }
@@ -470,6 +486,10 @@ impl ThemeConfig {
                 sidebar_grip_width: self.metrics.sidebar_grip_width,
                 method_menu_width: self.metrics.method_menu_width,
                 toast_max_width: self.metrics.toast_max_width,
+                ai_grip_width: self.metrics.ai_grip_width,
+                ai_message_gap: self.metrics.ai_message_gap,
+                ai_composer_max_height: self.metrics.ai_composer_max_height,
+                ai_tool_result_preview: self.metrics.ai_tool_result_preview,
             },
         }
     }
@@ -520,9 +540,18 @@ impl ThemeConfig {
         let mut out = String::from(
             "# apix theme\n\
              # Every key is optional: delete a line to fall back to the built-in default.\n\
-             # Edit, save, then press \"Reload theme\" in Preferences.\n\
-             # Colours are #rrggbb or #rrggbbaa. Sizes are points.\n",
+             # Edit and save; apix reloads it from Preferences (Reload theme) or on restart.\n\
+             # Colours are #rrggbb or #rrggbbaa. Sizes are points.\n\
+             # `name` is the title the theme picker shows; it falls back to the file name.\n",
         );
+        if let Some(name) = &self.name {
+            push_key(
+                &mut out,
+                "Name shown in the theme picker.",
+                "name",
+                quoted(name),
+            );
+        }
         fn push_key(out: &mut String, comment: &str, name: &str, value: String) {
             out.push_str(&format!("\n# {comment}\n{name} = {value}\n"));
         }
@@ -986,6 +1015,30 @@ impl ThemeConfig {
         );
         push_key(
             &mut out,
+            "Width of the AI panel resize grip.",
+            "ai_grip_width",
+            number(self.metrics.ai_grip_width),
+        );
+        push_key(
+            &mut out,
+            "Space between AI transcript messages.",
+            "ai_message_gap",
+            number(self.metrics.ai_message_gap),
+        );
+        push_key(
+            &mut out,
+            "Tallest the AI composer grows before it scrolls.",
+            "ai_composer_max_height",
+            number(self.metrics.ai_composer_max_height),
+        );
+        push_key(
+            &mut out,
+            "Characters of a tool result the AI transcript shows.",
+            "ai_tool_result_preview",
+            number(self.metrics.ai_tool_result_preview),
+        );
+        push_key(
+            &mut out,
             "Maximum toast width.",
             "toast_max_width",
             number(self.metrics.toast_max_width),
@@ -1001,15 +1054,107 @@ impl ThemeConfig {
              read them before editing. Long, descriptive key names: colours end in _color, \
              sizes are in points.\n\
              Keep the key names; change only the values I ask for. Every key is optional: \
-             deleting one falls back to the built-in default.\n\n\
+             deleting one falls back to the built-in default. Set `name` to a short title: \
+             the theme picker in Preferences shows it.\n\n\
+             Keep contrast in both light and dark themes: never light text on a light background, \
+             and never dark or grayish text on a dark background. Check muted and faint text \
+             against the surface it sits on.\n\n\
              Sections: [method_colors], [status_colors], [syntax_colors], [timing_colors], \
              [typography.<role>] (family \"sans\" | \"mono\" | a font name, size, weight, \
              line_height, letter_spacing, italic, tabular_numbers), [spacing], [radii], \
              [metrics].\n\n\
-             When done, press \"Reload theme\" in apix Preferences (or restart apix).",
+             When done, save the file and tell me to press \"Reload theme\" in apix Preferences \
+             (or restart apix): you cannot click it yourself.",
             path = path.display()
         )
     }
+}
+
+/// One selectable theme: a built-in default or a file in the themes folder.
+#[derive(Clone, Debug)]
+pub struct ThemeEntry {
+    pub name: String,
+    /// `dark`, `light` or the theme file's name.
+    pub id: String,
+    pub path: Option<std::path::PathBuf>,
+    /// Background, raised surface and accent, for the picker's swatch.
+    pub swatch: [Color; 3],
+}
+
+pub const DEFAULT_DARK: &str = "Default dark";
+pub const DEFAULT_LIGHT: &str = "Default light";
+
+impl ThemeEntry {
+    /// The two built-ins plus every `*.toml` in `themes_dir`, sorted by name.
+    ///
+    /// Reads each file to get its `name`; call it off the UI thread.
+    pub fn library(themes_dir: &Path) -> Vec<ThemeEntry> {
+        let mut entries = vec![
+            Self::builtin(DEFAULT_DARK, "dark", &Theme::dark()),
+            Self::builtin(DEFAULT_LIGHT, "light", &Theme::light()),
+        ];
+        let Ok(dir) = fs::read_dir(themes_dir) else {
+            return entries;
+        };
+        let mut files: Vec<std::path::PathBuf> = dir
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        files.sort();
+        for path in files {
+            let config = ThemeConfig::load(&path);
+            let theme = config.to_theme();
+            let id = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name = config
+                .name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            entries.push(Self {
+                name,
+                id,
+                path: Some(path),
+                swatch: swatch(&theme),
+            });
+        }
+        entries.sort_by(|a, b| {
+            let builtin = |entry: &ThemeEntry| entry.path.is_none();
+            builtin(b)
+                .cmp(&builtin(a))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        entries
+    }
+
+    fn builtin(name: &str, id: &str, theme: &Theme) -> Self {
+        Self {
+            name: name.to_string(),
+            id: id.to_string(),
+            path: None,
+            swatch: swatch(theme),
+        }
+    }
+
+    /// The theme this entry stands for; a missing or broken file falls back to dark.
+    pub fn theme(&self) -> Theme {
+        match &self.path {
+            None if self.id == "light" => Theme::light(),
+            None => Theme::dark(),
+            Some(path) => ThemeConfig::load(path).to_theme(),
+        }
+    }
+}
+
+fn swatch(theme: &Theme) -> [Color; 3] {
+    [theme.bg, theme.surface_raised, theme.accent]
 }
 
 impl Default for ThemeConfig {
@@ -1251,6 +1396,26 @@ mod tests {
         let path = dir.path().join("theme.toml");
         fs::write(&path, "this is [ not toml").unwrap();
         assert_eq!(ThemeConfig::load(&path), ThemeConfig::default());
+    }
+
+    #[test]
+    fn the_library_lists_the_defaults_then_named_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "name = \"Sunset\"\nbackground_color = \"{}\"\n",
+            Theme::light().bg.hex()
+        );
+        std::fs::write(dir.path().join("sunset.toml"), toml).unwrap();
+        let library = ThemeEntry::library(dir.path());
+        assert_eq!(library[0].id, "dark");
+        assert_eq!(library[1].id, "light");
+        let sunset = library
+            .iter()
+            .find(|entry| entry.id == "sunset.toml")
+            .expect("the file theme");
+        assert_eq!(sunset.name, "Sunset");
+        assert_eq!(sunset.theme().bg.hex(), Theme::light().bg.hex());
+        assert_eq!(sunset.swatch[0].hex(), Theme::light().bg.hex());
     }
 
     #[test]

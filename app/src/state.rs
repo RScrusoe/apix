@@ -19,6 +19,7 @@ use crate::paths::Paths;
 use crate::prefs::{self, Preferences};
 use crate::request_editor::{self, AuthKind, BodyMode, Draft, Tab as RequestTab};
 use crate::sidebar::{self, OpenRequest, PendingSave, Sidebar};
+use crate::tabs::{self, OpenTab};
 use crate::theme::Theme;
 use crate::transport::{Cancel, Reply};
 
@@ -178,6 +179,13 @@ pub struct State {
     pub max_edit: TextEdit,
     /// Unix seconds; injectable so relative timestamps are stable in tests and scenes.
     pub clock: fn() -> u64,
+    pub ai: crate::ai::AiState,
+    /// Themes in the picker; read from disk the first time Preferences opens.
+    pub themes: Vec<crate::theme_config::ThemeEntry>,
+    pub themes_loaded: bool,
+    /// Every open request tab; the active one's session is the fields above.
+    pub tabs: Vec<OpenTab>,
+    pub active_tab: usize,
 }
 
 fn unix_now() -> u64 {
@@ -244,6 +252,11 @@ impl State {
             kept_edit: TextEdit::new(""),
             max_edit: TextEdit::new(""),
             clock: unix_now,
+            ai: crate::ai::AiState::default(),
+            themes: Vec::new(),
+            themes_loaded: false,
+            tabs: vec![OpenTab::default()],
+            active_tab: 0,
         }
     }
 }
@@ -251,20 +264,28 @@ impl State {
 impl State {
     /// A state wired to a workspace on disk. The tree itself loads after the first frame.
     pub fn with_paths(paths: Paths) -> Self {
-        let preferences = Preferences::load(&paths.preferences_file());
+        let mut preferences = Preferences::load(&paths.preferences_file());
         // Load only: a theme file is the user's opt-in override, so a file auto-written from
         // old defaults can never freeze the built-in palette. The pre-TOML JSON still counts.
-        let theme = crate::theme_config::ThemeConfig::load_with_legacy(
-            &paths.theme_file(),
-            &paths.legacy_theme_file(),
-        )
-        .to_theme();
+        // The old single theme file becomes an explicit selection in memory so the picker and
+        // the startup load agree; nothing is written until the user chooses.
+        if preferences.theme.is_none()
+            && (paths.theme_file().exists() || paths.legacy_theme_file().exists())
+        {
+            preferences.theme = Some("theme.toml".to_string());
+        }
+        let theme = theme_for(&paths, preferences.theme.as_deref());
+        let ai_width = preferences.ai_panel_width;
         Self {
             kit: theme.to_kit(),
             theme,
             sidebar: Sidebar::new(preferences.sidebar_width),
             wrap: preferences.wrap_response,
             request_editor_height: preferences.request_editor_height,
+            ai: crate::ai::AiState {
+                width: ai_width,
+                ..crate::ai::AiState::default()
+            },
             prefs: preferences,
             paths: Some(paths),
             ..Self::with_theme(theme)
@@ -292,6 +313,9 @@ pub enum Action {
     Tick(f64),
     SelectTab(Tab),
     SelectRequestTab(RequestTab),
+    OpenTabNew,
+    OpenTabClose(usize),
+    OpenTabSelect(usize),
     SetMethod(Method),
     MethodMenu(bool),
     MethodMenuMove(isize),
@@ -381,6 +405,26 @@ pub enum Action {
     AddEnvironmentVariable,
     RemoveEnvironmentVariable(usize),
     TreeKey(String),
+    AiToggle,
+    AiSend,
+    AiCancel,
+    AiWidth(f32),
+    AiWidthSettled,
+    AiWidthReset,
+    AiModelMenu(bool),
+    AiModelSelect(Option<String>),
+    SetAiDisabled(bool),
+    ThemeSelect(String),
+    ThemeDelete(String),
+    ThemesLoaded(Vec<crate::theme_config::ThemeEntry>),
+    AiEvent {
+        generation: u64,
+        event: apix_ai::Event,
+    },
+    AiSessionEnded {
+        generation: u64,
+    },
+    AiFailed(String),
 }
 
 pub enum Effect {
@@ -404,6 +448,15 @@ pub enum Effect {
         lines: Arc<Document>,
     },
     ScrollToResponseLine(usize),
+    AiSend {
+        text: String,
+    },
+    AiCancel,
+    /// Scan the themes folder off the UI thread.
+    LoadThemes,
+    DeleteTheme {
+        path: std::path::PathBuf,
+    },
 }
 
 impl State {
@@ -447,6 +500,9 @@ impl State {
 
     pub fn palette_matches(&self) -> Vec<&'static commands::Command> {
         commands::ranked(&self.palette_query.text)
+            .into_iter()
+            .filter(|command| !(self.prefs.ai_disabled && command.id.is_ai()))
+            .collect()
     }
 
     fn request(&self) -> Request {
@@ -686,6 +742,20 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
                 request_editor::sync_params_for_url(&mut s.draft, &url);
             }
             s.request_tab = tab;
+            Vec::new()
+        }
+        Action::OpenTabNew => {
+            tabs::new_tab(s);
+            Vec::new()
+        }
+        Action::OpenTabClose(index) => {
+            if !tabs::close(s, index) {
+                s.notice = Some("Cancel the running request before closing its tab".to_string());
+            }
+            Vec::new()
+        }
+        Action::OpenTabSelect(index) => {
+            tabs::select(s, index);
             Vec::new()
         }
         Action::SetMethod(method) => {
@@ -1183,6 +1253,94 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::TreeKey(id) => sidebar::open_node(s, &id),
+        Action::AiToggle => {
+            if s.prefs.ai_disabled {
+                return Vec::new();
+            }
+            s.ai.toggle();
+            Vec::new()
+        }
+        Action::AiSend => {
+            let text = s.ai.input.text.trim().to_string();
+            if text.is_empty() || s.ai.is_thinking() || s.prefs.ai_disabled {
+                return Vec::new();
+            }
+            s.ai.push_user(&text);
+            s.ai.input = TextEdit::new("");
+            s.ai.input.focused = true;
+            s.ai.status = Some(crate::ai::AiStatus::Thinking);
+            s.ai.error = None;
+            vec![Effect::AiSend { text }]
+        }
+        Action::AiWidth(width) => {
+            s.ai.width = crate::ai::AiState::clamp_width(width);
+            Vec::new()
+        }
+        Action::AiWidthSettled => {
+            s.prefs.ai_panel_width = s.ai.width;
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::AiWidthReset => {
+            s.ai.width = crate::theme::ai::PANEL_WIDTH;
+            s.prefs.ai_panel_width = s.ai.width;
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::AiModelMenu(open) => {
+            s.ai.model_menu = open;
+            Vec::new()
+        }
+        Action::AiModelSelect(model) => {
+            s.ai.model_choice = model;
+            s.ai.model_menu = false;
+            Vec::new()
+        }
+        Action::ThemeSelect(id) => select_theme(s, &id),
+        Action::ThemeDelete(id) => delete_theme(s, &id),
+        Action::ThemesLoaded(themes) => {
+            s.themes = themes;
+            s.themes_loaded = true;
+            Vec::new()
+        }
+        Action::SetAiDisabled(disabled) => {
+            s.prefs.ai_disabled = disabled;
+            save_prefs(s);
+            if !disabled {
+                return Vec::new();
+            }
+            // Turning it off hides everything and stops a running session.
+            s.ai.open = false;
+            s.ai.model_menu = false;
+            s.ai.status = Some(crate::ai::AiStatus::Idle);
+            vec![Effect::AiCancel]
+        }
+        Action::AiCancel => {
+            if !s.ai.is_thinking() {
+                return Vec::new();
+            }
+            s.ai.status = Some(crate::ai::AiStatus::Idle);
+            s.ai.notice("Stopped.");
+            vec![Effect::AiCancel]
+        }
+        Action::AiEvent { generation, event } => {
+            if generation == s.ai.generation {
+                s.ai.apply_event(event);
+            }
+            Vec::new()
+        }
+        Action::AiSessionEnded { generation } => {
+            if generation == s.ai.generation {
+                s.ai.session_ended();
+            }
+            Vec::new()
+        }
+        Action::AiFailed(message) => {
+            s.ai.status = Some(crate::ai::AiStatus::Idle);
+            s.ai.error = Some(message.clone());
+            s.ai.notice(message);
+            Vec::new()
+        }
     }
 }
 
@@ -1219,15 +1377,14 @@ fn reload_theme(s: &mut State) -> Vec<Effect> {
     let Some(paths) = s.paths.clone() else {
         return Vec::new();
     };
-    let theme = crate::theme_config::ThemeConfig::load_with_legacy(
-        &paths.theme_file(),
-        &paths.legacy_theme_file(),
-    )
-    .to_theme();
+    let id = resolved_theme_id(s);
+    let theme = theme_for(&paths, id.as_deref());
     s.theme = theme;
     s.kit = theme.to_kit();
     s.notice = Some("Theme reloaded".into());
-    Vec::new()
+    // The picker's names and swatches may have changed on disk too.
+    s.themes_loaded = false;
+    vec![Effect::LoadThemes]
 }
 
 /// Restores the built-in palette. Custom theme files are renamed to backups, never deleted.
@@ -1259,7 +1416,69 @@ fn reset_theme(s: &mut State) -> Vec<Effect> {
     });
     s.theme = crate::theme::Theme::dark();
     s.kit = s.theme.to_kit();
+    s.prefs.theme = None;
+    save_prefs(s);
     Vec::new()
+}
+
+/// The theme named by a preference id: the two built-ins, or a file in the themes folder.
+fn theme_for(paths: &Paths, id: Option<&str>) -> crate::theme::Theme {
+    match id {
+        Some("light") => crate::theme::Theme::light(),
+        Some("dark") | None => crate::theme::Theme::dark(),
+        Some(file) => crate::theme_config::ThemeConfig::load_with_legacy(
+            &paths.themes_dir().join(file),
+            &paths.legacy_theme_file(),
+        )
+        .to_theme(),
+    }
+}
+
+/// What the picker should show as selected, including the pre-picker theme file.
+fn resolved_theme_id(s: &State) -> Option<String> {
+    if s.prefs.theme.is_none()
+        && let Some(paths) = &s.paths
+        && (paths.theme_file().exists() || paths.legacy_theme_file().exists())
+    {
+        return Some("theme.toml".to_string());
+    }
+    s.prefs.theme.clone()
+}
+
+fn select_theme(s: &mut State, id: &str) -> Vec<Effect> {
+    let theme = s
+        .themes
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(crate::theme_config::ThemeEntry::theme)
+        .unwrap_or_else(|| match s.paths.as_ref() {
+            Some(paths) => theme_for(paths, Some(id)),
+            None if id == "light" => crate::theme::Theme::light(),
+            None => crate::theme::Theme::dark(),
+        });
+    s.theme = theme;
+    s.kit = theme.to_kit();
+    s.prefs.theme = (id != "dark").then(|| id.to_string());
+    save_prefs(s);
+    Vec::new()
+}
+
+/// Removes a custom theme file. The built-ins have no file, so they can never be deleted.
+fn delete_theme(s: &mut State, id: &str) -> Vec<Effect> {
+    let Some(path) = s
+        .themes
+        .iter()
+        .find(|entry| entry.id == id)
+        .and_then(|entry| entry.path.clone())
+    else {
+        return Vec::new();
+    };
+    let mut effects = Vec::new();
+    if s.prefs.theme.as_deref() == Some(id) {
+        effects.extend(select_theme(s, "dark"));
+    }
+    effects.push(Effect::DeleteTheme { path });
+    effects
 }
 
 /// `theme.backup.toml`, then `theme.backup-2.toml`, ...: an existing backup is never overwritten.
@@ -1594,6 +1813,25 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             sidebar::toggle(s);
             Vec::new()
         }
+        CommandId::NewTab => {
+            tabs::new_tab(s);
+            Vec::new()
+        }
+        CommandId::CloseTab => {
+            let index = s.active_tab;
+            if !tabs::close(s, index) {
+                s.notice = Some("Cancel the running request before closing its tab".to_string());
+            }
+            Vec::new()
+        }
+        CommandId::NextTab => {
+            tabs::cycle(s, true);
+            Vec::new()
+        }
+        CommandId::PrevTab => {
+            tabs::cycle(s, false);
+            Vec::new()
+        }
         CommandId::FocusSidebar => {
             sidebar::focus(s);
             Vec::new()
@@ -1690,7 +1928,11 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             s.kept_edit = TextEdit::new(s.prefs.responses_kept.to_string());
             s.max_edit = TextEdit::new(s.prefs.max_response_mb.to_string());
             s.preferences = !s.preferences;
-            Vec::new()
+            if s.preferences && !s.themes_loaded {
+                vec![Effect::LoadThemes]
+            } else {
+                Vec::new()
+            }
         }
         CommandId::ZoomIn => {
             s.zoom = crate::zoom::stepped(s.zoom, 1);
@@ -1704,6 +1946,8 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             s.zoom = crate::zoom::reset();
             Vec::new()
         }
+        CommandId::AiToggle => apply(s, Action::AiToggle),
+        CommandId::AiCancel => apply(s, Action::AiCancel),
     }
 }
 
@@ -2940,6 +3184,188 @@ mod tests {
         assert_eq!(s.request_tab, crate::request_editor::Tab::Headers);
         apply(&mut s, Action::SetMethod(Method::Patch));
         assert_eq!(s.method, Method::Patch);
+    }
+
+    #[test]
+    fn new_tab_parks_the_session_and_switching_restores_it() {
+        let mut s = State {
+            url: TextEdit::new("https://one.test"),
+            method: Method::Post,
+            ..State::default()
+        };
+        apply(&mut s, Action::OpenTabNew);
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.active_tab, 1);
+        assert!(s.url.text.is_empty());
+        s.url = TextEdit::new("https://two.test");
+        apply(&mut s, Action::OpenTabSelect(0));
+        assert_eq!(s.url.text, "https://one.test");
+        assert_eq!(s.method, Method::Post);
+        apply(&mut s, Action::OpenTabSelect(1));
+        assert_eq!(s.url.text, "https://two.test");
+    }
+
+    #[test]
+    fn closing_the_active_tab_falls_back_to_its_neighbour() {
+        let mut s = State {
+            url: TextEdit::new("one"),
+            ..State::default()
+        };
+        apply(&mut s, Action::OpenTabNew);
+        s.url = TextEdit::new("two");
+        apply(&mut s, Action::OpenTabNew);
+        s.url = TextEdit::new("three");
+        apply(&mut s, Action::OpenTabClose(2));
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.active_tab, 1);
+        assert_eq!(s.url.text, "two");
+        apply(&mut s, Action::OpenTabClose(0));
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.active_tab, 0);
+        assert_eq!(s.url.text, "two");
+    }
+
+    #[test]
+    fn closing_the_last_tab_keeps_an_empty_one() {
+        let mut s = State {
+            url: TextEdit::new("only"),
+            ..State::default()
+        };
+        apply(&mut s, Action::OpenTabClose(0));
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.url.text.is_empty());
+    }
+
+    #[test]
+    fn ai_send_appends_the_message_and_clears_the_composer() {
+        let mut s = State::default();
+        s.ai.open = true;
+        s.ai.input = TextEdit::new("find users");
+        let effects = apply(&mut s, Action::AiSend);
+        assert_eq!(s.ai.messages.len(), 1);
+        assert_eq!(s.ai.messages[0].text, "find users");
+        assert_eq!(s.ai.input.text, "");
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::AiSend { text }] if text == "find users"
+        ));
+    }
+
+    #[test]
+    fn ai_send_ignores_an_empty_composer_or_a_running_turn() {
+        let mut s = State::default();
+        assert!(apply(&mut s, Action::AiSend).is_empty());
+        s.ai.input = TextEdit::new("hi");
+        s.ai.status = Some(crate::ai::AiStatus::Thinking);
+        assert!(apply(&mut s, Action::AiSend).is_empty());
+        assert!(s.ai.messages.is_empty());
+    }
+
+    #[test]
+    fn ai_width_and_model_actions_are_clamped_and_recorded() {
+        let mut s = State::default();
+        apply(&mut s, Action::AiWidth(100.0));
+        assert_eq!(s.ai.width, crate::theme::ai::PANEL_MIN_WIDTH);
+        apply(&mut s, Action::AiModelMenu(true));
+        assert!(s.ai.model_menu);
+        apply(&mut s, Action::AiModelSelect(Some("sonnet".into())));
+        assert_eq!(s.ai.model_choice.as_deref(), Some("sonnet"));
+        assert!(!s.ai.model_menu);
+        apply(&mut s, Action::AiWidthSettled);
+    }
+
+    #[test]
+    fn disabling_ai_closes_the_panel_and_cancels_the_session() {
+        let mut s = State {
+            ai: crate::ai::AiState {
+                open: true,
+                model_menu: true,
+                status: Some(crate::ai::AiStatus::Thinking),
+                ..crate::ai::AiState::default()
+            },
+            ..State::default()
+        };
+        let effects = apply(&mut s, Action::SetAiDisabled(true));
+        assert!(s.prefs.ai_disabled);
+        assert!(!s.ai.open);
+        assert!(!s.ai.model_menu);
+        assert!(!s.ai.is_thinking());
+        assert!(matches!(effects.as_slice(), [Effect::AiCancel]));
+
+        // The shortcut and the send path are off while it is disabled.
+        assert!(!commands::is_enabled(&s, CommandId::AiToggle));
+        assert!(apply(&mut s, Action::AiToggle).is_empty());
+        s.ai.input = TextEdit::new("hi");
+        assert!(apply(&mut s, Action::AiSend).is_empty());
+
+        assert!(apply(&mut s, Action::SetAiDisabled(false)).is_empty());
+        assert!(!s.prefs.ai_disabled);
+        assert!(commands::is_enabled(&s, CommandId::AiToggle));
+    }
+
+    #[test]
+    fn selecting_a_theme_applies_it_and_remembers_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = Paths::under(dir.path());
+        let mut s = State::with_paths(paths);
+        assert_eq!(s.theme.bg.hex(), Theme::dark().bg.hex());
+
+        apply(&mut s, Action::ThemeSelect("light".into()));
+        assert_eq!(s.theme.bg.hex(), Theme::light().bg.hex());
+        assert_eq!(s.kit.c.layer_01, s.theme.surface, "the kit follows");
+        assert_eq!(s.prefs.theme.as_deref(), Some("light"));
+
+        apply(&mut s, Action::ThemeSelect("dark".into()));
+        assert_eq!(s.prefs.theme, None);
+        assert_eq!(s.theme.bg.hex(), Theme::dark().bg.hex());
+    }
+
+    #[test]
+    fn stale_session_messages_are_ignored() {
+        let mut s = State {
+            ai: crate::ai::AiState {
+                status: Some(crate::ai::AiStatus::Thinking),
+                generation: 3,
+                ..crate::ai::AiState::default()
+            },
+            ..State::default()
+        };
+        apply(&mut s, Action::AiSessionEnded { generation: 2 });
+        apply(
+            &mut s,
+            Action::AiEvent {
+                generation: 2,
+                event: apix_ai::Event::AssistantText { text: "old".into() },
+            },
+        );
+        assert!(s.ai.is_thinking());
+        assert!(s.ai.messages.is_empty());
+
+        apply(
+            &mut s,
+            Action::AiEvent {
+                generation: 3,
+                event: apix_ai::Event::AssistantText { text: "new".into() },
+            },
+        );
+        apply(&mut s, Action::AiSessionEnded { generation: 3 });
+        assert!(s.ai.messages.iter().any(|m| m.text == "new"));
+        assert!(!s.ai.is_thinking());
+    }
+
+    #[test]
+    fn ai_cancel_stops_a_running_turn_once() {
+        let mut s = State {
+            ai: crate::ai::AiState {
+                status: Some(crate::ai::AiStatus::Thinking),
+                ..crate::ai::AiState::default()
+            },
+            ..State::default()
+        };
+        let effects = apply(&mut s, Action::AiCancel);
+        assert!(!s.ai.is_thinking());
+        assert!(matches!(effects.as_slice(), [Effect::AiCancel]));
+        assert!(apply(&mut s, Action::AiCancel).is_empty());
     }
 
     #[test]

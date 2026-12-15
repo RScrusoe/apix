@@ -18,9 +18,9 @@ pub fn view(s: &State, window_height: f32) -> El {
     // Never let the editor squeeze the response pane away: at the minimum window height the
     // saved height would otherwise leave nothing below the divider.
     let response_reserve = 160.0;
-    let height = s
-        .request_editor_height
-        .min((window_height - 60.0 - 1.0 - 6.0 - response_reserve).max(160.0));
+    let height = s.request_editor_height.min(
+        (window_height - 60.0 - 1.0 - size::TAB_STRIP_HEIGHT - 6.0 - response_reserve).max(160.0),
+    );
     col()
         .key("request-editor")
         .h(height)
@@ -275,6 +275,8 @@ fn field_input(
         )
         .child(
             text_input(edit, style)
+                .color(t.text)
+                .caret(t.text, t.selection)
                 .key(key)
                 .label(placeholder)
                 .single_line()

@@ -11,6 +11,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
     let t = &s.theme;
     let rows: Vec<El> = REGISTRY
         .iter()
+        .filter(|command| !(s.prefs.ai_disabled && command.id.is_ai()))
         .map(|command| {
             row()
                 .key(format!("cheat-row-{:?}", command.id))

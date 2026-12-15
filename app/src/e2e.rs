@@ -2,14 +2,19 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use apix_ai::Event;
 
 use apix_core::{Method, Request};
 use apix_format::{Document, Kind};
 use apix_http::SendError;
 use rune::{ChromeInsets, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
+use crate::ai::{AiLauncher, ChatSession};
 use crate::commands::{self, REGISTRY};
 use crate::effects::{self, Deliver, Job, Runner};
 use crate::fake_transport::FakeTransport;
@@ -32,8 +37,71 @@ fn mac_window_controls() -> ChromeInsets {
 struct Harness {
     rt: Runtime<State>,
     fake: FakeTransport,
+    ai: FakeAi,
     mailbox: Arc<Mutex<Vec<Job>>>,
     clipboard: rune::clipboard::MemoryClipboard,
+}
+
+/// A fake `claude`: the test pushes events and inspects what the panel sent.
+#[derive(Clone, Default)]
+struct FakeAi {
+    shared: Arc<FakeAiShared>,
+}
+
+#[derive(Default)]
+struct FakeAiShared {
+    events: Mutex<Option<mpsc::Sender<Event>>>,
+    sent: Mutex<Vec<String>>,
+    cancelled: AtomicBool,
+}
+
+impl AiLauncher for FakeAi {
+    fn start(
+        &self,
+        _command: &apix_ai::SessionCommand,
+    ) -> Result<(Box<dyn ChatSession>, mpsc::Receiver<Event>), String> {
+        let (sender, receiver) = mpsc::channel();
+        *self.shared.events.lock().unwrap() = Some(sender);
+        self.shared.cancelled.store(false, Ordering::SeqCst);
+        Ok((
+            Box::new(FakeAiSession {
+                shared: self.shared.clone(),
+            }),
+            receiver,
+        ))
+    }
+}
+
+struct FakeAiSession {
+    shared: Arc<FakeAiShared>,
+}
+
+impl ChatSession for FakeAiSession {
+    fn send(&mut self, text: &str) -> Result<(), String> {
+        self.shared.sent.lock().unwrap().push(text.to_string());
+        Ok(())
+    }
+
+    fn cancel(&mut self) {
+        self.shared.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl FakeAi {
+    /// Pushes one event through the panel's pump thread.
+    fn emit(&self, event: Event) {
+        if let Some(sender) = self.shared.events.lock().unwrap().as_ref() {
+            sender.send(event).unwrap();
+        }
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.shared.sent.lock().unwrap().clone()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.shared.cancelled.load(Ordering::SeqCst)
+    }
 }
 
 impl Harness {
@@ -59,8 +127,13 @@ impl Harness {
         let mailbox: Arc<Mutex<Vec<Job>>> = Arc::default();
         let sink = mailbox.clone();
         let deliver: Deliver = Arc::new(move |job| sink.lock().unwrap().push(job));
+        let ai = FakeAi::default();
         let state = State {
-            runner: Some(Runner { transport, deliver }),
+            runner: Some(Runner {
+                transport,
+                deliver,
+                ai: Arc::new(ai.clone()),
+            }),
             ..state
         };
         let clipboard = rune::clipboard::memory();
@@ -72,6 +145,7 @@ impl Harness {
         let mut harness = Self {
             rt,
             fake,
+            ai,
             mailbox,
             clipboard,
         };
@@ -274,6 +348,35 @@ fn typing_a_url_then_cmd_enter_sends_through_the_fake_and_renders_the_response()
     assert!(
         h.any_text_contains("Ada Lovelace"),
         "body lines are rendered"
+    );
+}
+
+#[test]
+fn a_long_url_keeps_the_url_field_inside_the_window() {
+    let mut h = Harness::with_ok_reply();
+    let long = format!(
+        "https://docs.example.com/{}/edit?range=A1%3AZ9",
+        "segment".repeat(90)
+    );
+    h.rt.state.url = TextEdit::new(&long);
+    h.rt.invalidate();
+    h.settle();
+    let url = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("url-field"))
+        .expect("url field");
+    let [x, _, w, _] = url.rect;
+    assert!(
+        x + w <= 1280.0 + 0.5,
+        "url field ends at {} outside the 1280 px window",
+        x + w
+    );
+    assert!(
+        h.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("send")),
+        "send button must stay laid out"
     );
 }
 
@@ -602,6 +705,42 @@ fn dragging_the_request_response_divider_resizes_and_persists() {
 }
 
 #[test]
+fn request_tabs_are_created_switched_and_closed_by_keyboard() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.url = TextEdit::new("https://one.test");
+    h.rt.invalidate();
+    h.settle();
+    h.chord('t');
+    assert_eq!(h.rt.state.tabs.len(), 2);
+    assert_eq!(h.rt.state.active_tab, 1);
+    h.rt.state.url = TextEdit::new("https://two.test");
+    h.rt.invalidate();
+    h.settle();
+    h.press(
+        Key::Tab,
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(h.rt.state.active_tab, 0);
+    assert_eq!(h.rt.state.url.text, "https://one.test");
+    h.press(
+        Key::Tab,
+        Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(h.rt.state.active_tab, 1);
+    assert_eq!(h.rt.state.url.text, "https://two.test");
+    h.click("open-tab-close-1");
+    assert_eq!(h.rt.state.tabs.len(), 1);
+    assert_eq!(h.rt.state.url.text, "https://one.test");
+}
+
+#[test]
 fn copy_body_puts_the_body_on_the_clipboard_and_says_so() {
     let mut h = Harness::with_ok_reply();
     send_sample(&mut h);
@@ -674,6 +813,214 @@ fn assert_snapshot(name: &str, scene: fn(&mut State)) {
 #[test]
 fn empty_scene_snapshot() {
     assert_snapshot("empty", scenes::empty);
+}
+
+#[test]
+fn request_tabs_scene_snapshot() {
+    assert_snapshot("request-tabs", scenes::request_tabs);
+}
+
+#[test]
+fn ai_panel_scene_snapshot() {
+    assert_snapshot("ai-panel", scenes::ai_panel);
+}
+
+#[test]
+fn ai_model_menu_scene_snapshot() {
+    assert_snapshot("ai-model-menu", scenes::ai_model_menu);
+}
+
+#[test]
+fn the_model_chip_opens_the_picker_and_a_choice_applies() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('j');
+    h.click("ai-model-chip");
+    assert!(h.has("ai-model-menu-content"));
+
+    h.click("ai-model-menu-option-sonnet");
+    assert!(!h.has("ai-model-menu-content"));
+    assert_eq!(h.rt.state.ai.model_choice.as_deref(), Some("sonnet"));
+    assert!(h.any_text_contains("sonnet"));
+}
+
+#[test]
+fn disabling_ai_hides_the_button_the_panel_and_the_shortcut() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('j');
+    assert!(h.has("ai-panel"));
+
+    h.rt.state.prefs.ai_disabled = true;
+    h.rt.invalidate();
+    h.settle();
+    assert!(!h.has("ai-panel"));
+    assert!(!h.has("ai-toggle"));
+    h.chord('j');
+    assert!(!h.has("ai-panel"));
+
+    h.rt.state.prefs.ai_disabled = false;
+    h.rt.invalidate();
+    h.settle();
+    assert!(h.has("ai-toggle"));
+}
+
+#[test]
+fn the_preferences_toggle_disables_ai() {
+    let mut h = Harness::with_ok_reply();
+    h.chord(',');
+    assert!(h.has("ai-enabled-toggle"));
+    h.click("ai-enabled-toggle");
+    assert!(h.rt.state.prefs.ai_disabled);
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("ai-toggle"));
+
+    h.rt.state.preferences = true;
+    h.rt.invalidate();
+    h.settle();
+    h.click("ai-enabled-toggle");
+    assert!(!h.rt.state.prefs.ai_disabled);
+}
+
+#[test]
+fn the_theme_picker_switches_the_active_theme() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+    // Tall enough that the theme list is not below the preferences fold.
+    let mut h = Harness::with_size(
+        State::with_paths(Paths::under(dir.path())),
+        Arc::new(fake.clone()),
+        fake,
+        (1280.0, 1400.0),
+    );
+    h.chord(',');
+    wait_for(&mut h, |h| h.has("theme-light"));
+
+    h.click("theme-light");
+    assert_eq!(h.rt.state.prefs.theme.as_deref(), Some("light"));
+    assert_eq!(
+        h.rt.state.theme.bg.hex(),
+        crate::theme::Theme::light().bg.hex()
+    );
+
+    h.click("theme-dark");
+    assert_eq!(h.rt.state.prefs.theme, None);
+    assert_eq!(
+        h.rt.state.theme.bg.hex(),
+        crate::theme::Theme::dark().bg.hex()
+    );
+}
+
+#[test]
+fn a_custom_theme_can_be_deleted_from_the_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path());
+    std::fs::create_dir_all(paths.themes_dir()).unwrap();
+    let file = paths.themes_dir().join("sunset.toml");
+    std::fs::write(&file, "name = \"Sunset\"\n").unwrap();
+    let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+    let mut h = Harness::with_size(
+        State::with_paths(Paths::under(dir.path())),
+        Arc::new(fake.clone()),
+        fake,
+        (1280.0, 1400.0),
+    );
+    h.chord(',');
+    wait_for(&mut h, |h| h.has("theme-sunset.toml"));
+
+    h.click("theme-delete-sunset.toml");
+    assert!(!file.exists());
+}
+
+#[test]
+fn the_ai_toggle_button_opens_and_closes_the_panel() {
+    let mut h = Harness::with_ok_reply();
+    h.click("ai-toggle");
+    assert!(h.has("ai-panel"));
+    h.click("ai-toggle");
+    assert!(!h.has("ai-panel"));
+}
+
+#[test]
+fn mod_j_toggles_the_ai_panel_and_focuses_the_composer() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('j');
+    assert!(h.has("ai-panel"));
+    assert!(h.rt.state.ai.input.focused);
+
+    h.chord('j');
+    assert!(!h.has("ai-panel"));
+}
+
+#[test]
+fn typing_then_enter_sends_the_message_and_clears_the_composer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('j');
+    h.type_text("find users");
+    h.press(Key::Enter, Mods::default());
+
+    assert_eq!(h.ai.sent(), ["find users"]);
+    assert!(h.any_text_contains("find users"));
+    assert!(h.rt.state.ai.is_thinking());
+    assert_eq!(h.rt.state.ai.input.text, "");
+}
+
+#[test]
+fn the_send_button_sends_and_then_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('j');
+    h.type_text("hi");
+    h.click("ai-send");
+    assert_eq!(h.ai.sent(), ["hi"]);
+    assert!(h.rt.state.ai.is_thinking());
+
+    h.click("ai-send");
+    assert!(h.ai.cancelled());
+    assert!(!h.rt.state.ai.is_thinking());
+}
+
+#[test]
+fn escape_stops_a_running_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('j');
+    h.type_text("hi");
+    h.press(Key::Enter, Mods::default());
+    h.press(Key::Escape, Mods::default());
+
+    assert!(h.ai.cancelled());
+    assert!(!h.rt.state.ai.is_thinking());
+    assert!(h.any_text_contains("Stopped."));
+}
+
+#[test]
+fn assistant_events_land_in_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('j');
+    h.type_text("hi");
+    h.press(Key::Enter, Mods::default());
+    h.ai.emit(Event::AssistantText {
+        text: "Here you go".into(),
+    });
+
+    wait_for(&mut h, |h| h.any_text_contains("Here you go"));
+}
+
+/// Drains delivered jobs until the condition holds; the AI pump runs on its own thread.
+fn wait_for(h: &mut Harness, mut done: impl FnMut(&mut Harness) -> bool) {
+    let started = Instant::now();
+    loop {
+        h.settle();
+        if done(h) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the UI"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -1299,8 +1646,8 @@ fn preferences_are_reachable_from_the_palette() {
     h.press(Key::Enter, Mods::default());
     assert!(h.has("preferences"));
     assert!(
-        h.has("theme-light"),
-        "the light theme is listed as coming soon"
+        h.has("theme-setting"),
+        "the theme picker is part of the sheet"
     );
 }
 

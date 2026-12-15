@@ -28,6 +28,8 @@ pub fn view(s: &State) -> El {
         .fill(t.surface)
         .child(
             text_input(&s.find.query, t.fonts.mono)
+                .color(t.text)
+                .caret(t.text, t.selection)
                 .key("response-find-input")
                 .label("Find in response")
                 .single_line()

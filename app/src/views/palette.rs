@@ -14,6 +14,8 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
     let matches = s.palette_matches();
 
     let input = text_input(&s.palette_query, t.fonts.ui)
+        .color(t.text)
+        .caret(t.text, t.selection)
         .key("palette-input")
         .label("Search commands")
         .single_line()

@@ -371,10 +371,114 @@ pub fn history_menu(s: &mut State) {
     s.history_menu = true;
 }
 
+pub fn request_tabs(s: &mut State) {
+    success(s);
+    s.url = TextEdit::new("https://api.example.com/v1/users");
+    crate::tabs::new_tab(s);
+    s.method = Method::Post;
+    s.url = TextEdit::new("https://api.example.com/v1/orders");
+    crate::tabs::new_tab(s);
+    s.method = Method::Post;
+    s.url = TextEdit::new("https://api.example.com/graphql");
+    crate::tabs::select(s, 1);
+}
+
+pub fn request_tabs_light(s: &mut State) {
+    request_tabs(s);
+    use_light(s);
+}
+
+pub fn ai_panel(s: &mut State) {
+    open_sample_request(s);
+    s.ai.open = true;
+    s.ai.input = TextEdit::new("Add ?limit=5");
+    s.ai.push_user("search and find all 25-40 product ids and give the names");
+    s.ai.apply_event(apix_ai::Event::AssistantText {
+        text: "Searching your workspace…".into(),
+    });
+    s.ai.apply_event(apix_ai::Event::ToolUse {
+        id: "t1".into(),
+        name: "search_requests".into(),
+        input: serde_json::json!({ "query": "users" }),
+    });
+    s.ai.apply_event(apix_ai::Event::ToolResult {
+        tool_use_id: "t1".into(),
+        is_error: false,
+        text: "1. [GET] List users  https://api.example.com/v1/users?limit=2&expand=organizations,members,permissions,audit_log&include_deleted=true&page_cursor=dXNlcjoxMDQzMDAwMDAwMDAwMDAwMDAwMA==\n   path: Scratch/users/list-users.toml\n   headers: authorization=Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0".into(),
+    });
+    s.ai.apply_event(apix_ai::Event::AssistantText {
+        text: "Found it. Here is what I will send:\n\n```http\nGET https://api.example.com/v1/users?limit=2\n```\n\n| Field | Value |\n|---|---|\n| Limit | 2 |\n| Cursor | none |\n\nSending **now** with `limit=5`…".into(),
+    });
+    s.ai.apply_event(apix_ai::Event::ToolUse {
+        id: "t2".into(),
+        name: "send_request".into(),
+        input: serde_json::json!({
+            "request": { "method": "GET", "url": "https://dummyjson.com/products?limit=100&skip=0" }
+        }),
+    });
+    s.ai.model = Some("claude-sonnet-4-5".into());
+    s.ai.status = Some(crate::ai::AiStatus::Thinking);
+    s.ai.last_turn = Some(crate::ai::AiTurn {
+        duration_ms: 1200,
+        cost_usd: 0.004,
+        is_error: false,
+    });
+}
+
+pub fn ai_model_menu(s: &mut State) {
+    ai_panel(s);
+    s.ai.model_menu = true;
+}
+
+/// The picker's rows without touching disk: the two defaults and one custom theme.
+fn sample_themes() -> Vec<crate::theme_config::ThemeEntry> {
+    use crate::theme_config::ThemeEntry;
+    let dark = crate::theme::Theme::dark();
+    let light = crate::theme::Theme::light();
+    vec![
+        ThemeEntry {
+            name: "Default dark".into(),
+            id: "dark".into(),
+            path: None,
+            swatch: [dark.bg, dark.surface_raised, dark.accent],
+        },
+        ThemeEntry {
+            name: "Default light".into(),
+            id: "light".into(),
+            path: None,
+            swatch: [light.bg, light.surface_raised, light.accent],
+        },
+        ThemeEntry {
+            name: "Sunset".into(),
+            id: "sunset.toml".into(),
+            path: Some("/themes/sunset.toml".into()),
+            swatch: [light.surface_raised, dark.surface_raised, dark.warn],
+        },
+    ]
+}
+
+/// Swaps in the built-in light theme, for checking contrast.
+fn use_light(s: &mut State) {
+    s.theme = crate::theme::Theme::light();
+    s.kit = s.theme.to_kit();
+}
+
+pub fn ai_panel_light(s: &mut State) {
+    ai_panel(s);
+    use_light(s);
+}
+
+pub fn preferences_light(s: &mut State) {
+    preferences(s);
+    use_light(s);
+}
+
 pub fn preferences(s: &mut State) {
     sidebar(s);
     crate::sidebar::close_context_menu(s);
     s.kept_edit = TextEdit::new(s.prefs.responses_kept.to_string());
+    s.themes = sample_themes();
+    s.themes_loaded = true;
     s.preferences = true;
 }
 

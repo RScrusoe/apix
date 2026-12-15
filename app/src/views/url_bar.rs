@@ -13,7 +13,7 @@ use super::{Clearance, keycaps};
 
 pub fn view(s: &State, clearance: Clearance) -> El {
     let t = &s.theme;
-    row()
+    let bar = row()
         .key("url-bar")
         .w_full()
         .h(layout::TITLEBAR)
@@ -25,7 +25,12 @@ pub fn view(s: &State, clearance: Clearance) -> El {
         .child(sidebar_toggle(s))
         .child(method_pill(s))
         .child(url_field(s))
-        .child(send_button(s))
+        .child(send_button(s));
+    if s.prefs.ai_disabled {
+        bar
+    } else {
+        bar.child(ai_toggle(s))
+    }
 }
 
 fn sidebar_toggle(s: &State) -> El {
@@ -49,6 +54,28 @@ fn sidebar_toggle(s: &State) -> El {
             }),
         )
         .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::ToggleSidebar), tx))
+}
+
+/// The mirror of the sidebar toggle: opens the AI panel on the trailing side.
+fn ai_toggle(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("ai-toggle")
+        .role("button")
+        .label("AI panel")
+        .help("Toggle AI panel (⌘J)")
+        .size(32.0, 32.0)
+        .center()
+        .radius(t.radii.medium)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, t.focus_ring)
+        .child(icon(&rune_kit::shell::INSPECTOR, 18.0).color(if s.ai.open {
+            t.text
+        } else {
+            t.text_muted
+        }))
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::AiToggle, tx))
 }
 
 fn method_pill(s: &State) -> El {
@@ -83,6 +110,8 @@ fn url_field(s: &State) -> El {
     row()
         .key("url-field")
         .grow(1.0)
+        // A long URL must clip inside the field instead of widening the whole titlebar row.
+        .min_w(0.0)
         .h(36.0)
         .px(t.spacing.medium)
         .center_y()
@@ -92,10 +121,13 @@ fn url_field(s: &State) -> El {
         .focus_within_ring(2.0, 0.0, t.focus_ring)
         .child(
             text_input(&s.url, t.fonts.mono_url)
+                .color(t.text)
+                .caret(t.text, t.selection)
                 .key("url")
                 .label("Request URL")
                 .single_line()
                 .grow(1.0)
+                .min_w(0.0)
                 .placeholder("Enter a URL", t.text_faint)
                 .on_edit(|s: &mut State| &mut s.url)
                 .on_submit(|s: &mut State, tx: &mut Tx| {

@@ -21,6 +21,13 @@ pub mod request_editor {
     pub const RESIZE_GRIP_HEIGHT: f32 = 6.0;
     pub const TAB_HEIGHT: f32 = 32.0;
     pub const TAB_BAR_HEIGHT: f32 = 36.0;
+    /// Open-request tab strip, above the request editor's own tabs.
+    pub const TAB_STRIP_HEIGHT: f32 = 34.0;
+    pub const TAB_CHIP_HEIGHT: f32 = 26.0;
+    pub const TAB_CHIP_MAX_WIDTH: f32 = 240.0;
+    pub const TAB_TITLE_MAX_WIDTH: f32 = 150.0;
+    pub const TAB_CLOSE_SIZE: f32 = 18.0;
+    pub const TAB_ADD_SIZE: f32 = 24.0;
     pub const ICON_BUTTON: f32 = 26.0;
     pub const CHECKBOX: f32 = 20.0;
     pub const INPUT_HEIGHT: f32 = 28.0;
@@ -37,6 +44,15 @@ pub mod request_editor {
     pub const GRAPHQL_VARIABLES_HEIGHT: f32 = 42.0;
     pub const PART_NAME_WIDTH: f32 = 180.0;
     pub const CONTENT_TYPE_MENU_WIDTH: f32 = 320.0;
+}
+
+pub mod ai {
+    /// Width of the right-side chat panel.
+    pub const PANEL_WIDTH: f32 = 360.0;
+    pub const PANEL_MIN_WIDTH: f32 = 280.0;
+    pub const PANEL_MAX_WIDTH: f32 = 640.0;
+    /// The draggable strip on the panel's leading edge.
+    pub const HEADER_HEIGHT: f32 = 44.0;
 }
 
 pub mod environment {
@@ -137,6 +153,14 @@ pub struct Metrics {
     pub sidebar_grip_width: f32,
     pub method_menu_width: f32,
     pub toast_max_width: f32,
+    /// Draggable strip on the AI panel's leading edge.
+    pub ai_grip_width: f32,
+    /// Space between transcript messages.
+    pub ai_message_gap: f32,
+    /// Tallest the AI composer grows before it scrolls.
+    pub ai_composer_max_height: f32,
+    /// Characters of a tool result the AI transcript shows.
+    pub ai_tool_result_preview: f32,
 }
 
 // Tokens the first milestone does not paint yet stay defined so the palette is complete.
@@ -233,6 +257,10 @@ impl Default for Metrics {
             sidebar_grip_width: 6.0,
             method_menu_width: 180.0,
             toast_max_width: 520.0,
+            ai_grip_width: 6.0,
+            ai_message_gap: 8.0,
+            ai_composer_max_height: 120.0,
+            ai_tool_result_preview: 600.0,
         }
     }
 }

@@ -20,6 +20,8 @@ apix-http = { path = "crates/apix-http" }
 apix-format = { path = "crates/apix-format" }
 apix-store = { path = "crates/apix-store" }
 apix-postman = { path = "crates/apix-postman" }
+apix-mcp = { path = "crates/apix-mcp" }
+apix-ai = { path = "crates/apix-ai" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -1,8 +1,11 @@
+mod ai;
+mod cli;
 mod commands;
 mod effects;
 mod environment;
 mod fmt;
 mod history;
+mod markdown;
 mod paths;
 mod prefs;
 mod request_editor;
@@ -11,6 +14,7 @@ mod scenes;
 mod sidebar;
 mod startup;
 mod state;
+mod tabs;
 mod text_nav;
 mod theme;
 mod theme_config;
@@ -37,6 +41,15 @@ use crate::transport::HttpTransport;
 
 fn main() {
     startup::mark_process_start();
+    match cli::mode(std::env::args().nth(1).as_deref()) {
+        cli::Mode::Mcp => std::process::exit(cli::run_mcp()),
+        cli::Mode::Help => {
+            print!("{}", cli::HELP);
+            return;
+        }
+        // Rune owns the remaining argv (`--scene`, `--snap`, …).
+        cli::Mode::Ui | cli::Mode::Other => {}
+    }
     rune::prewarm_gpu();
     let app = App::new(AppSpec {
         scenes: &[
@@ -58,9 +71,15 @@ fn main() {
             ("request-body", scenes::request_body),
             ("graphql-body", scenes::graphql_body),
             ("request-params", scenes::request_params),
+            ("request-tabs", scenes::request_tabs),
+            ("request-tabs-light", scenes::request_tabs_light),
             ("method-menu", scenes::method_menu),
             ("palette", scenes::palette),
             ("cheat-sheet", scenes::cheat_sheet),
+            ("ai-panel", scenes::ai_panel),
+            ("ai-model-menu", scenes::ai_model_menu),
+            ("ai-panel-light", scenes::ai_panel_light),
+            ("preferences-light", scenes::preferences_light),
         ],
         poll: Some(effects::poll),
         on_key: Some(on_key),
@@ -82,7 +101,11 @@ fn main() {
         Arc::new(move |job: Job| handle.update(move |s, tx| job(s, tx)));
     let transport = Arc::new(HttpTransport::default());
     app.init(move || State {
-        runner: Some(Runner { transport, deliver }),
+        runner: Some(Runner {
+            transport,
+            deliver,
+            ai: Arc::new(ai::CliLauncher),
+        }),
         ..paths::Paths::system().map_or_else(State::default, State::with_paths)
     })
     .run();

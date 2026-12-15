@@ -171,7 +171,10 @@ pub fn open_node(s: &mut State, id: &str) -> Vec<Effect> {
         return Vec::new();
     };
     match &node.kind {
-        Kind::Request(request) => open_request(s, &node, request),
+        Kind::Request(request) => {
+            crate::tabs::ensure_tab_for_open(s, &node.id());
+            open_request(s, &node, request)
+        }
         Kind::Folder | Kind::Collection => {
             if s.sidebar.tree.has_children(id) {
                 s.sidebar.tree.toggle(id);

@@ -16,6 +16,7 @@ pub type Deliver = Arc<dyn Fn(Job) + Send + Sync>;
 pub struct Runner {
     pub transport: Arc<dyn Transport>,
     pub deliver: Deliver,
+    pub ai: Arc<dyn crate::ai::AiLauncher>,
 }
 
 pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
@@ -47,8 +48,97 @@ pub fn run(s: &mut State, effects: Vec<Effect>, tx: &mut Tx) {
                 lines,
             } => find_response(s, query, generation, lines),
             Effect::ScrollToResponseLine(line) => tx.scroll_center(format!("l{line}")),
+            Effect::AiSend { text } => send_ai(s, text),
+            Effect::AiCancel => cancel_ai(s),
+            Effect::LoadThemes => load_themes(s),
+            Effect::DeleteTheme { path } => delete_theme_file(s, path),
         }
     }
+}
+
+/// Sends one message to the AI session, starting the CLI process on the first turn.
+fn send_ai(s: &mut State, text: String) {
+    if s.prefs.ai_disabled {
+        return;
+    }
+    let Some(runner) = s.runner.clone() else {
+        return;
+    };
+    let deliver = runner.deliver.clone();
+    let fail = |deliver: &Deliver, message: String| {
+        deliver(Box::new(move |s, tx| {
+            dispatch(s, Action::AiFailed(message), tx)
+        }));
+    };
+    if s.ai.session.is_none() {
+        let command = match crate::ai::session_command(s) {
+            Ok(command) => command,
+            Err(message) => return fail(&deliver, message),
+        };
+        match runner.ai.start(&command) {
+            Ok((session, events)) => {
+                s.ai.generation += 1;
+                s.ai.session = Some(session);
+                pump_ai(events, deliver.clone(), s.ai.generation);
+            }
+            Err(message) => return fail(&deliver, message),
+        }
+    }
+    if let Some(session) = s.ai.session.as_mut()
+        && let Err(message) = session.send(&text)
+    {
+        fail(&deliver, message);
+    }
+}
+
+/// Forwards the CLI's events to the UI thread; the thread ends when the process does.
+/// Every message carries the generation it belongs to, so a cancelled session's tail can
+/// never touch the conversation that replaced it.
+fn pump_ai(events: std::sync::mpsc::Receiver<apix_ai::Event>, deliver: Deliver, generation: u64) {
+    std::thread::spawn(move || {
+        for event in events {
+            let deliver = deliver.clone();
+            deliver(Box::new(move |s, tx| {
+                dispatch(s, Action::AiEvent { generation, event }, tx)
+            }));
+        }
+        deliver(Box::new(move |s, tx| {
+            dispatch(s, Action::AiSessionEnded { generation }, tx)
+        }));
+    });
+}
+
+fn cancel_ai(s: &mut State) {
+    if let Some(mut session) = s.ai.session.take() {
+        session.cancel();
+        // Queued events from the killed process are now stale.
+        s.ai.generation += 1;
+    }
+}
+
+/// Scans the themes folder on a worker: it reads every theme file for its name and swatch.
+fn load_themes(s: &mut State) {
+    let Some(runner) = s.runner.clone() else {
+        return;
+    };
+    let Some(paths) = s.paths.clone() else {
+        return;
+    };
+    let deliver = runner.deliver;
+    std::thread::spawn(move || {
+        let themes = crate::theme_config::ThemeEntry::library(&paths.themes_dir());
+        deliver(Box::new(move |s, tx| {
+            dispatch(s, Action::ThemesLoaded(themes), tx)
+        }));
+    });
+}
+
+fn delete_theme_file(s: &mut State, path: std::path::PathBuf) {
+    match std::fs::remove_file(&path) {
+        Ok(()) => s.notice = Some("Theme deleted".into()),
+        Err(error) => s.notice = Some(format!("Could not delete the theme: {error}")),
+    }
+    load_themes(s);
 }
 
 fn find_response(s: &mut State, query: String, generation: u64, lines: Arc<apix_format::Document>) {

@@ -435,6 +435,8 @@ fn short_method(name: &str) -> String {
 fn rename_input(s: &State) -> El {
     let t = &s.theme;
     text_input(&s.sidebar.rename_edit, t.fonts.ui)
+        .color(t.text)
+        .caret(t.text, t.selection)
         .key("rename-input")
         .label("Rename")
         .single_line()

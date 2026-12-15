@@ -21,6 +21,12 @@ pub const MAX_REQUEST_HISTORY_KEPT: u32 = 100;
 pub struct Preferences {
     pub responses_kept: u32,
     pub sidebar_width: f32,
+    pub ai_panel_width: f32,
+    /// Hides the AI panel everywhere: no button, no shortcut, no palette entry, no session.
+    pub ai_disabled: bool,
+    /// The selected theme: `None` is Default dark, `light` is Default light, anything else
+    /// names a file in the themes folder.
+    pub theme: Option<String>,
     pub request_editor_height: f32,
     pub wrap_response: bool,
     /// Cap on a response body, in MiB. Requests are never capped.
@@ -34,6 +40,9 @@ impl Default for Preferences {
         Self {
             responses_kept: DEFAULT_KEPT,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            ai_panel_width: crate::theme::ai::PANEL_WIDTH,
+            ai_disabled: false,
+            theme: None,
             request_editor_height: DEFAULT_REQUEST_EDITOR_HEIGHT,
             wrap_response: true,
             max_response_mb: DEFAULT_MAX_RESPONSE_MB,
@@ -52,6 +61,7 @@ impl Preferences {
         if !self.sidebar_width.is_finite() {
             self.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
         }
+        self.ai_panel_width = crate::ai::AiState::clamp_width(self.ai_panel_width);
         if !self.request_editor_height.is_finite() {
             self.request_editor_height = DEFAULT_REQUEST_EDITOR_HEIGHT;
         }
@@ -100,6 +110,9 @@ mod tests {
         let prefs = Preferences {
             responses_kept: 12,
             sidebar_width: 300.0,
+            ai_panel_width: 420.0,
+            ai_disabled: true,
+            theme: Some("light".into()),
             request_editor_height: 320.0,
             wrap_response: false,
             max_response_mb: 64,

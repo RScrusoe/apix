@@ -159,10 +159,12 @@ dependencies = [
 name = "apix"
 version = "0.1.0"
 dependencies = [
+ "apix-ai",
  "apix-core",
  "apix-curl",
  "apix-format",
  "apix-http",
+ "apix-mcp",
  "apix-postman",
  "apix-store",
  "bytes",
@@ -177,6 +179,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "apix-ai"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -223,6 +235,19 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+]
+
+[[package]]
+name = "apix-mcp"
+version = "0.1.0"
+dependencies = [
+ "apix-core",
+ "apix-http",
+ "apix-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

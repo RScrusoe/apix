@@ -62,6 +62,8 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .focus_within_ring(2.0, 0.0, t.focus_ring)
         .child(
             text_input(&s.environment_name, t.fonts.mono)
+                .color(t.text)
+                .caret(t.text, t.selection)
                 .key("environment-name-input")
                 .label("Environment or variable name")
                 .single_line()
@@ -236,6 +238,8 @@ fn variable_input(
         .focus_within_ring(2.0, 0.0, t.focus_ring)
         .child(
             text_input(edit, t.fonts.mono)
+                .color(t.text)
+                .caret(t.text, t.selection)
                 .key(key)
                 .label(placeholder)
                 .single_line()

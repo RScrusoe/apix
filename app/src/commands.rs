@@ -24,6 +24,10 @@ pub enum CommandId {
     Palette,
     CheatSheet,
     ToggleSidebar,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
     FocusSidebar,
     NewRequest,
     NewFolder,
@@ -44,6 +48,15 @@ pub enum CommandId {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    AiToggle,
+    AiCancel,
+}
+
+impl CommandId {
+    /// Commands that belong to the AI feature, hidden when it is disabled.
+    pub fn is_ai(self) -> bool {
+        matches!(self, CommandId::AiToggle | CommandId::AiCancel)
+    }
 }
 
 pub struct Command {
@@ -97,6 +110,10 @@ fn has_newer(s: &State) -> bool {
 
 fn has_response(s: &State) -> bool {
     s.reply().is_some()
+}
+
+fn multiple_tabs(s: &State) -> bool {
+    s.tabs.len() > 1
 }
 
 pub const REGISTRY: &[Command] = &[
@@ -209,6 +226,38 @@ pub const REGISTRY: &[Command] = &[
         title: "Toggle sidebar",
         keys: "mod+b",
         enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::NewTab,
+        title: "New tab",
+        keys: "mod+t",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::CloseTab,
+        title: "Close tab",
+        keys: "mod+w",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::NextTab,
+        title: "Next tab",
+        keys: "ctrl+tab",
+        enabled: multiple_tabs,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::PrevTab,
+        title: "Previous tab",
+        keys: "ctrl+shift+tab",
+        enabled: multiple_tabs,
         works_in_overlay: false,
         sidebar_only: false,
     },
@@ -372,7 +421,31 @@ pub const REGISTRY: &[Command] = &[
         works_in_overlay: true,
         sidebar_only: false,
     },
+    Command {
+        id: CommandId::AiToggle,
+        title: "Toggle AI panel",
+        keys: "mod+j",
+        enabled: ai_enabled,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::AiCancel,
+        title: "Stop AI turn",
+        keys: "mod+shift+j",
+        enabled: |s: &State| ai_thinking(s) && ai_enabled(s),
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
 ];
+
+fn ai_thinking(s: &State) -> bool {
+    s.ai.is_thinking()
+}
+
+fn ai_enabled(s: &State) -> bool {
+    !s.prefs.ai_disabled
+}
 
 pub fn command(id: CommandId) -> &'static Command {
     REGISTRY
@@ -541,6 +614,10 @@ mod tests {
             CommandId::Palette,
             CommandId::CheatSheet,
             CommandId::ToggleSidebar,
+            CommandId::NewTab,
+            CommandId::CloseTab,
+            CommandId::NextTab,
+            CommandId::PrevTab,
             CommandId::FocusSidebar,
             CommandId::NewRequest,
             CommandId::NewFolder,
@@ -561,6 +638,8 @@ mod tests {
             CommandId::ZoomIn,
             CommandId::ZoomOut,
             CommandId::ZoomReset,
+            CommandId::AiToggle,
+            CommandId::AiCancel,
         ];
         for id in ids {
             assert_eq!(
