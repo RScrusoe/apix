@@ -235,6 +235,42 @@ pub fn new_request(s: &mut State) {
     });
 }
 
+/// Writes the active unsaved tab into the workspace as a new request and binds the tab to it,
+/// so the editor keeps its content instead of being replaced by a fresh tab.
+pub fn save_as_new(s: &mut State) {
+    let Some(target) = creation_target(s) else {
+        s.notice = Some("No collection to add to".into());
+        return;
+    };
+    let Some(paths) = s.paths.clone() else { return };
+    flush_autosave(s);
+    let mut request =
+        request_editor::request_with_draft(&Request::default(), &s.draft, &s.method, &s.url.text);
+    if request.name.trim().is_empty() {
+        request.name = crate::tabs::active_title(s);
+    }
+    let result = apix_store::create_request(
+        &paths.collection_dir(&target.collection),
+        Path::new(&target.container),
+        &request,
+    );
+    match result {
+        Ok(rel) => {
+            let id = node_id(&target.collection, &rel.to_string_lossy());
+            reload_tree(s, Some(&id));
+            s.sidebar.tree.expand_to(&id);
+            s.open = Some(OpenRequest {
+                collection: target.collection.clone(),
+                rel: rel.to_string_lossy().into_owned(),
+                saved: request,
+            });
+            s.autosave = None;
+            s.notice = Some("Saved as a new request".into());
+        }
+        Err(error) => s.notice = Some(format!("Could not save: {error}")),
+    }
+}
+
 pub fn new_folder(s: &mut State) {
     create(s, |dir, container| {
         apix_store::create_folder(dir, Path::new(container), NEW_FOLDER_NAME)

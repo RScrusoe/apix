@@ -1824,6 +1824,15 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             }
             Vec::new()
         }
+        CommandId::SaveRequest => {
+            if s.open.is_some() {
+                sidebar::flush_autosave(s);
+                s.notice = Some("Saved".to_string());
+            } else {
+                sidebar::save_as_new(s);
+            }
+            Vec::new()
+        }
         CommandId::NextTab => {
             tabs::cycle(s, true);
             Vec::new()

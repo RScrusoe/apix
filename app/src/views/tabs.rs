@@ -7,13 +7,17 @@ use crate::state::{Action, State};
 use crate::tabs::{self, OpenTab};
 use crate::theme::request_editor as size;
 
-pub fn view(s: &State) -> El {
+use super::Clearance;
+
+pub fn view(s: &State, clearance: Clearance) -> El {
     let t = &s.theme;
     let mut strip = row()
         .key("open-tabs")
         .w_full()
         .h(size::TAB_STRIP_HEIGHT)
-        .px(t.spacing.medium)
+        .pl(clearance.leading)
+        .pr(clearance.trailing)
+        .window_drag()
         .gap(t.spacing.x_small)
         .center_y();
     for (index, tab) in s.tabs.iter().enumerate() {
@@ -37,11 +41,15 @@ fn chip(s: &State, index: usize, tab: &OpenTab) -> El {
         .label(title.clone())
         .h(size::TAB_CHIP_HEIGHT)
         .max_w(size::TAB_CHIP_MAX_WIDTH)
+        // Several tabs share the strip: let each one shrink and truncate instead of
+        // pushing the new-tab button out of the window.
+        .min_w(0.0)
+        .shrink()
         .px(t.spacing.small)
         .gap(t.spacing.x_small)
         .center_y()
         .radius(t.radii.small)
-        .fill(if active { t.surface_raised } else { t.bg })
+        .fill(if active { t.surface_raised } else { t.surface })
         .hover(t.hover)
         .focusable(true)
         .focus_ring(
@@ -59,6 +67,7 @@ fn chip(s: &State, index: usize, tab: &OpenTab) -> El {
                 .font(t.fonts.ui_medium)
                 .color(if active { t.text } else { t.text_muted })
                 .max_w(size::TAB_TITLE_MAX_WIDTH)
+                .min_w(0.0)
                 .truncate(),
         )
         .child(close_button(s, index))

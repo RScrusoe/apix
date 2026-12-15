@@ -741,6 +741,48 @@ fn request_tabs_are_created_switched_and_closed_by_keyboard() {
 }
 
 #[test]
+fn many_tabs_stay_inside_the_window() {
+    let mut h = Harness::with_ok_reply();
+    for index in 0..8 {
+        h.rt.state.url = TextEdit::new(format!("https://example.com/request/{index}"));
+        h.rt.invalidate();
+        h.chord('t');
+    }
+    assert_eq!(h.rt.state.tabs.len(), 9);
+    let add = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("open-tab-add"))
+        .expect("new-tab button");
+    let [x, _, w, _] = add.rect;
+    assert!(
+        x + w <= 1280.0 + 0.5,
+        "new-tab button ends at {} outside the 1280 px window",
+        x + w
+    );
+}
+
+#[test]
+fn saving_an_unsaved_tab_creates_a_request_and_binds_the_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('t');
+    h.chord('l');
+    h.type_text("https://api.test/orders");
+    h.chord('s');
+    let (collection, rel) = {
+        let open = h.rt.state.open.as_ref().expect("tab bound to a request");
+        (open.collection.clone(), open.rel.clone())
+    };
+    let path = Paths::under(dir.path())
+        .collection_dir(&collection)
+        .join(rel);
+    assert!(path.exists(), "request file was not written: {path:?}");
+    assert_eq!(h.rt.state.tabs.len(), 2, "saving must not add or drop tabs");
+    assert_eq!(h.text_of("notice"), "Saved as a new request");
+}
+
+#[test]
 fn copy_body_puts_the_body_on_the_clipboard_and_says_so() {
     let mut h = Harness::with_ok_reply();
     send_sample(&mut h);
@@ -1110,8 +1152,19 @@ fn the_top_bar_clears_the_traffic_lights_and_is_a_titlebar_tall_drag_band() {
         method_x >= 76.0,
         "method pill starts at {method_x}, inside the traffic lights"
     );
+    let [_, strip_y, _, strip_height] = rect_of("open-tabs");
+    assert_eq!(
+        (strip_y, strip_height),
+        (0.0, theme::request_editor::TAB_STRIP_HEIGHT)
+    );
     let [_, bar_y, _, bar_height] = rect_of("url-bar");
-    assert_eq!((bar_y, bar_height), (0.0, theme::layout::TITLEBAR));
+    assert_eq!(
+        (bar_y, bar_height),
+        (
+            theme::request_editor::TAB_STRIP_HEIGHT,
+            theme::layout::TITLEBAR
+        )
+    );
 
     h.rt.set_chrome_insets(ChromeInsets::default());
     h.settle();

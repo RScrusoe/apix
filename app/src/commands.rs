@@ -26,6 +26,7 @@ pub enum CommandId {
     ToggleSidebar,
     NewTab,
     CloseTab,
+    SaveRequest,
     NextTab,
     PrevTab,
     FocusSidebar,
@@ -73,6 +74,10 @@ pub struct Command {
 
 fn always(_: &State) -> bool {
     true
+}
+
+fn can_save(s: &State) -> bool {
+    s.open.is_some() || s.has_url()
 }
 
 fn can_send(s: &State) -> bool {
@@ -242,6 +247,14 @@ pub const REGISTRY: &[Command] = &[
         title: "Close tab",
         keys: "mod+w",
         enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SaveRequest,
+        title: "Save request",
+        keys: "mod+s",
+        enabled: can_save,
         works_in_overlay: false,
         sidebar_only: false,
     },
@@ -616,6 +629,7 @@ mod tests {
             CommandId::ToggleSidebar,
             CommandId::NewTab,
             CommandId::CloseTab,
+            CommandId::SaveRequest,
             CommandId::NextTab,
             CommandId::PrevTab,
             CommandId::FocusSidebar,

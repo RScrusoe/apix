@@ -23,7 +23,11 @@ close_previous() {
     attempt=0
     while [ "$(osascript -e "tell application id \"$bundle_id\" to get running" 2>/dev/null || true)" = "true" ]; do
         attempt=$((attempt + 1))
-        if [ "$attempt" -ge 50 ]; then
+        if [ "$attempt" -eq 30 ]; then
+            # A stuck instance: signal only processes running this exact executable path.
+            pkill -f "$app_executable" 2>/dev/null || true
+        fi
+        if [ "$attempt" -ge 80 ]; then
             echo "apix.app did not quit after the close request." >&2
             exit 1
         fi

@@ -60,9 +60,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .child(tabs::view(s, main_clearance))
         .child(url_bar::view(s, main_clearance))
         .child(hairline(t))
-        .child(tabs::view(s))
         .child(request_editor::view(s, frame_height))
         .child(request_resize_grip(s))
         .child(response::view(s));
