@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use apix_core::{Method, Request};
 use apix_format::{Document, Kind};
 use apix_http::SendError;
-use rune::{ChromeInsets, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{ChromeInsets, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
 use crate::commands::{self, REGISTRY};
 use crate::effects::{self, Deliver, Job, Runner};
@@ -25,7 +25,7 @@ use crate::views;
 fn mac_window_controls() -> ChromeInsets {
     let mut insets = ChromeInsets::default();
     insets.leading = 76.0;
-    insets.height = theme::space::TITLEBAR;
+    insets.height = theme::layout::TITLEBAR;
     insets
 }
 
@@ -33,6 +33,7 @@ struct Harness {
     rt: Runtime<State>,
     fake: FakeTransport,
     mailbox: Arc<Mutex<Vec<Job>>>,
+    clipboard: rune::clipboard::MemoryClipboard,
 }
 
 impl Harness {
@@ -46,6 +47,15 @@ impl Harness {
     }
 
     fn with_state(state: State, transport: Arc<dyn Transport>, fake: FakeTransport) -> Self {
+        Self::with_size(state, transport, fake, (1280.0, 820.0))
+    }
+
+    fn with_size(
+        state: State,
+        transport: Arc<dyn Transport>,
+        fake: FakeTransport,
+        viewport: (f32, f32),
+    ) -> Self {
         let mailbox: Arc<Mutex<Vec<Job>>> = Arc::default();
         let sink = mailbox.clone();
         let deliver: Deliver = Arc::new(move |job| sink.lock().unwrap().push(job));
@@ -53,12 +63,18 @@ impl Harness {
             runner: Some(Runner { transport, deliver }),
             ..state
         };
-        let mut rt = Runtime::new(state, views::view, (1280.0, 820.0), Env::new(true, 1.0));
-        rt.use_clipboard(&rune::clipboard::memory());
+        let clipboard = rune::clipboard::memory();
+        let mut rt = Runtime::new(state, views::view, viewport, Env::new(true, 1.0));
+        rt.use_clipboard(&clipboard);
         rt.set_chrome_insets(mac_window_controls());
         rt.poll = Some(effects::poll);
         rt.on_key = Some(commands::dispatch);
-        let mut harness = Self { rt, fake, mailbox };
+        let mut harness = Self {
+            rt,
+            fake,
+            mailbox,
+            clipboard,
+        };
         harness.settle();
         harness
     }
@@ -147,6 +163,23 @@ impl Harness {
         self.settle();
     }
 
+    fn right_click(&mut self, key: &str) {
+        let (x, y) = self
+            .rt
+            .find(key)
+            .unwrap_or_else(|| panic!("no element keyed {key}"));
+        self.rt.secondary_down(x, y);
+        self.rt.secondary_up(x, y);
+        self.settle();
+    }
+
+    fn paste(&mut self, text: &str) {
+        self.clipboard
+            .set_content(rune::ClipboardContent::new(text));
+        self.rt.update(|_, tx| tx.request_paste());
+        self.settle();
+    }
+
     fn elements(&mut self) -> Vec<ElementInfo> {
         self.rt
             .elements()
@@ -159,6 +192,14 @@ impl Harness {
         self.elements()
             .iter()
             .any(|e| e.key.as_deref() == Some(key))
+    }
+
+    /// The key of the element that currently holds focus, if it has one.
+    fn focused_key(&mut self) -> Option<String> {
+        self.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
     }
 
     /// Text of the element keyed `key`, or of its first text descendant.
@@ -237,6 +278,25 @@ fn typing_a_url_then_cmd_enter_sends_through_the_fake_and_renders_the_response()
 }
 
 #[test]
+fn parameter_editor_replaces_path_values_and_omits_disabled_query_rows() {
+    let mut h = Harness::with_ok_reply();
+    let url = "https://api.test/users/{user_id}?active=true&limit=20#top";
+    h.rt.state.url = rune::TextEdit::new(url);
+    h.click("req-tab-params");
+    assert!(h.has("path-param-value-0"));
+    assert!(h.has("param-name-0"));
+    h.rt.state.draft.path_params[0].value.text = "user 7".into();
+    h.click("param-enabled-1");
+    h.click("send");
+    let sent = h.fake.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].url,
+        "https://api.test/users/user%207?active=true#top"
+    );
+}
+
+#[test]
 fn escape_cancels_a_request_in_flight() {
     let mut h = Harness::new(FakeTransport::deferred());
     send_sample(&mut h);
@@ -288,6 +348,45 @@ fn escape_closes_the_palette_without_running_anything() {
     h.press(Key::Escape, Mods::default());
     assert!(!h.has("palette"));
     assert_eq!(h.rt.state.method, Method::Get);
+}
+
+#[test]
+fn response_find_searches_highlights_and_navigates_matches() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.rt.invalidate();
+    h.settle();
+    h.chord('f');
+    assert!(h.rt.state.find.open, "⌘F should open response find");
+    assert!(h.has("response-find-input"));
+    h.type_text("Ada");
+    h.press(Key::Enter, Mods::default());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.rt.state.find.results_query.as_deref() != Some("Ada") {
+        assert!(Instant::now() < deadline, "response search did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+        h.settle();
+    }
+    assert_eq!(h.rt.state.find.hits.len(), 2);
+    assert_eq!(h.rt.state.find.selected, 0);
+    assert!(h.has("response-find-count"));
+    assert_eq!(h.text_of("response-find-count"), "1 of 2");
+
+    h.press(
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(
+        h.rt.state.find.selected, 1,
+        "previous wraps from first to last"
+    );
+    assert_eq!(h.text_of("response-find-count"), "2 of 2");
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("response-find-input"));
 }
 
 #[test]
@@ -346,7 +445,7 @@ fn only_visible_lines_mount_for_a_200k_line_document() {
 fn the_wrap_toggle_flips_by_chord_and_by_click() {
     let mut h = Harness::with_ok_reply();
     send_sample(&mut h);
-    assert_eq!(h.text_of("wrap-toggle"), "Wrap: off");
+    assert_eq!(h.text_of("wrap-toggle"), "Wrap: on");
     h.press(
         Key::Command('z'),
         Mods {
@@ -354,9 +453,152 @@ fn the_wrap_toggle_flips_by_chord_and_by_click() {
             ..Mods::default()
         },
     );
-    assert!(h.rt.state.wrap, "alt+Z turns wrapping on");
+    assert!(!h.rt.state.wrap, "alt+Z turns wrapping off");
     h.click("wrap-toggle");
-    assert!(!h.rt.state.wrap, "clicking the toggle turns it off again");
+    assert!(h.rt.state.wrap, "clicking the toggle turns it on again");
+}
+
+#[test]
+fn body_mode_and_content_type_are_selected_from_dropdowns() {
+    let mut h = Harness::with_ok_reply();
+    h.click("req-tab-body");
+    h.click("body-mode-select");
+    assert!(h.has("body-mode-menu-content"));
+    h.click("body-mode-menu-option-raw");
+    assert_eq!(
+        h.rt.state.draft.body.mode,
+        crate::request_editor::BodyMode::Raw
+    );
+    h.click("body-content-type-select");
+    h.click("content-type-menu-option-text/plain");
+    assert_eq!(h.rt.state.draft.body.content_type.text, "text/plain");
+}
+
+#[test]
+fn graphql_body_mode_edits_query_and_variables_and_sends_json() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.url = TextEdit::new("https://api.test/graphql");
+    h.rt.invalidate();
+    h.click("req-tab-body");
+    h.click("body-mode-select");
+    h.click("body-mode-menu-option-GraphQL");
+    assert!(h.has("graphql-query-field"));
+    assert!(h.has("graphql-variables-field"));
+    h.rt.state.draft.body.graphql_query = TextEdit::new("query User { user { name } }");
+    h.rt.state.draft.body.graphql_variables = TextEdit::new(r#"{"id":"42"}"#);
+    h.rt.invalidate();
+    h.press(Key::Enter, cmd());
+    let sent = h.fake.sent();
+    let apix_core::Body::Raw { text, content_type } = &sent[0].body else {
+        panic!("GraphQL request should be JSON")
+    };
+    let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["query"], "query User { user { name } }");
+    assert_eq!(payload["variables"]["id"], "42");
+    assert_eq!(content_type, "application/json");
+}
+
+#[test]
+fn content_type_header_suggestions_update_the_header_value() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state
+        .draft
+        .headers
+        .push(crate::request_editor::Field::new(
+            "Content-Type",
+            "application/custom",
+        ));
+    h.rt.invalidate();
+    h.run_frames(20);
+    h.settle();
+    assert_eq!(h.rt.state.draft.headers[0].name.text, "Content-Type");
+    assert!(h.has("request-headers"));
+    assert!(h.has("header-row-0"));
+    h.click("header-content-type-suggest-0");
+    h.click("content-type-header-menu-0-option-text/csv");
+    assert_eq!(h.rt.state.draft.headers[0].value.text, "text/csv");
+    assert_eq!(h.rt.state.content_type_header_menu, None);
+}
+
+#[test]
+fn binary_body_uses_a_file_picker_control_instead_of_a_path_text_field() {
+    let mut h = Harness::with_ok_reply();
+    h.click("req-tab-body");
+    h.click("body-mode-select");
+    h.click("body-mode-menu-option-binary");
+    assert!(h.has("binary-file-select"));
+    assert!(!h.has("binary-path"));
+    let effects = crate::state::apply(&mut h.rt.state, crate::state::Action::ChooseBinaryFile);
+    assert!(matches!(
+        effects.as_slice(),
+        [crate::state::Effect::ChooseBinaryFile]
+    ));
+}
+
+#[test]
+fn the_response_wrap_toggle_is_available_while_showing_headers() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    h.click("tab-headers");
+    assert_eq!(h.text_of("wrap-toggle"), "Wrap: on");
+    h.click("wrap-toggle");
+    assert!(!h.rt.state.wrap);
+}
+
+#[test]
+fn response_cookies_tab_shows_parsed_fields_and_original_set_cookie_header() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    if let Some(Outcome::Done(reply)) = &mut h.rt.state.outcome {
+        reply.response.headers.extend([
+            (
+                "Set-Cookie".into(),
+                "session=abc123; Path=/; HttpOnly; SameSite=Lax".into(),
+            ),
+            ("set-cookie".into(), "theme=dark; Secure".into()),
+        ]);
+    }
+    h.rt.invalidate();
+    h.settle();
+    h.click("tab-cookies");
+    assert!(h.has("cookies"));
+    assert_eq!(h.text_of("cookie-name-0"), "session");
+    assert_eq!(h.text_of("cookie-value-0"), "abc123");
+    assert!(h.text_of("cookie-attributes-0").contains("HttpOnly"));
+    assert!(h.text_of("cookie-attributes-0").contains("SameSite=Lax"));
+    assert!(
+        h.text_of("cookie-raw-0")
+            .contains("Set-Cookie: session=abc123")
+    );
+    assert_eq!(h.text_of("cookie-name-1"), "theme");
+}
+
+#[test]
+fn response_cookies_tab_shows_empty_state_when_no_set_cookie_headers_exist() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    h.click("tab-cookies");
+    assert!(h.has("cookies-empty"));
+    assert_eq!(h.text_of("cookies-empty"), "No response cookies");
+}
+
+#[test]
+fn dragging_the_request_response_divider_resizes_and_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let before = h.rt.state.request_editor_height;
+    let (x, y) = h.rt.find("request-response-resize-grip").unwrap();
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, y + 60.0);
+    h.rt.pointer_up(x, y + 60.0);
+    h.settle();
+    assert!(h.rt.state.request_editor_height > before);
+    let saved = crate::prefs::Preferences::load(&Paths::under(dir.path()).preferences_file());
+    assert_eq!(
+        saved.request_editor_height,
+        h.rt.state.request_editor_height
+    );
 }
 
 #[test]
@@ -382,6 +624,7 @@ fn clicking_the_headers_tab_shows_the_header_table() {
     h.click("tab-headers");
     assert!(h.has("headers"));
     assert!(h.any_text_contains("x-request-id"));
+    assert!(h.any_text_contains("access-control-allow-credentials-and-cross-origin-policy"));
 }
 
 fn tree_snapshot(h: &mut Harness) -> String {
@@ -436,6 +679,16 @@ fn empty_scene_snapshot() {
 #[test]
 fn success_scene_snapshot() {
     assert_snapshot("success", scenes::success);
+}
+
+#[test]
+fn response_cookies_scene_snapshot() {
+    assert_snapshot("response-cookies", scenes::response_cookies);
+}
+
+#[test]
+fn response_find_scene_snapshot() {
+    assert_snapshot("response-find", scenes::response_find);
 }
 
 #[test]
@@ -511,7 +764,7 @@ fn the_top_bar_clears_the_traffic_lights_and_is_a_titlebar_tall_drag_band() {
         "method pill starts at {method_x}, inside the traffic lights"
     );
     let [_, bar_y, _, bar_height] = rect_of("url-bar");
-    assert_eq!((bar_y, bar_height), (0.0, theme::space::TITLEBAR));
+    assert_eq!((bar_y, bar_height), (0.0, theme::layout::TITLEBAR));
 
     h.rt.set_chrome_insets(ChromeInsets::default());
     h.settle();
@@ -522,7 +775,11 @@ fn the_top_bar_clears_the_traffic_lights_and_is_a_titlebar_tall_drag_band() {
         .find(|e| e.key.as_deref() == Some("sidebar-toggle"))
         .unwrap()
         .rect[0];
-    assert_eq!(toggle_x, theme::space::LG, "no inset in full screen");
+    assert_eq!(
+        toggle_x,
+        crate::theme::Theme::dark().spacing.large,
+        "no inset in full screen"
+    );
 }
 
 fn plain(key: Key) -> (Key, Mods) {
@@ -712,6 +969,180 @@ fn f2_renames_the_selected_request_in_place() {
 }
 
 #[test]
+fn request_context_menu_duplicates_renames_and_confirms_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let source = "Scratch/ping.toml";
+
+    h.right_click(source);
+    assert!(h.has("sidebar-request-context-menu"));
+    h.click("url-field");
+    assert!(!h.has("sidebar-request-context-menu"));
+
+    h.right_click(source);
+    h.click("sidebar-request-context-item0");
+    let duplicate = dir.path().join("collections/Scratch/ping-copy.toml");
+    assert!(duplicate.exists());
+    assert!(h.rt.state.sidebar.tree.contains("Scratch/ping-copy.toml"));
+
+    h.right_click("Scratch/ping-copy.toml");
+    h.click("sidebar-request-context-item6");
+    h.press(Key::Command('a'), cmd());
+    h.type_text("renamed copy");
+    h.press(Key::Enter, Mods::default());
+    assert!(
+        dir.path()
+            .join("collections/Scratch/renamed-copy.toml")
+            .exists()
+    );
+
+    h.right_click("Scratch/renamed-copy.toml");
+    h.click("sidebar-request-context-item7");
+    assert!(h.has("confirm-delete"));
+    h.click("confirm-delete-yes");
+    assert!(
+        !dir.path()
+            .join("collections/Scratch/renamed-copy.toml")
+            .exists()
+    );
+}
+
+#[test]
+fn the_context_menu_lists_each_rows_shortcut() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.right_click("Scratch/ping.toml");
+    for chord in ["⌘D", "⌘X", "⌘C", "⌘V", "F2", "⌘⌫"] {
+        assert!(
+            h.any_text_contains(chord),
+            "{chord} should be listed in the context menu"
+        );
+    }
+}
+
+#[test]
+fn cmd_d_duplicates_the_selected_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('1');
+    h.rt.state.sidebar.tree.select("Scratch/ping.toml");
+    h.chord('d');
+    assert!(
+        dir.path()
+            .join("collections/Scratch/ping-copy.toml")
+            .exists(),
+        "⌘D duplicates the request without opening the context menu"
+    );
+}
+
+#[test]
+fn the_sidebar_header_creates_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.click("sidebar-new-folder");
+    assert!(h.has("rename-input"), "the new folder opens in rename");
+    assert_eq!(h.rt.state.sidebar.rename_edit.text, "New folder");
+    h.press(Key::Escape, Mods::default());
+    assert!(
+        fs::read_dir(dir.path().join("collections/Scratch"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn dragging_a_request_shows_a_ghost_following_the_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let (x, y) = h.rt.find("Scratch/ping.toml").unwrap();
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, y + 20.0);
+    h.settle();
+    assert!(
+        h.has("sidebar-drag-ghost"),
+        "the dragged row follows the pointer"
+    );
+    h.rt.pointer_up(x, y + 20.0);
+    h.settle();
+    assert!(!h.has("sidebar-drag-ghost"));
+}
+
+#[test]
+fn dragging_a_request_onto_a_folder_moves_it_and_nested_folders_can_be_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let (x, y) = h.rt.find("Scratch/ping.toml").unwrap();
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, y + crate::theme::Metrics::default().sidebar_row_height);
+    h.rt.pointer_up(x, y + crate::theme::Metrics::default().sidebar_row_height);
+    h.settle();
+    assert!(
+        dir.path()
+            .join("collections/Scratch/users/ping.toml")
+            .exists()
+    );
+
+    h.click("Scratch/users");
+    h.press(
+        Key::Command('n'),
+        Mods {
+            cmd: true,
+            shift: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    h.type_text("nested");
+    h.press(Key::Enter, Mods::default());
+    assert!(dir.path().join("collections/Scratch/users/nested").is_dir());
+}
+
+#[test]
+fn dragging_a_request_onto_a_sibling_reorders_the_sidebar_and_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    apix_store::create_request(
+        &collection,
+        std::path::Path::new(""),
+        &Request {
+            name: "Zulu".into(),
+            url: "https://z.test".into(),
+            ..Request::default()
+        },
+    )
+    .unwrap();
+    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
+    h.settle();
+
+    let (x, y) = h.rt.find("Scratch/zulu.toml").unwrap();
+    let target_y = h.rt.find("Scratch/ping.toml").unwrap().1;
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, target_y);
+    h.rt.pointer_up(x, target_y);
+    h.settle();
+
+    let visible: Vec<_> = (0..h.rt.state.sidebar.tree.visible_len())
+        .filter_map(|row| h.rt.state.sidebar.tree.visible_id(row))
+        .collect();
+    assert_eq!(
+        visible,
+        [
+            "Scratch",
+            "Scratch/zulu.toml",
+            "Scratch/ping.toml",
+            "Scratch/users"
+        ]
+    );
+}
+
+#[test]
 fn cmd_backspace_confirms_before_deleting_and_enter_confirms() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
@@ -729,6 +1160,24 @@ fn cmd_backspace_confirms_before_deleting_and_enter_confirms() {
     h.press(Key::Enter, Mods::default());
     assert!(!file.exists());
     assert!(!h.has("confirm-delete"));
+    assert_eq!(h.text_of("notice"), "Moved to Trash · kept 14 days");
+
+    h.press(
+        Key::Backspace,
+        Mods {
+            shift: true,
+            ..cmd()
+        },
+    );
+    assert!(h.has("trash"));
+    assert!(h.has("trash-restore-0"));
+    h.click("trash-restore-0");
+    assert!(
+        file.exists(),
+        "restoring from Trash brings the request back"
+    );
+    h.click("trash-done");
+    assert!(!h.has("trash"));
 }
 
 #[test]
@@ -895,4 +1344,413 @@ fn sidebar_open_collapsed_and_preferences_scenes_match_their_snapshots() {
     assert_snapshot("history-menu", scenes::history_menu);
     assert_snapshot("preferences", scenes::preferences);
     assert_snapshot("confirm-delete", scenes::confirm_delete);
+    assert_snapshot("environments", scenes::environments);
+    assert_snapshot("trash", scenes::trash);
+    assert_snapshot("request-history", scenes::request_history);
+    assert_snapshot("request-headers", scenes::request_headers);
+    assert_snapshot("request-body", scenes::request_body);
+    assert_snapshot("graphql-body", scenes::graphql_body);
+    assert_snapshot("request-params", scenes::request_params);
+    assert_snapshot("method-menu", scenes::method_menu);
+    assert_snapshot("palette", scenes::palette);
+    assert_snapshot("cheat-sheet", scenes::cheat_sheet);
+}
+
+#[test]
+fn option_arrows_step_over_url_punctuation_instead_of_jumping_to_the_ends() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('l');
+    h.type_text("https://x.io/a");
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    h.press(Key::Left, alt);
+    assert_eq!(h.rt.state.url.range(), (13, 13), "before /a");
+    h.press(Key::Left, alt);
+    assert_eq!(h.rt.state.url.range(), (12, 12), "before the slash");
+    h.press(Key::Right, alt);
+    assert_eq!(h.rt.state.url.range(), (13, 13), "after the slash");
+}
+
+#[test]
+fn clicking_the_method_pill_opens_a_dropdown_and_selects_a_method() {
+    let mut h = Harness::with_ok_reply();
+    h.click("method");
+    assert!(h.has("method-menu-content"));
+    h.click("method-menu-option-POST");
+    assert_eq!(h.rt.state.method, Method::Post);
+    assert!(!h.has("method-menu-content"));
+    assert_eq!(h.text_of("method"), "POST");
+}
+
+#[test]
+fn request_header_rows_are_editable_and_travel_with_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    h.click("req-tab-headers");
+    assert!(h.has("request-headers"));
+    h.click("add-header");
+    h.run_frames(20);
+    h.settle();
+    h.click("header-name-0");
+    assert!(
+        h.rt.state.draft.headers[0].name.focused,
+        "clicking the header field focuses it"
+    );
+    h.type_text("X-Trace");
+    assert_eq!(
+        h.rt.state.draft.headers[0].name.text, "X-Trace",
+        "clicking the field focuses it for typing"
+    );
+    h.click("header-value-0");
+    h.type_text("abc");
+    assert_eq!(h.rt.state.draft.headers[0].value.text, "abc");
+    h.chord('2');
+    h.press(Key::Enter, cmd());
+    let sent = h.fake.sent();
+    assert!(
+        sent[0]
+            .headers
+            .iter()
+            .any(|header| { header.name == "X-Trace" && header.value == "abc" })
+    );
+}
+
+#[test]
+fn sent_requests_land_in_history_and_reopen_as_a_draft_with_their_response() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    h.press(Key::Command('h'), cmd_shift());
+    assert!(h.has("request-history"));
+    assert_eq!(h.rt.state.request_history.len(), 1);
+    assert_eq!(
+        h.rt.state.request_history.entries()[0].request.url,
+        "https://example.com/a"
+    );
+
+    h.click("request-history-reopen-0");
+    assert!(!h.has("request-history"));
+    assert_eq!(h.rt.state.url.text, "https://example.com/a");
+    assert_eq!(h.text_of("status"), "200");
+
+    h.press(Key::Command('h'), cmd_shift());
+    h.click("request-history-clear");
+    assert!(h.rt.state.request_history.is_empty());
+    assert!(h.has("request-history-empty"));
+}
+
+#[test]
+fn pasting_curl_into_the_url_bar_parses_it_and_shows_a_toast() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('l');
+    h.paste("curl -X PUT 'https://api.test/items/2' -H 'X-Test: yes' -d '{\"a\":1}'");
+    assert_eq!(h.rt.state.method, Method::Put);
+    assert_eq!(h.rt.state.url.text, "https://api.test/items/2");
+    assert_eq!(h.text_of("notice"), "Pasted curl request");
+    assert_eq!(
+        h.rt.state.request_tab,
+        crate::request_editor::Tab::Body,
+        "a non-GET command opens the body editor"
+    );
+    assert!(h.has("body-raw-field"));
+    assert_eq!(h.rt.state.draft.headers[0].name.text, "X-Test");
+}
+
+#[test]
+fn pasting_httpie_into_the_url_bar_parses_it_and_shows_a_toast() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('l');
+    h.paste("http POST https://api.test/items X-Test:yes name=Ada");
+    assert_eq!(h.rt.state.method, Method::Post);
+    assert_eq!(h.rt.state.url.text, "https://api.test/items");
+    assert_eq!(h.text_of("notice"), "Pasted HTTPie request");
+    assert_eq!(h.rt.state.draft.headers[0].name.text, "X-Test");
+    assert_eq!(
+        h.rt.state.draft.body.mode,
+        crate::request_editor::BodyMode::Raw
+    );
+}
+
+#[test]
+fn copy_as_curl_command_copies_the_edited_request() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('l');
+    h.type_text("example.com/a");
+    h.press(
+        Key::Command('c'),
+        Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(h.text_of("notice"), "Copied request as curl");
+    let clipboard = h.clipboard.text().expect("copied text");
+    assert!(clipboard.contains("example.com/a"));
+}
+
+#[test]
+fn environment_editor_creates_variables_and_expands_them_on_send() {
+    let mut h = Harness::with_ok_reply();
+    h.press(Key::Command('e'), cmd());
+    assert!(h.has("environment-editor"));
+
+    h.click("environment-name-input");
+    h.type_text("Local");
+    h.click("environment-add");
+    assert!(h.has("environment-row-Local"));
+
+    h.click("add-env-var");
+    h.click("env-var-name-0");
+    h.type_text("host");
+    h.click("env-var-value-0");
+    h.type_text("api.test");
+    h.click("environment-done");
+    assert!(!h.has("environment-editor"));
+
+    h.chord('l');
+    h.type_text("https://{{host}}/users");
+    h.press(Key::Enter, cmd());
+    assert_eq!(h.fake.sent()[0].url, "https://api.test/users");
+}
+
+#[test]
+fn zoom_chords_step_up_down_and_reset_the_window_scale() {
+    let mut h = Harness::with_ok_reply();
+    assert_eq!(h.rt.state.zoom, crate::zoom::DEFAULT);
+    h.press(Key::Command('='), cmd());
+    assert!(
+        (h.rt.state.zoom - (crate::zoom::DEFAULT + crate::zoom::STEP)).abs() < 1e-5,
+        "{}",
+        h.rt.state.zoom
+    );
+    h.press(Key::Command('-'), cmd());
+    assert_eq!(h.rt.state.zoom, crate::zoom::DEFAULT);
+    for _ in 0..30 {
+        h.press(Key::Command('='), cmd());
+    }
+    assert_eq!(h.rt.state.zoom, crate::zoom::MAX);
+    h.press(Key::Command('0'), cmd());
+    assert_eq!(h.rt.state.zoom, crate::zoom::DEFAULT);
+}
+
+#[test]
+fn escape_closes_every_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let overlays: [((Key, Mods), &str); 6] = [
+        ((Key::Command('k'), cmd()), "palette"),
+        ((Key::Command('/'), cmd()), "cheat-sheet"),
+        ((Key::Command(','), cmd()), "preferences"),
+        ((Key::Command('e'), cmd()), "environment-editor"),
+        ((Key::Backspace, cmd_shift()), "trash"),
+        ((Key::Command('h'), cmd_shift()), "request-history"),
+    ];
+    for ((key, mods), element) in overlays {
+        h.press(key, mods);
+        assert!(h.has(element), "{element} should open");
+        h.press(Key::Escape, Mods::default());
+        assert!(!h.has(element), "{element} should close on escape");
+    }
+}
+
+#[test]
+fn tab_moves_focus_forward_and_shift_tab_moves_it_back() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('l');
+    assert_eq!(h.focused_key().as_deref(), Some("url"));
+
+    h.press(Key::Tab, Mods::default());
+    let after_one = h.focused_key().expect("Tab lands on another element");
+    assert_ne!(after_one, "url", "Tab moves focus off the URL");
+
+    h.press(
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(
+        h.focused_key().as_deref(),
+        Some("url"),
+        "Shift+Tab moves focus back"
+    );
+
+    let mut stops = vec!["url".to_string()];
+    for _ in 0..40 {
+        h.press(Key::Tab, Mods::default());
+        let at = h.focused_key().expect("focus never drops while tabbing");
+        let wrapped = at == "url";
+        stops.push(at);
+        if wrapped {
+            break;
+        }
+    }
+    assert_eq!(
+        stops.last().map(String::as_str),
+        Some("url"),
+        "Tab wraps: {stops:?}"
+    );
+    assert!(stops.len() > 3, "several stops in the cycle: {stops:?}");
+}
+
+#[test]
+fn overlays_fit_inside_the_minimum_window() {
+    let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+    let mut h = Harness::with_size(
+        State::default(),
+        Arc::new(fake.clone()),
+        fake,
+        (900.0, 560.0),
+    );
+    let mut check = |key: &str, open: fn(&mut State)| {
+        h.rt.update(|s, _| open(s));
+        h.settle();
+        let elements = h.elements();
+        let rect = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} should render"))
+            .rect;
+        let [_, top, _, height] = rect;
+        assert!(
+            top + height <= 560.0,
+            "{key} runs past the minimum window: top {top} + height {height}"
+        );
+        h.rt.update(|s, _| {
+            crate::state::apply(s, crate::state::Action::Dismiss);
+        });
+    };
+    check("palette", |s| {
+        s.palette = Some(crate::state::Palette { selected: 0 })
+    });
+    check("cheat-sheet", |s| s.cheat_sheet = true);
+    check("preferences", |s| s.preferences = true);
+    check("environment-editor", |s| s.environment_editor = true);
+    check("trash", |s| s.trash_open = true);
+    check("request-history", |s| s.request_history_open = true);
+}
+
+#[test]
+fn new_request_lands_inside_the_selected_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('1');
+    press_all(&mut h, &[plain(Key::Down), plain(Key::Down)]);
+    assert_eq!(h.rt.state.sidebar.tree.cursor(), Some("Scratch/users"));
+    h.chord('n');
+    h.type_text("inside");
+    h.press(Key::Enter, Mods::default());
+    assert!(
+        dir.path()
+            .join("collections/Scratch/users/inside.toml")
+            .exists(),
+        "the new request goes into the selected folder"
+    );
+    assert!(
+        h.rt.state
+            .sidebar
+            .tree
+            .get("Scratch/users/inside.toml")
+            .is_some()
+    );
+}
+
+#[test]
+fn collapse_all_folds_every_open_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.chord('1');
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Right, Mods::default());
+    assert!(h.rt.state.sidebar.tree.is_expanded("Scratch/users"));
+    h.press(
+        Key::Left,
+        Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    );
+    assert!(!h.rt.state.sidebar.tree.is_expanded("Scratch"));
+    assert!(!h.rt.state.sidebar.tree.is_expanded("Scratch/users"));
+}
+
+#[test]
+fn method_menu_moves_with_arrows_and_enter_chooses() {
+    let mut h = Harness::with_ok_reply();
+    h.click("method");
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(h.rt.state.method, Method::Post);
+    assert!(!h.has("method-menu-content"));
+
+    h.click("method");
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("method-menu-content"));
+    assert_eq!(h.rt.state.method, Method::Post, "escape keeps the method");
+}
+
+#[test]
+fn palette_arrows_move_the_selection_and_wrap() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('k');
+    h.type_text("request");
+    let matches = h.rt.state.palette_matches().len();
+    assert!(matches > 1);
+    assert_eq!(h.rt.state.palette.as_ref().unwrap().selected, 0);
+    h.press(Key::Down, Mods::default());
+    assert_eq!(h.rt.state.palette.as_ref().unwrap().selected, 1);
+    h.press(Key::Up, Mods::default());
+    h.press(Key::Up, Mods::default());
+    assert_eq!(
+        h.rt.state.palette.as_ref().unwrap().selected,
+        matches - 1,
+        "up from the first wraps to the last"
+    );
+    h.press(Key::Down, Mods::default());
+    assert_eq!(h.rt.state.palette.as_ref().unwrap().selected, 0);
+}
+
+#[test]
+fn find_without_matches_says_so() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.rt.invalidate();
+    h.settle();
+    h.chord('f');
+    h.type_text("zzzz-not-there");
+    h.press(Key::Enter, Mods::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.rt.state.find.results_query.as_deref() != Some("zzzz-not-there") {
+        assert!(Instant::now() < deadline, "response search did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+        h.settle();
+    }
+    assert!(h.rt.state.find.hits.is_empty());
+    assert_eq!(h.text_of("response-find-count"), "No matches");
+}
+
+#[test]
+fn reopening_from_the_global_request_history_restores_the_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    for _ in 0..2 {
+        h.chord('2');
+        h.press(Key::Enter, cmd());
+    }
+    h.press(Key::Command('h'), cmd_shift());
+    assert!(h.has("request-history"));
+    assert!(h.has("request-history-reopen-0"));
+    h.click("request-history-reopen-0");
+    assert!(!h.has("request-history"));
+    assert_eq!(h.rt.state.url.text, "https://a.test/ping");
+    assert!(
+        h.rt.state.reply().is_some(),
+        "the stored response comes back"
+    );
 }

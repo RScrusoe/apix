@@ -6,44 +6,46 @@ use apix_format::Token;
 use rune::{Color, Family, TextStyle};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 
-pub mod space {
-    pub const XS: f32 = 4.0;
-    pub const SM: f32 = 8.0;
-    pub const MD: f32 = 12.0;
-    pub const LG: f32 = 16.0;
-    pub const XL: f32 = 24.0;
+pub mod layout {
     /// Height of the integrated titlebar: the top bar of the left-most pane.
     pub const TITLEBAR: f32 = 60.0;
+    /// Launch size; the request/response split starts at half the space below the titlebar.
+    pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+    pub const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
 }
 
-pub mod radius {
-    pub const SM: f32 = 4.0;
-    pub const MD: f32 = 6.0;
-    pub const LG: f32 = 10.0;
-    pub const PILL: f32 = 999.0;
+pub mod request_editor {
+    pub const HEIGHT: f32 = (super::layout::DEFAULT_WINDOW_HEIGHT - super::layout::TITLEBAR) / 2.0;
+    pub const MIN_HEIGHT: f32 = 160.0;
+    pub const MAX_HEIGHT: f32 = 520.0;
+    pub const RESIZE_GRIP_HEIGHT: f32 = 6.0;
+    pub const TAB_HEIGHT: f32 = 32.0;
+    pub const TAB_BAR_HEIGHT: f32 = 36.0;
+    pub const ICON_BUTTON: f32 = 26.0;
+    pub const CHECKBOX: f32 = 20.0;
+    pub const INPUT_HEIGHT: f32 = 28.0;
+    pub const ROW_HEIGHT: f32 = 32.0;
+    pub const FIELD_NAME_WIDTH: f32 = 220.0;
+    pub const RESPONSE_HEADER_NAME_WIDTH: f32 = 220.0;
+    pub const LABEL_WIDTH: f32 = 76.0;
+    pub const MODE_SELECT_WIDTH: f32 = 92.0;
+    pub const CONTENT_TYPE_SELECT_WIDTH: f32 = 240.0;
+    pub const RAW_BODY_HEIGHT: f32 = 90.0;
+    pub const RAW_BODY_LINE_HEIGHT: f32 = 18.0;
+    pub const MAX_BODY_FORMAT_BYTES: usize = 1_048_576;
+    pub const GRAPHQL_QUERY_HEIGHT: f32 = 42.0;
+    pub const GRAPHQL_VARIABLES_HEIGHT: f32 = 42.0;
+    pub const PART_NAME_WIDTH: f32 = 180.0;
+    pub const CONTENT_TYPE_MENU_WIDTH: f32 = 320.0;
 }
 
-pub mod font {
-    use super::*;
-
-    pub const UI: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
-    pub const UI_MEDIUM: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0);
-    pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0);
-    pub const SMALL_MEDIUM: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
-    pub const TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.1);
-    pub const PILL: TextStyle = TextStyle::new(12.0, 600.0).lh(16.0).tracking(0.3);
-    pub const MONO: TextStyle = TextStyle::new(12.5, 400.0)
-        .lh(18.0)
-        .family(Family::SystemMono);
-    pub const MONO_URL: TextStyle = TextStyle::new(13.5, 400.0)
-        .lh(20.0)
-        .family(Family::SystemMono);
-    pub const NUMERIC: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).features("'tnum' 1");
-    pub const TAG: TextStyle = TextStyle::new(9.5, 700.0).lh(12.0).tracking(0.4);
-    pub const KEYCAP: TextStyle = TextStyle::new(11.5, 500.0).lh(16.0).features("'tnum' 1");
-
-    /// Advance of one monospace glyph in points, for sizing horizontal scroll extents.
-    pub const MONO_ADVANCE: f32 = MONO.size * 0.6;
+pub mod environment {
+    pub const WIDTH: f32 = 560.0;
+    pub const MAX_HEIGHT: f32 = 600.0;
+    pub const ROW_HEIGHT: f32 = 30.0;
+    pub const INPUT_HEIGHT: f32 = 30.0;
+    pub const VARIABLE_ROW_HEIGHT: f32 = 32.0;
+    pub const VARIABLE_INPUT_HEIGHT: f32 = 28.0;
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +90,55 @@ pub struct TimingColors {
     pub download: Color,
 }
 
+/// Every text style in the app. Each field is one reusable role, never a one-off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Typography {
+    pub ui: TextStyle,
+    pub ui_medium: TextStyle,
+    pub small: TextStyle,
+    pub small_medium: TextStyle,
+    pub title: TextStyle,
+    pub pill: TextStyle,
+    pub mono: TextStyle,
+    pub mono_url: TextStyle,
+    pub numeric: TextStyle,
+    pub tag: TextStyle,
+    pub keycap: TextStyle,
+}
+
+/// The spacing scale. Views only use these steps, never ad-hoc margins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spacing {
+    pub x_small: f32,
+    pub small: f32,
+    pub medium: f32,
+    pub large: f32,
+    pub x_large: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radii {
+    pub small: f32,
+    pub medium: f32,
+    pub large: f32,
+    pub pill: f32,
+}
+
+/// Visual metrics that are safe to reflow. Structural window/editor sizes stay as constants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub hairline_border_width: f32,
+    pub focus_ring_width: f32,
+    pub focus_ring_gap: f32,
+    pub sidebar_row_height: f32,
+    pub sidebar_indent: f32,
+    pub sidebar_chevron_lane: f32,
+    pub sidebar_tag_width: f32,
+    pub sidebar_grip_width: f32,
+    pub method_menu_width: f32,
+    pub toast_max_width: f32,
+}
+
 // Tokens the first milestone does not paint yet stay defined so the palette is complete.
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
@@ -114,10 +165,76 @@ pub struct Theme {
     pub status: StatusColors,
     pub syntax: SyntaxColors,
     pub timing: TimingColors,
+    pub fonts: Typography,
+    pub spacing: Spacing,
+    pub radii: Radii,
+    pub metrics: Metrics,
 }
 
 fn hex(literal: &str) -> Color {
     rune::color::hex(literal).unwrap_or_else(|| panic!("bad color literal {literal}"))
+}
+
+impl Default for Typography {
+    fn default() -> Self {
+        Self {
+            ui: TextStyle::new(13.0, 400.0).lh(18.0),
+            ui_medium: TextStyle::new(13.0, 500.0).lh(18.0),
+            small: TextStyle::new(12.0, 400.0).lh(16.0),
+            small_medium: TextStyle::new(12.0, 500.0).lh(16.0),
+            title: TextStyle::new(15.0, 600.0).lh(20.0).tracking(-0.1),
+            pill: TextStyle::new(12.0, 600.0).lh(16.0).tracking(0.3),
+            mono: TextStyle::new(12.5, 400.0)
+                .lh(18.0)
+                .family(Family::SystemMono),
+            mono_url: TextStyle::new(13.5, 400.0)
+                .lh(20.0)
+                .family(Family::SystemMono),
+            numeric: TextStyle::new(12.0, 500.0).lh(16.0).features("'tnum' 1"),
+            tag: TextStyle::new(9.5, 700.0).lh(12.0).tracking(0.4),
+            keycap: TextStyle::new(11.5, 500.0).lh(16.0).features("'tnum' 1"),
+        }
+    }
+}
+
+impl Default for Spacing {
+    fn default() -> Self {
+        Self {
+            x_small: 4.0,
+            small: 8.0,
+            medium: 12.0,
+            large: 16.0,
+            x_large: 24.0,
+        }
+    }
+}
+
+impl Default for Radii {
+    fn default() -> Self {
+        Self {
+            small: 4.0,
+            medium: 6.0,
+            large: 10.0,
+            pill: 999.0,
+        }
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            hairline_border_width: 1.0,
+            focus_ring_width: 2.0,
+            focus_ring_gap: 0.0,
+            sidebar_row_height: 28.0,
+            sidebar_indent: 14.0,
+            sidebar_chevron_lane: 16.0,
+            sidebar_tag_width: 38.0,
+            sidebar_grip_width: 6.0,
+            method_menu_width: 180.0,
+            toast_max_width: 520.0,
+        }
+    }
 }
 
 impl Theme {
@@ -129,7 +246,8 @@ impl Theme {
         let accent = hex("#7c83ff");
         let text = hex("#ececf0");
         let text_muted = hex("#9a9aa6");
-        let text_faint = hex("#62626d");
+        // 5.2:1 on surface_raised; anything darker drops below 4.5:1.
+        let text_faint = hex("#8c8c98");
         Self {
             dark: true,
             bg: hex("#0b0b0d"),
@@ -183,6 +301,10 @@ impl Theme {
                 ttfb: warn,
                 download: success,
             },
+            fonts: Typography::default(),
+            spacing: Spacing::default(),
+            radii: Radii::default(),
+            metrics: Metrics::default(),
         }
     }
 
@@ -196,7 +318,7 @@ impl Theme {
         let accent = hex("#4f56e8");
         let text = hex("#17171c");
         let text_muted = hex("#5d5d69");
-        let text_faint = hex("#9a9aa6");
+        let text_faint = hex("#6b6b76");
         Self {
             dark: false,
             bg: hex("#fafafb"),
@@ -250,6 +372,10 @@ impl Theme {
                 ttfb: warn,
                 download: success,
             },
+            fonts: Typography::default(),
+            spacing: Spacing::default(),
+            radii: Radii::default(),
+            metrics: Metrics::default(),
         }
     }
 
@@ -421,5 +547,35 @@ mod tests {
         let kit = theme.to_kit();
         assert!(kit.dark);
         assert_eq!(kit.c.layer_01, theme.surface);
+    }
+
+    /// Colors are linear sRGB, so WCAG's relative luminance is a weighted sum.
+    fn luminance(color: Color) -> f32 {
+        0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+    }
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        let (high, low) = if la > lb { (la, lb) } else { (lb, la) };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    #[test]
+    fn every_text_token_meets_wcag_contrast_on_every_surface() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for surface in [theme.bg, theme.surface, theme.surface_raised] {
+                for (name, color) in [
+                    ("text", theme.text),
+                    ("text_muted", theme.text_muted),
+                    ("text_faint", theme.text_faint),
+                ] {
+                    let ratio = contrast(color, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} is {ratio:.2}:1 on a surface, below the 4.5:1 minimum"
+                    );
+                }
+            }
+        }
     }
 }

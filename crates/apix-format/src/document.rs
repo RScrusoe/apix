@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use memchr::{memchr, memchr_iter, memchr2};
 
@@ -8,6 +10,49 @@ use crate::{Kind, Span, Token, detect, hex, json, markup};
 
 const MAX_FIND_HITS: usize = 10_000;
 const UTF8_BOM: &str = "\u{feff}";
+/// The viewer asks for the same visible lines every frame, so a small LRU keeps tokenizing
+/// off the hot path without letting a huge document pin its spans in memory.
+const SPAN_CACHE_LINES: usize = 256;
+const SPAN_CACHE_SPANS: usize = 200_000;
+
+#[derive(Default)]
+struct SpanCache {
+    entries: HashMap<usize, Arc<[Span]>>,
+    order: VecDeque<usize>,
+    total_spans: usize,
+}
+
+impl SpanCache {
+    fn get(&mut self, index: usize) -> Option<Arc<[Span]>> {
+        let spans = self.entries.get(&index)?.clone();
+        if let Some(position) = self.order.iter().position(|&line| line == index) {
+            self.order.remove(position);
+        }
+        self.order.push_back(index);
+        Some(spans)
+    }
+
+    fn insert(&mut self, index: usize, spans: Arc<[Span]>) {
+        if let Some(previous) = self.entries.insert(index, spans.clone()) {
+            self.total_spans = self.total_spans.saturating_sub(previous.len());
+            if let Some(position) = self.order.iter().position(|&line| line == index) {
+                self.order.remove(position);
+            }
+        }
+        self.total_spans += spans.len();
+        self.order.push_back(index);
+        while self.order.len() > SPAN_CACHE_LINES
+            || (self.total_spans > SPAN_CACHE_SPANS && self.order.len() > 1)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_spans = self.total_spans.saturating_sub(removed.len());
+            }
+        }
+    }
+}
 
 /// A prepared body: pretty-printed text plus a line index, so the viewer only touches the
 /// lines on screen. Highlighting is computed per visible line, so there is no size cap.
@@ -20,6 +65,7 @@ pub struct Document {
     /// Start state per line; empty when every line starts in `LineState::Normal`.
     line_states: Vec<LineState>,
     max_line_chars: usize,
+    span_cache: Mutex<SpanCache>,
 }
 
 impl Document {
@@ -64,6 +110,7 @@ impl Document {
             line_starts,
             line_states,
             max_line_chars,
+            span_cache: Mutex::new(SpanCache::default()),
         }
     }
 
@@ -90,7 +137,39 @@ impl Document {
 
     /// Spans cover the line exactly, in order, ranges in bytes of `line(index)`.
     pub fn spans(&self, index: usize) -> Vec<Span> {
+        if index >= self.line_count() {
+            return Vec::new();
+        }
+        if let Some(cached) = self.cached_spans(index) {
+            return cached.as_ref().to_vec();
+        }
+        let spans: Arc<[Span]> = self.tokenize(index).into();
+        self.cache_spans(index, spans.clone());
+        spans.as_ref().to_vec()
+    }
+
+    /// Spans covering the first `max_bytes` bytes of `line(index)` (rounded down to a char
+    /// boundary), plus whether the line continues past them. A line longer than `max_bytes` is
+    /// lexed only up to it and never cached, so a pathological line costs a bounded amount of
+    /// work and the cache keeps the full line's spans untouched.
+    pub fn spans_bounded(&self, index: usize, max_bytes: usize) -> (Vec<Span>, bool) {
+        if index >= self.line_count() {
+            return (Vec::new(), false);
+        }
         let line = self.line(index);
+        if line.len() <= max_bytes {
+            return (self.spans(index), false);
+        }
+        let at = floor_char_boundary(line, max_bytes);
+        (self.tokenize_line(index, &line[..at]), true)
+    }
+
+    fn tokenize(&self, index: usize) -> Vec<Span> {
+        self.tokenize_line(index, self.line(index))
+    }
+
+    /// Spans covering `line` exactly, colored as line `index` of this document.
+    fn tokenize_line(&self, index: usize, line: &str) -> Vec<Span> {
         let mut spans = Vec::new();
         if line.is_empty() {
             return spans;
@@ -107,6 +186,20 @@ impl Document {
             Kind::Binary => hex::highlight_line(line, index + 1 == self.line_count(), &mut emit),
         }
         spans
+    }
+
+    fn cached_spans(&self, index: usize) -> Option<Arc<[Span]>> {
+        self.span_cache().get(index)
+    }
+
+    fn cache_spans(&self, index: usize, spans: Arc<[Span]>) {
+        self.span_cache().insert(index, spans);
+    }
+
+    fn span_cache(&self) -> MutexGuard<'_, SpanCache> {
+        self.span_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Length in chars of the longest line, for horizontal scroll extent.
@@ -213,6 +306,14 @@ fn count_chars(line: &str) -> usize {
     line.bytes().filter(|&byte| (byte as i8) >= -0x40).count()
 }
 
+fn floor_char_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 fn scan_line_states(kind: Kind, text: &str, line_starts: &[usize]) -> Vec<LineState> {
     let line_count = line_starts.len() - 1;
     let mut states = Vec::with_capacity(line_count);
@@ -246,6 +347,58 @@ mod tests {
         (0..document.line_count())
             .map(|index| document.line(index))
             .collect()
+    }
+
+    #[test]
+    fn out_of_range_lines_have_no_text_and_no_spans() {
+        let document = Document::from_text(Kind::Text, "one\ntwo");
+        assert_eq!(document.line_count(), 2);
+        assert_eq!(document.line(2), "");
+        assert!(document.spans(2).is_empty());
+        assert_eq!(document.spans_bounded(2, 10), (Vec::new(), false));
+    }
+
+    #[test]
+    fn max_line_chars_counts_characters_not_bytes() {
+        let document = Document::from_text(Kind::Text, "é\nabcd\nab");
+        assert_eq!(document.max_line_chars(), 4);
+    }
+
+    #[test]
+    fn find_is_non_overlapping_and_honours_case() {
+        let document = Document::from_text(Kind::Text, "aaa AAA aaa");
+        let exact = document.find("aa", false);
+        assert_eq!(exact.len(), 2, "matches never overlap");
+        assert_eq!(exact[0].1, 0..2);
+        assert_eq!(exact[1].1, 8..10);
+        let insensitive = document.find("aa", true);
+        assert_eq!(insensitive.len(), 3);
+        assert_eq!(insensitive[1].0, 0, "all three hits are on line 0");
+    }
+
+    #[test]
+    fn find_rejects_an_empty_needle_and_one_with_a_newline() {
+        let document = Document::from_text(Kind::Text, "one\ntwo");
+        assert!(document.find("", false).is_empty());
+        assert!(document.find("one\ntwo", false).is_empty());
+        assert_eq!(document.find("two", false), vec![(1, 0..3)]);
+    }
+
+    #[test]
+    fn prepare_uses_the_content_type_hint_before_sniffing() {
+        let json = Document::prepare(Some("application/json"), br#"{"a":1}"#);
+        assert_eq!(json.kind(), Kind::Json);
+        let text = Document::prepare(Some("text/plain"), br#"{"a":1}"#);
+        assert_eq!(text.kind(), Kind::Text);
+        let sniffed = Document::prepare(None, br#"{"a":1}"#);
+        assert_eq!(sniffed.kind(), Kind::Json);
+    }
+
+    #[test]
+    fn from_text_keeps_the_explicit_kind() {
+        for kind in [Kind::Json, Kind::Xml, Kind::Html, Kind::Text, Kind::Binary] {
+            assert_eq!(Document::from_text(kind, "x").kind(), kind);
+        }
     }
 
     fn assert_spans_cover_lines(document: &Document) {
@@ -391,6 +544,58 @@ mod tests {
         assert_eq!(document.line_count(), 0);
         assert_eq!(document.text(), "");
         assert_eq!(document.max_line_chars(), 0);
+    }
+
+    fn assert_spans_cover_prefix(line: &str, spans: &[Span], limit: usize) {
+        let mut expected = 0;
+        for span in spans {
+            assert_eq!(span.range.start, expected, "gap in {line:?}: {spans:?}");
+            assert!(span.range.end > span.range.start, "empty span in {spans:?}");
+            assert!(line.is_char_boundary(span.range.start));
+            assert!(line.is_char_boundary(span.range.end));
+            expected = span.range.end;
+        }
+        assert_eq!(expected, limit, "short coverage of {line:?}: {spans:?}");
+    }
+
+    #[test]
+    fn bounded_spans_cover_the_prefix_and_leave_the_full_line_alone() {
+        let body = format!("{{\"blob\":\"{}\"}}", "é".repeat(200));
+        let document = Document::prepare(Some("application/json"), body.as_bytes());
+        assert_eq!(document.line_count(), 3);
+        let index = 1;
+        let line = document.line(index);
+
+        let (spans, hidden) = document.spans_bounded(index, 12);
+        assert!(hidden);
+        assert_spans_cover_prefix(line, &spans, 11);
+
+        let full = document.spans(index);
+        assert_eq!(full.last().unwrap().range.end, line.len());
+    }
+
+    #[test]
+    fn bounded_spans_are_the_full_spans_when_the_line_fits() {
+        let document = Document::from_text(Kind::Json, "{\"a\": 1}");
+        let (spans, hidden) = document.spans_bounded(0, usize::MAX);
+        assert!(!hidden);
+        assert_eq!(spans, document.spans(0));
+        assert_eq!(document.spans_bounded(99, 10), (Vec::new(), false));
+    }
+
+    #[test]
+    fn bounded_spans_floor_to_a_char_boundary() {
+        let document = Document::from_text(Kind::Text, "ééé");
+        let (spans, hidden) = document.spans_bounded(0, 3);
+        assert!(hidden);
+        assert_eq!(
+            spans,
+            vec![Span {
+                range: 0..2,
+                token: Token::Plain
+            }]
+        );
+        assert_eq!(document.spans_bounded(0, 6), (document.spans(0), false));
     }
 
     #[test]
@@ -562,6 +767,44 @@ mod tests {
                 assert_eq!(twice.text(), once.text(), "{kind:?} input {text:?}");
             }
         }
+    }
+
+    #[test]
+    fn spans_are_memoized_once_per_line_and_the_cache_stays_bounded() {
+        let body = format!(
+            "[{}]",
+            (0..3000)
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let document = Document::from_text(Kind::Json, &body);
+        assert!(document.line_count() > SPAN_CACHE_LINES);
+
+        let first = document.spans(1);
+        let second = document.spans(1);
+        assert_eq!(first, second);
+        for _ in 0..100 {
+            document.spans(1);
+        }
+        assert_eq!(
+            document.span_cache().entries.len(),
+            1,
+            "repeated calls reuse one entry per line"
+        );
+
+        for index in 0..document.line_count() {
+            document.spans(index);
+        }
+        let cache = document.span_cache();
+        assert!(cache.entries.len() <= SPAN_CACHE_LINES);
+        assert!(cache.total_spans <= SPAN_CACHE_SPANS);
+    }
+
+    #[test]
+    fn document_stays_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Document>();
     }
 
     #[test]

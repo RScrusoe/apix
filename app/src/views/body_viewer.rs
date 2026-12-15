@@ -4,22 +4,52 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use apix_format::Document;
-use rune::{El, Span, col, row, text};
+use rune::{El, Span, TextHighlight, col, row, text};
 
 use crate::state::State;
-use crate::theme::{Theme, font, space};
+use crate::theme::Theme;
 
 pub const ROW_HEIGHT: f32 = 18.0;
 const MAX_ROW_WIDTH: f32 = 60_000.0;
+/// Longest line shaped in a row. Text is shaped in full before any clipping, so one
+/// pathological line (a base64 blob, a minified body served as text/plain) would stall the
+/// frame; capping keeps a row's cost bounded and the whole body stays one scroll away.
+const MAX_LINE_CHARS: usize = 20_000;
+/// Room for the "… N more" suffix past the cap, so the row's scroll extent shows it whole.
+const CAP_SUFFIX_CHARS: usize = 16;
 
-fn gutter_width(count: usize) -> f32 {
+fn gutter_width(t: &Theme, count: usize) -> f32 {
     let digits = count.max(1).to_string().len().max(3) as f32;
-    digits * font::MONO_ADVANCE + space::LG
+    digits * t.fonts.mono.size * 0.6 + t.spacing.large
 }
 
-fn line_spans(theme: &Theme, document: &Document, index: usize) -> Vec<Span> {
-    document
-        .spans(index)
+/// The row's text and, when it was cut, the byte length of the prefix it shows.
+fn shown_line(line: &str) -> (Cow<'_, str>, Option<usize>) {
+    let Some((at, _)) = line.char_indices().nth(MAX_LINE_CHARS) else {
+        return (Cow::Borrowed(line), None);
+    };
+    let hidden = line[at..].chars().count();
+    (
+        Cow::Owned(format!("{}… {hidden} more", &line[..at])),
+        Some(at),
+    )
+}
+
+fn content_chars(document: &Document) -> usize {
+    let longest = document.max_line_chars();
+    if longest > MAX_LINE_CHARS {
+        MAX_LINE_CHARS + CAP_SUFFIX_CHARS
+    } else {
+        longest
+    }
+}
+
+fn line_spans(theme: &Theme, document: &Document, index: usize, cap: Option<usize>) -> Vec<Span> {
+    let spans = match cap {
+        Some(at) => document.spans_bounded(index, at).0,
+        None => document.spans(index),
+    };
+    spans
         .into_iter()
         .map(|span| Span {
             start: span.range.start as u32,
@@ -32,13 +62,21 @@ fn line_spans(theme: &Theme, document: &Document, index: usize) -> Vec<Span> {
 
 pub fn view(s: &State, document: &Arc<Document>) -> El {
     let count = document.line_count();
-    let gutter = gutter_width(count);
+    let t = &s.theme;
+    let gutter = gutter_width(t, count);
     let wrap = s.wrap;
-    let content_width =
-        (gutter + document.max_line_chars() as f32 * font::MONO_ADVANCE + space::XL)
-            .min(MAX_ROW_WIDTH);
+    let longest = content_chars(document) as f32 * t.fonts.mono.size * 0.6;
+    let content_width = (gutter + longest + t.spacing.x_large).min(MAX_ROW_WIDTH);
     let shared = document.clone();
     let theme = s.theme;
+    let matches =
+        if s.find.open && s.find.results_query.as_deref() == Some(s.find.query.text.as_str()) {
+            s.find.hits.clone()
+        } else {
+            Arc::new(Vec::new())
+        };
+    let selected = s.find.selected as u64;
+    let find_generation = s.find.generation;
 
     let rows = col()
         .key("body-rows")
@@ -48,17 +86,44 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
             ROW_HEIGHT,
             |_: &State, i: usize| Cow::Owned(format!("l{i}")),
             move |_: &State, i: usize| {
-                let line = shared.line(i);
-                let number = row().w(gutter).shrink().justify_end().pr(space::MD).child(
-                    text((i + 1).to_string())
-                        .font(font::MONO)
-                        .color(theme.text_faint)
-                        .selectable(false),
-                );
-                let mut body = text(line.to_string())
-                    .font(font::MONO)
+                let (shown, cap) = shown_line(shared.line(i));
+                let number = row()
+                    .w(gutter)
+                    .shrink()
+                    .justify_end()
+                    .pr(theme.spacing.medium)
+                    .child(
+                        text((i + 1).to_string())
+                            .font(theme.fonts.mono)
+                            .color(theme.text_faint)
+                            .selectable(false),
+                    );
+                let mut body = text(shown.into_owned())
+                    .font(theme.fonts.mono)
                     .color(theme.syntax.plain)
-                    .spans(line_spans(&theme, shared.as_ref(), i));
+                    .spans(line_spans(&theme, shared.as_ref(), i, cap))
+                    .text_highlights({
+                        let start = matches.partition_point(|(line, _)| *line < i);
+                        matches[start..]
+                            .iter()
+                            .take_while(|(line, _)| *line == i)
+                            .enumerate()
+                            .filter_map(move |(offset, (_, range))| {
+                                let end = cap.map_or(range.end, |at| range.end.min(at));
+                                if range.start >= end {
+                                    return None;
+                                }
+                                let index = start + offset;
+                                Some(if index == selected as usize {
+                                    TextHighlight::new(range.start..end, theme.accent.alpha(0.58))
+                                        .color(theme.on_accent)
+                                        .ring(theme.focus_ring, theme.metrics.focus_ring_width)
+                                } else {
+                                    TextHighlight::new(range.start..end, theme.selection)
+                                        .color(theme.text)
+                                })
+                            })
+                    });
                 body = if wrap { body.wrap().grow(1.0) } else { body };
                 let mut line_row = row()
                     .min_h(ROW_HEIGHT)
@@ -72,7 +137,12 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
             },
         )
         .growth(rune::GrowthSpec::default())
-        .virtual_rows_version(s.next_request_id * 2 + u64::from(wrap));
+        .virtual_rows_version(
+            s.next_request_id.wrapping_mul(2)
+                ^ u64::from(wrap)
+                ^ selected.rotate_left(11)
+                ^ find_generation.rotate_left(23),
+        );
 
     let scroller = if wrap {
         col().scroll(rune::ScrollSpec {
@@ -87,4 +157,102 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
         .min_h(0.0)
         .w_full()
         .child(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use apix_format::Kind;
+
+    use super::*;
+
+    fn many_lines(count: usize) -> Document {
+        let mut text = String::with_capacity(count * 16);
+        for i in 0..count {
+            text.push_str(&format!("  \"key{i}\": {i},\n"));
+        }
+        Document::from_text(Kind::Json, &text)
+    }
+
+    /// Where a huge body's cost goes: preparation is linear, but a frame only touches the rows
+    /// in the window. Run with `cargo test -p apix --release --bin apix -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "perf: run with `cargo test -p apix --release --bin apix -- --ignored --nocapture`"]
+    fn bench_visible_rows_of_a_huge_document() {
+        let prepared = Instant::now();
+        let document = many_lines(200_000);
+        let prepare = prepared.elapsed();
+        let theme = Theme::dark();
+        let visible = 60;
+        let frames = 100;
+
+        let started = Instant::now();
+        let mut touched = 0;
+        for frame in 0..frames {
+            let first = (frame * 977) % (document.line_count() - visible);
+            for row in 0..visible {
+                let line = document.line(first + row);
+                touched += line.len() + line_spans(&theme, &document, first + row, None).len();
+            }
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "{} lines prepared in {prepare:?}; {frames} frames x {visible} rows touched \
+             {touched} in {elapsed:?} ({:?}/frame)",
+            document.line_count(),
+            elapsed / frames as u32
+        );
+
+        let giant = Document::from_text(
+            Kind::Json,
+            &format!("{{\"blob\":\"{}\"}}", "x".repeat(10 * 1024 * 1024)),
+        );
+        let line = giant.line(1).len();
+        let started = Instant::now();
+        let (bounded, hidden) = giant.spans_bounded(1, MAX_LINE_CHARS);
+        let bounded = bounded.len();
+        let bounded_at = started.elapsed();
+        let started = Instant::now();
+        let full = giant.spans(1).len();
+        println!(
+            "one {line} char line: {bounded} bounded spans (hidden: {hidden}) in {bounded_at:?}; \
+             {full} full spans in {:?}",
+            started.elapsed()
+        );
+        assert!(touched > 0);
+    }
+
+    #[test]
+    fn a_short_line_is_shown_whole() {
+        let (shown, cap) = shown_line("hello");
+        assert_eq!(shown, "hello");
+        assert_eq!(cap, None);
+    }
+
+    #[test]
+    fn exactly_the_cap_is_shown_whole() {
+        let line = "x".repeat(MAX_LINE_CHARS);
+        let (shown, cap) = shown_line(&line);
+        assert_eq!(shown, line);
+        assert_eq!(cap, None);
+    }
+
+    #[test]
+    fn a_pathological_line_is_cut_with_the_hidden_count() {
+        let line = "x".repeat(MAX_LINE_CHARS + 25);
+        let (shown, cap) = shown_line(&line);
+        assert_eq!(cap, Some(MAX_LINE_CHARS));
+        assert_eq!(shown, format!("{}… 25 more", "x".repeat(MAX_LINE_CHARS)));
+    }
+
+    #[test]
+    fn the_cut_lands_on_a_char_boundary() {
+        let line = "é".repeat(MAX_LINE_CHARS + 1);
+        let (shown, cap) = shown_line(&line);
+        let at = cap.unwrap();
+        assert!(line.is_char_boundary(at));
+        assert_eq!(at, MAX_LINE_CHARS * 2);
+        assert!(shown.ends_with("… 1 more"));
+    }
 }

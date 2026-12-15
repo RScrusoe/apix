@@ -7,21 +7,16 @@ use rune::{
     Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, ScrollSpec, Tx, col, el, icon, row, text,
     text_input,
 };
-use rune_kit::TreeRow;
+use rune_kit::{MenuItem, TreeRow, context_menu as build_context_menu};
 
 use crate::commands::CommandId;
 use crate::effects;
 use crate::state::{Action, State};
-use crate::theme::{font, radius, space};
+use crate::theme::layout;
+
 use crate::workspace::{Node, TREE_KEY, label};
 
 use super::{Clearance, hairline, keycaps};
-
-const ROW_HEIGHT: f32 = 28.0;
-const INDENT: f32 = 14.0;
-const CHEVRON_LANE: f32 = 16.0;
-const TAG_WIDTH: f32 = 38.0;
-const GRIP_WIDTH: f32 = 6.0;
 
 /// The pane and its resize grip, sized by the spring-driven `shown_width`.
 pub fn view(s: &State, clearance: Clearance) -> El {
@@ -38,6 +33,70 @@ pub fn view(s: &State, clearance: Clearance) -> El {
         shell = shell.child(grip(s));
     }
     shell
+}
+
+pub fn context_menu_layer(s: &State, layers: &mut Vec<El>) {
+    if let Some(point) = s.sidebar.context_point {
+        let trigger =
+            build_context_menu("sidebar-request-context", el().size(0.0, 0.0), Some(point))
+                .item(
+                    MenuItem::new("Duplicate")
+                        .shortcut(menu_shortcut(CommandId::DuplicateItem))
+                        .on_select_tx(|s: &mut State, tx| {
+                            effects::dispatch(s, Action::DuplicateContextRequest, tx)
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Cut")
+                        .shortcut(menu_shortcut(CommandId::CutItem))
+                        .on_select_tx(|s: &mut State, tx| {
+                            effects::dispatch(s, Action::CutItem, tx)
+                        }),
+                )
+                .item(
+                    MenuItem::new("Copy")
+                        .shortcut(menu_shortcut(CommandId::CopyItem))
+                        .on_select_tx(|s: &mut State, tx| {
+                            effects::dispatch(s, Action::CopyItem, tx)
+                        }),
+                )
+                .item(
+                    MenuItem::new("Paste")
+                        .shortcut(menu_shortcut(CommandId::PasteItem))
+                        .on_select_tx(|s: &mut State, tx| {
+                            effects::dispatch(s, Action::PasteItem, tx)
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Rename")
+                        .shortcut(menu_shortcut(CommandId::RenameItem))
+                        .on_select_tx(|s: &mut State, tx| {
+                            effects::dispatch(s, Action::RenameContextRequest, tx)
+                        }),
+                )
+                .item(
+                    MenuItem::new("Delete")
+                        .shortcut(menu_shortcut(CommandId::DeleteItem))
+                        .danger(true)
+                        .on_select_tx(|s: &mut State, tx| {
+                            effects::dispatch(s, Action::DeleteContextRequest, tx)
+                        }),
+                )
+                .on_close(|s: &mut State| crate::sidebar::close_context_menu(s))
+                .build(&s.kit, layers);
+        layers.push(trigger);
+    }
+}
+
+/// The chord a context menu row shows, read from the command registry so a row can never
+/// advertise a shortcut that does not work.
+fn menu_shortcut(id: CommandId) -> String {
+    crate::commands::chord_labels(id)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 fn panel(s: &State, clearance: Clearance) -> El {
@@ -62,16 +121,33 @@ fn header(s: &State, clearance: Clearance) -> El {
     row()
         .key("sidebar-header")
         .w_full()
-        .h(space::TITLEBAR)
+        .h(layout::TITLEBAR)
         .pl(clearance.leading)
-        .pr(space::SM)
+        .pr(t.spacing.small)
         .center_y()
         .window_drag()
         .child(
             text("Collections")
-                .font(font::SMALL_MEDIUM)
+                .font(t.fonts.small_medium)
                 .color(t.text_muted)
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            row()
+                .key("sidebar-new-folder")
+                .role("button")
+                .label("New folder")
+                .help("New folder (⌘⇧N)")
+                .size(28.0, 28.0)
+                .center()
+                .radius(t.radii.small)
+                .hover(t.hover)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, t.focus_ring)
+                .child(icon(&FOLDER_PLUS, 16.0).color(t.text_muted))
+                .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::NewFolder), tx)),
         )
         .child(
             row()
@@ -81,13 +157,49 @@ fn header(s: &State, clearance: Clearance) -> El {
                 .help("New request (⌘N)")
                 .size(28.0, 28.0)
                 .center()
-                .radius(radius::SM)
+                .radius(t.radii.small)
                 .hover(t.hover)
                 .focusable(true)
                 .focus_ring(2.0, 0.0, t.focus_ring)
-                .child(text("+").font(font::TITLE).color(t.text_muted))
+                .child(text("+").font(t.fonts.title).color(t.text_muted))
                 .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::NewRequest), tx)),
         )
+}
+
+/// A folder with a plus, for the header's New folder button.
+static FOLDER_PLUS: rune::Icon = rune::Icon {
+    name: "folder-plus",
+    view: 16.0,
+    body: r#"<path d="M2.5 5c0-.8.7-1.5 1.5-1.5H6l1.5 1.5h6c.8 0 1.5.7 1.5 1.5v5c0 .8-.7 1.5-1.5 1.5h-9C3.2 13 2.5 12.3 2.5 11.5V5z" stroke="currentColor" stroke-width="1" fill="none"/><path d="M8 7.5v3M6.5 9h3" stroke="currentColor" stroke-width="1"/>"#,
+};
+
+/// The row following the pointer while a request is dragged.
+pub fn drag_ghost(s: &State) -> Option<El> {
+    let [x, y] = s.sidebar.drag_point?;
+    let source = s.sidebar.drag_source.as_deref()?;
+    let node = s.sidebar.tree.get(source)?;
+    let t = &s.theme;
+    Some(
+        row()
+            .key("sidebar-drag-ghost")
+            .absolute(x / s.zoom + 14.0, y / s.zoom + 6.0)
+            .h(t.metrics.sidebar_row_height)
+            .px(t.spacing.small)
+            .gap(t.spacing.x_small)
+            .center_y()
+            .radius(t.radii.small)
+            .fill(t.surface_raised)
+            .border(1.0, t.border)
+            .opacity(0.94)
+            .a11y_hidden()
+            .child(lead(s, node))
+            .child(
+                text(node.name.clone())
+                    .font(t.fonts.ui_medium)
+                    .color(t.text)
+                    .truncate(),
+            ),
+    )
 }
 
 fn grip(s: &State) -> El {
@@ -96,7 +208,7 @@ fn grip(s: &State) -> El {
         .key("sidebar-grip")
         .role("separator")
         .label("Resize sidebar")
-        .w(GRIP_WIDTH)
+        .w(t.metrics.sidebar_grip_width)
         .h_full()
         .justify_center()
         .cursor(Cursor::ResizeColumn)
@@ -119,6 +231,7 @@ fn grip(s: &State) -> El {
 }
 
 fn tree(s: &State) -> El {
+    let t = &s.theme;
     let model = &s.sidebar.tree;
     let count = model.visible_len();
     let rows = col()
@@ -127,7 +240,7 @@ fn tree(s: &State) -> El {
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
-            ROW_HEIGHT,
+            t.metrics.sidebar_row_height,
             |s: &State, i| Cow::Borrowed(s.sidebar.tree.visible_id(i).unwrap_or_default()),
             build_row,
         );
@@ -138,10 +251,10 @@ fn tree(s: &State) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .padding(space::SM)
+        .padding(t.spacing.small)
         .child(rows);
     let viewport = if crate::sidebar::is_empty(s) {
-        viewport.h(count as f32 * ROW_HEIGHT + 2.0 * space::SM)
+        viewport.h(count as f32 * t.metrics.sidebar_row_height + 2.0 * t.spacing.small)
     } else {
         viewport.grow(1.0)
     };
@@ -179,9 +292,14 @@ fn build_row(s: &State, i: usize) -> El {
     let id = r.id.to_string();
     let renaming = s.sidebar.rename.as_deref() == Some(r.id);
     let active = s.open.as_ref().is_some_and(|open| open.id() == id);
+    let drag_target = s.sidebar.drag_target.as_deref() == Some(id.as_str())
+        && s.sidebar.drag_source.as_deref() != Some(id.as_str());
+    let marked = s.sidebar.marked.iter().any(|marked| marked == &id);
     let fill = if active {
         t.selection
-    } else if r.cursor && s.sidebar.keys {
+    } else if marked {
+        t.selection.alpha(0.55)
+    } else if drag_target || (r.cursor && s.sidebar.keys) {
         t.hover
     } else {
         t.surface.alpha(0.0)
@@ -192,12 +310,12 @@ fn build_row(s: &State, i: usize) -> El {
         .role("treeitem")
         .label(node.name.clone())
         .w_full()
-        .h(ROW_HEIGHT)
-        .pl(r.depth as f32 * INDENT + space::XS)
-        .pr(space::SM)
-        .gap(space::XS)
+        .h(t.metrics.sidebar_row_height)
+        .pl(r.depth as f32 * t.metrics.sidebar_indent + t.spacing.x_small)
+        .pr(t.spacing.small)
+        .gap(t.spacing.x_small)
         .center_y()
-        .radius(radius::SM)
+        .radius(t.radii.small)
         .fill(fill)
         .hover(if active { t.selection } else { t.hover })
         .child(chevron(s, &r))
@@ -208,23 +326,71 @@ fn build_row(s: &State, i: usize) -> El {
         line.child(
             text(node.name.clone())
                 .font(if node.is_request() {
-                    font::UI
+                    t.fonts.ui
                 } else {
-                    font::UI_MEDIUM
+                    t.fonts.ui_medium
                 })
-                .color(if active { t.text } else { t.text_muted })
+                .color(t.text)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         )
     };
-    line.on_press_tx(move |s: &mut State, tx: &mut Tx| {
-        effects::dispatch(s, Action::ClickNode(id.clone()), tx)
-    })
+    let click_id = id.clone();
+    line = line.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        effects::dispatch(s, Action::ClickNode(click_id.clone()), tx)
+    });
+    if node.is_request() || matches!(node.kind, crate::workspace::Kind::Folder) {
+        let context_id = id.clone();
+        line = line.on_secondary_press(move |s: &mut State, point, tx: &mut Tx| {
+            effects::dispatch(
+                s,
+                Action::SidebarContextMenu {
+                    id: context_id.clone(),
+                    point,
+                },
+                tx,
+            )
+        });
+    }
+    if node.is_request() {
+        let drag_id = id;
+        let row_height = t.metrics.sidebar_row_height;
+        let dragging = s.sidebar.drag_source.as_deref() == Some(drag_id.as_str());
+        line = line
+            .opacity(if dragging { 0.4 } else { 1.0 })
+            .cursor(Cursor::Grab)
+            .on_drag(
+                move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
+                    Phase::Down => {
+                        effects::dispatch(s, Action::RequestDragStart(drag_id.clone()), tx);
+                        effects::dispatch(s, Action::RequestDragPoint(drag.window_point()), tx);
+                    }
+                    Phase::Move => {
+                        effects::dispatch(s, Action::RequestDragPoint(drag.window_point()), tx);
+                        let delta = (drag.dy / row_height).round() as isize;
+                        let target_row = (i as isize + delta)
+                            .clamp(0, s.sidebar.tree.visible_len().saturating_sub(1) as isize)
+                            as usize;
+                        let target = s.sidebar.tree.visible_id(target_row).map(str::to_string);
+                        effects::dispatch(s, Action::RequestDragTarget(target), tx);
+                    }
+                    Phase::Up => effects::dispatch(s, Action::RequestDragEnd(drag.cancelled()), tx),
+                },
+            );
+    }
+    line
 }
 
 fn chevron(s: &State, r: &TreeRow<'_>) -> El {
-    let lane = el().size(CHEVRON_LANE, CHEVRON_LANE).center().a11y_hidden();
+    let t = &s.theme;
+    let lane = el()
+        .size(
+            t.metrics.sidebar_chevron_lane,
+            t.metrics.sidebar_chevron_lane,
+        )
+        .center()
+        .a11y_hidden();
     match r.expanded {
         Some(open) => lane.child(
             icon(s.kit.glyph.chevron_down, 14.0)
@@ -242,14 +408,14 @@ fn lead(s: &State, node: &Node) -> El {
         Some(method) => {
             let color = t.method_color(method);
             row()
-                .w(TAG_WIDTH)
+                .w(t.metrics.sidebar_tag_width)
                 .h(18.0)
                 .center()
-                .radius(radius::SM)
+                .radius(t.radii.small)
                 .fill(color.alpha(0.14))
                 .child(
                     text(short_method(method.as_str()))
-                        .font(font::TAG)
+                        .font(t.fonts.tag)
                         .color(color),
                 )
         }
@@ -268,12 +434,13 @@ fn short_method(name: &str) -> String {
 
 fn rename_input(s: &State) -> El {
     let t = &s.theme;
-    text_input(&s.sidebar.rename_edit, font::UI)
+    text_input(&s.sidebar.rename_edit, t.fonts.ui)
         .key("rename-input")
+        .label("Rename")
         .single_line()
         .grow(1.0)
         .min_w(0.0)
-        .radius(radius::SM)
+        .radius(t.radii.small)
         .fill(t.bg)
         .border(1.0, t.focus_ring)
         .on_edit(|s: &mut State| &mut s.sidebar.rename_edit)
@@ -294,21 +461,30 @@ fn empty_hint(s: &State) -> El {
             .w_full()
             .h(26.0)
             .center_y()
-            .child(text(label).font(font::SMALL).color(t.text_muted).grow(1.0))
+            .child(
+                text(label)
+                    .font(t.fonts.small)
+                    .color(t.text_muted)
+                    .grow(1.0),
+            )
             .child(keycaps(t, id))
     };
     col()
         .key("sidebar-empty")
         .w_full()
-        .px(space::LG)
-        .py(space::LG)
-        .gap(space::XS)
-        .child(text("No requests yet").font(font::UI_MEDIUM).color(t.text))
+        .px(t.spacing.large)
+        .py(t.spacing.large)
+        .gap(t.spacing.x_small)
+        .child(
+            text("No requests yet")
+                .font(t.fonts.ui_medium)
+                .color(t.text),
+        )
         .child(
             text("Create one to get started.")
-                .font(font::SMALL)
+                .font(t.fonts.small)
                 .color(t.text_faint)
-                .pb(space::SM),
+                .pb(t.spacing.small),
         )
         .child(tip("New request", CommandId::NewRequest))
         .child(tip("New folder", CommandId::NewFolder))

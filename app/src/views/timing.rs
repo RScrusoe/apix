@@ -7,7 +7,7 @@ use rune::{Color, El, col, el, row, text};
 
 use crate::fmt;
 use crate::state::State;
-use crate::theme::{Theme, font, radius, space};
+use crate::theme::Theme;
 
 #[derive(Debug, PartialEq)]
 pub struct Segment {
@@ -65,11 +65,11 @@ pub fn view(s: &State, timing: &Timing, secure: bool) -> El {
             el().key(format!("timing-{}", part.label))
                 .grow(micros)
                 .h_full()
-                .radius(radius::SM)
+                .radius(t.radii.small)
                 .fill(color_of(t, part.label)),
         );
     }
-    let legend = row().gap(space::LG).children(
+    let legend = row().gap(t.spacing.large).children(
         parts
             .iter()
             .map(|part| {
@@ -78,22 +78,22 @@ pub fn view(s: &State, timing: &Timing, secure: bool) -> El {
                     .map_or_else(|| "reused".to_string(), fmt::duration);
                 row()
                     .key(format!("timing-legend-{}", part.label))
-                    .gap(space::XS)
+                    .gap(t.spacing.x_small)
                     .center_y()
                     .child(
                         el().size(8.0, 8.0)
                             .radius(2.0)
                             .fill(color_of(t, part.label)),
                     )
-                    .child(text(part.label).font(font::SMALL).color(t.text_muted))
-                    .child(text(value).font(font::NUMERIC).color(t.text))
+                    .child(text(part.label).font(t.fonts.small).color(t.text_muted))
+                    .child(text(value).font(t.fonts.numeric).color(t.text))
             })
             .collect::<Vec<_>>(),
     );
     col()
         .key("timing")
         .w_full()
-        .gap(space::SM)
+        .gap(t.spacing.small)
         .child(bar)
         .child(legend)
 }

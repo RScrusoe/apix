@@ -21,7 +21,8 @@ pub type Cancel = Box<dyn Fn() + Send>;
 
 pub trait Transport: Send + Sync {
     /// Starts the request off the calling thread; `done` runs once from any thread.
-    fn send(&self, request: Request, done: Done) -> Cancel;
+    /// `max_body_bytes` caps the response body kept in memory.
+    fn send(&self, request: Request, max_body_bytes: u64, done: Done) -> Cancel;
 }
 
 #[derive(Default)]
@@ -30,17 +31,19 @@ pub struct HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    fn send(&self, request: Request, done: Done) -> Cancel {
+    fn send(&self, request: Request, max_body_bytes: u64, done: Done) -> Cancel {
         let secure = request
             .url
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("https:");
-        let in_flight = self
-            .engine
-            .send(request, SendOptions::default(), move |result| {
-                done(result.map(|response| prepare_reply(response, secure)));
-            });
+        let options = SendOptions {
+            max_body_bytes,
+            ..SendOptions::default()
+        };
+        let in_flight = self.engine.send(request, options, move |result| {
+            done(result.map(|response| prepare_reply(response, secure)));
+        });
         Box::new(move || in_flight.cancel())
     }
 }

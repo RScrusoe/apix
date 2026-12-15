@@ -12,7 +12,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use url::Url;
 
 use crate::SendError;
-use crate::body::{SegmentBody, prepare_body};
+use crate::body::{SegmentBody, WireBody, prepare_body};
 use crate::connector::{Connected, Connector, Target};
 use crate::pool::{Pool, PoolKey, Sender};
 use crate::timing::{ConnectionPhases, HopTiming};
@@ -252,20 +252,24 @@ async fn read_response(
     let headers = collect_headers(&head.headers);
     let head_bytes = approximate_head_bytes(http_version, status.as_u16(), &reason, &headers);
 
-    let mut wire_body = Vec::new();
-    let mut wire_truncated = false;
+    let expected_length = head
+        .headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let mut wire_body = WireBody::new(request.max_wire_bytes, expected_length);
     while let Some(frame) = incoming.frame().await {
         let frame = frame
             .map_err(|error| SendError::Other(format!("reading body: {}", describe(&error))))?;
         let Ok(chunk) = frame.into_data() else {
             continue;
         };
-        if !append_capped(&mut wire_body, &chunk, request.max_wire_bytes) {
-            wire_truncated = true;
+        if !wire_body.push(&chunk) {
             break;
         }
     }
     let download = head_received_at.elapsed();
+    let (wire_body, wire_truncated) = wire_body.finish();
 
     let connection_reusable = !wire_truncated && keeps_alive(&head.headers, head.version);
     match sender {
@@ -438,5 +442,62 @@ mod tests {
             approximate_head_bytes("HTTP/1.1", 200, "OK", &headers),
             17 + 6 + 2
         );
+    }
+
+    #[test]
+    fn validate_headers_accepts_good_pairs_and_names_the_bad_one() {
+        validate_headers(&[
+            ("Accept".into(), "application/json".into()),
+            ("X-Multi".into(), "a".into()),
+            ("X-Multi".into(), "b".into()),
+        ])
+        .unwrap();
+        let error = validate_headers(&[("bad header".into(), "v".into())])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("bad header"), "{error}");
+        let error = validate_headers(&[("X-Ok".into(), "line\nbreak".into())])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("X-Ok") || error.contains("x-ok"), "{error}");
+    }
+
+    #[test]
+    fn append_capped_handles_empty_caps_and_exact_fits() {
+        let mut buffer = Vec::new();
+        assert!(!append_capped(&mut buffer, &Bytes::from_static(b"ab"), 0));
+        assert!(buffer.is_empty());
+        assert!(append_capped(&mut buffer, &Bytes::from_static(b"ab"), 2));
+        assert_eq!(buffer, b"ab");
+        assert!(!append_capped(&mut buffer, &Bytes::from_static(b"c"), 2));
+        assert_eq!(buffer, b"ab", "a full cap ignores the rest");
+    }
+
+    #[test]
+    fn describe_walks_the_whole_source_chain() {
+        #[derive(Debug)]
+        struct Layer(&'static str, Option<Box<Layer>>);
+        impl std::fmt::Display for Layer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1
+                    .as_deref()
+                    .map(|layer| layer as &dyn std::error::Error)
+            }
+        }
+        let error = Layer(
+            "outer",
+            Some(Box::new(Layer(
+                "middle",
+                Some(Box::new(Layer("root", None))),
+            ))),
+        );
+        assert_eq!(describe(&error), "outer: middle: root");
     }
 }

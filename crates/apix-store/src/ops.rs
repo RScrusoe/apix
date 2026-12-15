@@ -10,7 +10,8 @@ use crate::disk::{
 };
 use crate::dto::FolderFile;
 use crate::error::StoreError;
-use crate::slug::{first_free, unique_slug};
+use crate::load::load_collection;
+use crate::slug::{first_free, slugify, unique_slug};
 
 fn request_file_name(slug: &str) -> String {
     format!("{slug}.{REQUEST_EXTENSION}")
@@ -120,6 +121,54 @@ pub fn create_request(
     write_request(&parent.join(request_file_name(&slug)), request)?;
     order_push(&parent, &slug)?;
     Ok(parent_rel.join(request_file_name(&slug)))
+}
+
+/// Duplicates a request beside its source and returns the new relative path.
+/// The copy's display name and file slug are both made unique among its siblings.
+pub fn duplicate_request(root: &Path, rel_path: &Path) -> Result<PathBuf, StoreError> {
+    let path = existing_item(root, rel_path)?;
+    if !path.is_file()
+        || rel_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some(REQUEST_EXTENSION)
+    {
+        return Err(StoreError::NotARequest(rel_path.to_path_buf()));
+    }
+
+    let mut request = read_request(&path)?;
+    let parent_rel = rel_path.parent().unwrap_or(Path::new(""));
+    let parent = path.parent().unwrap_or(root);
+    let taken = taken_slugs(parent)?;
+    let base_name = format!("{} copy", request.name);
+    let mut copy_name = base_name.clone();
+    let mut suffix = 2;
+    while taken.contains(&slugify(&copy_name).to_lowercase()) {
+        copy_name = format!("{base_name} {suffix}");
+        suffix += 1;
+    }
+    request.name = copy_name;
+    create_request(root, parent_rel, &request)
+}
+
+/// Duplicates a folder with its whole subtree beside the source. The copy gets a unique name.
+pub fn duplicate_folder(root: &Path, rel_path: &Path) -> Result<PathBuf, StoreError> {
+    let path = existing_item(root, rel_path)?;
+    if !path.is_dir() {
+        return Err(StoreError::InvalidPath(rel_path.to_path_buf()));
+    }
+    let loaded = load_collection(&path)?;
+    let name = format!("{} copy", loaded.collection.name);
+    let parent_rel = rel_path.parent().unwrap_or(Path::new(""));
+    let new_rel = create_folder(root, parent_rel, &name)?;
+    save_collection(
+        &root.join(&new_rel),
+        &Collection {
+            name,
+            items: loaded.collection.items,
+        },
+    )?;
+    Ok(new_rel)
 }
 
 pub fn create_folder(root: &Path, parent_rel: &Path, name: &str) -> Result<PathBuf, StoreError> {

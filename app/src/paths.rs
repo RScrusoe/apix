@@ -40,6 +40,12 @@ impl Paths {
         self.workspace.join(collection)
     }
 
+    pub fn environments_file(&self, collection: &str) -> PathBuf {
+        self.app_support
+            .join("environments")
+            .join(format!("{}.toml", apix_store::slugify(collection)))
+    }
+
     /// Histories live beside the collections, never inside them, so syncing a collection
     /// folder does not carry response bodies along.
     pub fn history_file(&self, collection: &str, request_rel: &str) -> PathBuf {
@@ -49,6 +55,30 @@ impl Paths {
 
     pub fn history_root(&self) -> PathBuf {
         self.app_support.join("history")
+    }
+
+    /// Deleted requests and folders wait here until the retention period ends.
+    pub fn trash_root(&self) -> PathBuf {
+        self.app_support.join("trash")
+    }
+
+    /// User-editable theme JSON files.
+    pub fn themes_dir(&self) -> PathBuf {
+        self.app_support.join("themes")
+    }
+
+    pub fn theme_file(&self) -> PathBuf {
+        self.themes_dir().join("theme.toml")
+    }
+
+    /// The theme file from before the TOML format; read once so an old customization survives.
+    pub fn legacy_theme_file(&self) -> PathBuf {
+        self.themes_dir().join("theme.json")
+    }
+
+    /// The global log of sent requests and their responses.
+    pub fn request_history_file(&self) -> PathBuf {
+        self.app_support.join("request-history.json")
     }
 
     /// Everything recorded under a collection (`rel` empty) or one of its folders.
@@ -80,6 +110,65 @@ mod tests {
         assert_eq!(
             paths.history_file("Scratch", "users/list.toml"),
             Path::new("/tmp/x/history/Scratch/users/list.json")
+        );
+    }
+
+    #[test]
+    fn environments_live_outside_collection_folders() {
+        let paths = Paths::under(Path::new("/tmp/x"));
+        assert_eq!(
+            paths.environments_file("My Store"),
+            Path::new("/tmp/x/environments/my-store.toml")
+        );
+    }
+
+    #[test]
+    fn theme_trash_history_and_log_files_share_the_app_support_root() {
+        let paths = Paths::under(Path::new("/tmp/x"));
+        assert_eq!(paths.theme_file(), Path::new("/tmp/x/themes/theme.toml"));
+        assert_eq!(
+            paths.legacy_theme_file(),
+            Path::new("/tmp/x/themes/theme.json")
+        );
+        assert_eq!(paths.trash_root(), Path::new("/tmp/x/trash"));
+        assert_eq!(paths.history_root(), Path::new("/tmp/x/history"));
+        assert_eq!(
+            paths.request_history_file(),
+            Path::new("/tmp/x/request-history.json")
+        );
+        assert_eq!(
+            paths.collection_dir("Scratch"),
+            Path::new("/tmp/x/collections/Scratch")
+        );
+    }
+
+    #[test]
+    fn a_folder_history_dir_mirrors_the_folder_path() {
+        let paths = Paths::under(Path::new("/tmp/x"));
+        assert_eq!(
+            paths.history_dir("Scratch", "users/admin"),
+            Path::new("/tmp/x/history/Scratch/users/admin")
+        );
+        assert_eq!(
+            paths.history_file("Scratch", "top.toml"),
+            Path::new("/tmp/x/history/Scratch/top.json")
+        );
+        assert_eq!(
+            paths.history_file("Scratch", "already.json"),
+            Path::new("/tmp/x/history/Scratch/already.json.json"),
+            "only the .toml extension is replaced"
+        );
+    }
+
+    #[test]
+    fn system_paths_sit_under_the_home_application_support_dir() {
+        let Some(paths) = Paths::system() else {
+            return;
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        assert_eq!(
+            paths.workspace(),
+            home.join("Library/Application Support/apix/collections")
         );
     }
 }

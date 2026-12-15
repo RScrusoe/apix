@@ -4,18 +4,41 @@ set -eu
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 app_bundle="$project_root/.build/apix.app"
 contents="$app_bundle/Contents"
+app_executable="$contents/MacOS/apix"
 bundle_id="dev.apix.app"
 binary="$project_root/target/release/apix"
+mode=${1:-reopen}
 
-# Ask LaunchServices to quit this exact bundle; never signal processes by a broad name.
-osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
+open_existing() {
+    if [ ! -x "$app_executable" ]; then
+        echo "No built apix.app found. Run 'make reopen' once to build it." >&2
+        exit 1
+    fi
+    open -n "$app_bundle"
+}
 
-cd "$project_root"
-cargo build --release -p apix
+close_previous() {
+    # Ask LaunchServices to quit this exact bundle; never signal by a broad process name.
+    osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
+    attempt=0
+    while [ "$(osascript -e "tell application id \"$bundle_id\" to get running" 2>/dev/null || true)" = "true" ]; do
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 50 ]; then
+            echo "apix.app did not quit after the close request." >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+}
 
-mkdir -p "$contents/MacOS"
-cp "$binary" "$contents/MacOS/apix"
-cat > "$contents/Info.plist" <<'PLIST'
+rebuild() {
+    cd "$project_root"
+    sh "$project_root/scripts/prepare-rune.sh"
+    cargo build --release -p apix
+
+    mkdir -p "$contents/MacOS"
+    cp "$binary" "$app_executable"
+    cat > "$contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -45,5 +68,20 @@ cat > "$contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+    chmod 755 "$app_executable"
+}
 
-open -n "$app_bundle"
+case "$mode" in
+    open)
+        open_existing
+        ;;
+    reopen)
+        close_previous
+        rebuild
+        open_existing
+        ;;
+    *)
+        echo "Usage: $0 [open|reopen]" >&2
+        exit 2
+        ;;
+esac

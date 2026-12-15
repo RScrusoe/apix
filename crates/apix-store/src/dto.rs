@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use apix_core::{ApiKeyLocation, Auth, Body, KeyValue, Method, Part, PartValue, Request};
+use apix_core::{ApiKeyLocation, Auth, Body, JwtAuth, KeyValue, Method, Part, PartValue, Request};
 use serde::{Deserialize, Serialize};
 
 fn enabled_by_default() -> bool {
@@ -64,6 +64,19 @@ enum AuthFile {
         name: String,
         value: String,
         location: LocationFile,
+    },
+    Jwt {
+        algorithm: String,
+        secret: String,
+        header_json: String,
+        payload_json: String,
+    },
+    Cookie {
+        value: String,
+    },
+    Digest {
+        username: String,
+        password: String,
     },
 }
 
@@ -203,6 +216,19 @@ fn auth_to_file(auth: &Auth) -> Option<AuthFile> {
                 ApiKeyLocation::Query => LocationFile::Query,
             },
         },
+        Auth::Jwt(spec) => AuthFile::Jwt {
+            algorithm: spec.algorithm.clone(),
+            secret: spec.secret.clone(),
+            header_json: spec.header_json.clone(),
+            payload_json: spec.payload_json.clone(),
+        },
+        Auth::Cookie { value } => AuthFile::Cookie {
+            value: value.clone(),
+        },
+        Auth::Digest { username, password } => AuthFile::Digest {
+            username: username.clone(),
+            password: password.clone(),
+        },
     })
 }
 
@@ -224,6 +250,19 @@ impl From<AuthFile> for Auth {
                     LocationFile::Query => ApiKeyLocation::Query,
                 },
             },
+            AuthFile::Jwt {
+                algorithm,
+                secret,
+                header_json,
+                payload_json,
+            } => Auth::Jwt(Box::new(JwtAuth {
+                algorithm,
+                secret,
+                header_json,
+                payload_json,
+            })),
+            AuthFile::Cookie { value } => Auth::Cookie { value },
+            AuthFile::Digest { username, password } => Auth::Digest { username, password },
         }
     }
 }

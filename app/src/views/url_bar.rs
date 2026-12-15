@@ -7,16 +7,17 @@ use crate::commands::{self, CommandId};
 use crate::effects;
 use crate::fmt;
 use crate::state::{Action, State};
-use crate::theme::{font, radius, space};
+use crate::theme::layout;
 
 use super::{Clearance, keycaps};
 
 pub fn view(s: &State, clearance: Clearance) -> El {
+    let t = &s.theme;
     row()
         .key("url-bar")
         .w_full()
-        .h(space::TITLEBAR)
-        .gap(space::SM)
+        .h(layout::TITLEBAR)
+        .gap(t.spacing.small)
         .pl(clearance.leading)
         .pr(clearance.trailing)
         .center_y()
@@ -36,7 +37,7 @@ fn sidebar_toggle(s: &State) -> El {
         .help("Toggle sidebar (⌘B)")
         .size(32.0, 32.0)
         .center()
-        .radius(radius::MD)
+        .radius(t.radii.medium)
         .hover(t.hover)
         .focusable(true)
         .focus_ring(2.0, 1.0, t.focus_ring)
@@ -57,24 +58,24 @@ fn method_pill(s: &State) -> El {
         .key("method")
         .role("button")
         .label("Request method")
-        .help("Cycle method (⌘M)")
+        .help("Choose method (⌘M to cycle)")
         .h(36.0)
         .min_w(76.0)
-        .px(space::MD)
+        .px(t.spacing.medium)
         .center()
-        .radius(radius::MD)
+        .radius(t.radii.medium)
         .fill(color.alpha(0.14))
         .hover(color.alpha(0.22))
         .focusable(true)
         .focus_ring(2.0, 1.0, t.focus_ring)
+        .gap(t.spacing.x_small)
         .child(
             text(s.method.as_str().to_string())
-                .font(font::PILL)
+                .font(t.fonts.pill)
                 .color(color),
         )
-        .on_press(|s: &mut State| {
-            s.method = crate::state::cycle_method(&s.method, 1);
-        })
+        .child(text("⌄").font(t.fonts.small).color(color))
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::MethodMenu(true), tx))
 }
 
 fn url_field(s: &State) -> El {
@@ -83,15 +84,16 @@ fn url_field(s: &State) -> El {
         .key("url-field")
         .grow(1.0)
         .h(36.0)
-        .px(space::MD)
+        .px(t.spacing.medium)
         .center_y()
-        .radius(radius::MD)
+        .radius(t.radii.medium)
         .fill(t.surface)
         .border(1.0, t.border)
         .focus_within_ring(2.0, 0.0, t.focus_ring)
         .child(
-            text_input(&s.url, font::MONO_URL)
+            text_input(&s.url, t.fonts.mono_url)
                 .key("url")
+                .label("Request URL")
                 .single_line()
                 .grow(1.0)
                 .placeholder("Enter a URL", t.text_faint)
@@ -100,37 +102,53 @@ fn url_field(s: &State) -> El {
                     effects::dispatch(s, Action::Run(CommandId::Send), tx)
                 })
                 .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-                    commands::dispatch(s, ev, tx)
-                }),
+                    crate::text_nav::handle(&mut s.url, ev) || commands::dispatch(s, ev, tx)
+                })
+                .on_input_paste(
+                    |s: &mut State, content: &rune::ClipboardContent, tx: &mut Tx| {
+                        let text = content.text();
+                        if !apix_curl::looks_like_curl(text) && !apix_curl::looks_like_httpie(text)
+                        {
+                            return false;
+                        }
+                        effects::dispatch(s, Action::PasteCurl(text.to_string()), tx);
+                        true
+                    },
+                ),
         )
 }
 
 fn send_button(s: &State) -> El {
     let t = &s.theme;
-    let (id, content) = if s.is_sending() {
+    let sending = s.is_sending();
+    let id = if sending {
+        CommandId::Cancel
+    } else {
+        CommandId::Send
+    };
+    let enabled = commands::is_enabled(s, id);
+    let fg = if enabled { t.on_accent } else { t.text_muted };
+    let content = if sending {
         let elapsed = std::time::Duration::from_secs_f64(s.elapsed().unwrap_or(0.0));
-        let content = row()
-            .gap(space::SM)
+        row()
+            .gap(t.spacing.small)
             .center_y()
             .child(Spinner::new().size(14.0).color(t.on_accent).build(&s.kit))
             .child(
                 text(fmt::duration(elapsed))
                     .key("elapsed")
-                    .font(font::NUMERIC)
+                    .font(t.fonts.numeric)
                     .color(t.on_accent),
             )
-            .child(text("Cancel").font(font::UI_MEDIUM).color(t.on_accent));
-        (CommandId::Cancel, content)
+            .child(text("Cancel").font(t.fonts.ui_medium).color(t.on_accent))
     } else {
-        let content = row()
-            .gap(space::SM)
+        row()
+            .gap(t.spacing.small)
             .center_y()
-            .child(text("Send").font(font::UI_MEDIUM).color(t.on_accent))
-            .child(keycaps(t, CommandId::Send));
-        (CommandId::Send, content)
+            .child(text("Send").font(t.fonts.ui_medium).color(fg))
+            .child(keycaps(t, CommandId::Send))
     };
-    let enabled = commands::is_enabled(s, id);
-    let fill = if s.is_sending() { t.error } else { t.accent };
+    let fill = if sending { t.error } else { t.accent };
     row()
         .key("send")
         .role("button")
@@ -141,10 +159,10 @@ fn send_button(s: &State) -> El {
         })
         .h(36.0)
         .min_w(132.0)
-        .px(space::MD)
+        .px(t.spacing.medium)
         .center()
-        .radius(radius::MD)
-        .fill(if enabled { fill } else { fill.alpha(0.4) })
+        .radius(t.radii.medium)
+        .fill(if enabled { fill } else { t.surface_raised })
         .hover(fill.alpha(0.85))
         .focusable(true)
         .focus_ring(2.0, 1.0, t.focus_ring)

@@ -19,6 +19,7 @@ pub struct Parsed {
 pub enum ParseError {
     NotCurl,
     MissingUrl,
+    InvalidHttpieInput(String),
     UnterminatedQuote(char),
     MissingOptionValue(String),
 }
@@ -28,6 +29,7 @@ impl fmt::Display for ParseError {
         match self {
             ParseError::NotCurl => f.write_str("not a curl command"),
             ParseError::MissingUrl => f.write_str("the curl command has no URL"),
+            ParseError::InvalidHttpieInput(message) => f.write_str(message),
             ParseError::UnterminatedQuote(quote) => write!(f, "unterminated {quote} quote"),
             ParseError::MissingOptionValue(option) => write!(f, "option {option} needs a value"),
         }
@@ -55,6 +57,9 @@ fn is_curl_program(word: &str) -> bool {
 pub fn parse(input: &str) -> Result<Parsed, ParseError> {
     let tokens = tokenize(input)?;
     let (program, arguments) = tokens.split_first().ok_or(ParseError::NotCurl)?;
+    if crate::httpie::is_httpie_program(program) {
+        return crate::httpie::parse_httpie(arguments);
+    }
     if !is_curl_program(program) {
         return Err(ParseError::NotCurl);
     }

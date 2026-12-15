@@ -7,7 +7,7 @@ use crate::effects;
 use crate::fmt;
 use crate::history::Entry;
 use crate::state::{Action, State};
-use crate::theme::{font, radius, space};
+use crate::theme::layout;
 
 use super::dismiss;
 
@@ -26,14 +26,14 @@ pub fn strip(s: &State) -> El {
             .label(label)
             .size(24.0, 24.0)
             .center()
-            .radius(radius::SM)
+            .radius(t.radii.small)
             .hover(if enabled { t.hover } else { t.bg.alpha(0.0) })
             .focusable(enabled)
             .focus_ring(2.0, 0.0, t.focus_ring)
-            .child(text(glyph).font(font::UI_MEDIUM).color(if enabled {
+            .child(text(glyph).font(t.fonts.ui_medium).color(if enabled {
                 t.text_muted
             } else {
-                t.text_faint.alpha(0.4)
+                t.text_faint
             }))
             .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                 effects::dispatch(s, Action::Run(id), tx)
@@ -45,23 +45,23 @@ pub fn strip(s: &State) -> El {
         .label("Response history")
         .help("Response history (⌘[ and ⌘])")
         .h(24.0)
-        .px(space::SM)
-        .gap(space::SM)
+        .px(t.spacing.small)
+        .gap(t.spacing.small)
         .center_y()
-        .radius(radius::SM)
+        .radius(t.radii.small)
         .hover(t.hover)
         .focusable(true)
         .focus_ring(2.0, 0.0, t.focus_ring)
         .child(
             text(fmt::ago(now, entry.at))
                 .key("history-age")
-                .font(font::SMALL)
+                .font(t.fonts.small)
                 .color(t.text_muted),
         )
         .child(
             text(format!("{}/{}", at + 1, history.len()))
                 .key("history-position")
-                .font(font::NUMERIC)
+                .font(t.fonts.numeric)
                 .color(t.text_faint),
         )
         .on_press_tx(|s: &mut State, tx: &mut Tx| {
@@ -70,7 +70,7 @@ pub fn strip(s: &State) -> El {
         });
     row()
         .key("history")
-        .gap(space::XS)
+        .gap(t.spacing.x_small)
         .center_y()
         .child(step(
             "history-older",
@@ -89,7 +89,7 @@ pub fn strip(s: &State) -> El {
         ))
 }
 
-pub fn menu(s: &State) -> [El; 2] {
+pub fn menu(s: &State, max_height: f32) -> [El; 2] {
     let t = &s.theme;
     let now = (s.clock)();
     let current = s.history.viewing();
@@ -105,12 +105,22 @@ pub fn menu(s: &State) -> [El; 2] {
         .role("listbox")
         .label("Response history")
         .w(320.0)
-        .padding(space::SM)
-        .radius(radius::LG)
+        .padding(t.spacing.small)
+        .radius(t.radii.large)
         .fill(t.surface_raised)
         .border(1.0, t.border)
         .modal(true, dismiss)
-        .children(rows);
+        .child(
+            col()
+                .key("history-menu-list")
+                .w_full()
+                .min_h(0.0)
+                .max_h((max_height - 16.0).max(120.0))
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(rows),
+        );
     let scrim = el()
         .key("history-menu-scrim")
         .absolute(0.0, 0.0)
@@ -123,8 +133,8 @@ pub fn menu(s: &State) -> [El; 2] {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .pt(space::TITLEBAR + 74.0)
-        .pr(space::LG)
+        .pt(layout::TITLEBAR + 74.0)
+        .pr(t.spacing.large)
         .justify_end()
         .items_start()
         .child(panel);
@@ -141,10 +151,10 @@ fn entry_row(s: &State, at: usize, entry: &Entry, now: u64, current: bool) -> El
         .label(format!("{status}, {}", fmt::ago(now, entry.at)))
         .w_full()
         .h(32.0)
-        .px(space::SM)
-        .gap(space::MD)
+        .px(t.spacing.small)
+        .gap(t.spacing.medium)
         .center_y()
-        .radius(radius::SM)
+        .radius(t.radii.small)
         .fill(if current {
             t.selection
         } else {
@@ -153,19 +163,19 @@ fn entry_row(s: &State, at: usize, entry: &Entry, now: u64, current: bool) -> El
         .hover(t.hover)
         .child(
             text(status.to_string())
-                .font(font::PILL)
+                .font(t.fonts.pill)
                 .color(color)
                 .w(36.0),
         )
         .child(
             text(fmt::duration(entry.reply.response.timing.total))
-                .font(font::NUMERIC)
+                .font(t.fonts.numeric)
                 .color(t.text_muted)
                 .w(64.0),
         )
         .child(
             text(fmt::ago(now, entry.at))
-                .font(font::SMALL)
+                .font(t.fonts.small)
                 .color(t.text_faint)
                 .grow(1.0),
         )

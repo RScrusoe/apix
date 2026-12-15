@@ -405,6 +405,82 @@ mod tests {
     }
 
     #[test]
+    fn selecting_out_of_range_changes_nothing() {
+        let mut history = History::default();
+        history.push(entry(1, "{}"), 5);
+        history.select(0);
+        assert!(history.select(9).is_none());
+        assert_eq!(history.viewing(), Some(0));
+        history.clear_view();
+        assert_eq!(history.viewing(), None);
+        assert!(history.show_newest().is_some());
+        assert_eq!(history.viewing(), Some(0));
+    }
+
+    #[test]
+    fn can_step_at_the_ends_and_with_no_entries() {
+        let history = History::default();
+        assert!(!history.can_step(true));
+        assert!(!history.can_step(false));
+        let mut history = History::default();
+        history.push(entry(1, "{}"), 5);
+        assert!(!history.can_step(true), "only one entry");
+        assert!(!history.can_step(false), "newest is the newest");
+    }
+
+    #[test]
+    fn pushing_a_new_response_moves_the_view_back_to_it() {
+        let mut history = History::default();
+        history.push(entry(1, "{}"), 5);
+        history.push(entry(2, "{}"), 5);
+        history.step(true).unwrap();
+        assert_eq!(history.viewing(), Some(1));
+        history.push(entry(3, "{}"), 5);
+        assert_eq!(history.viewing(), Some(0));
+        assert_eq!(times(&history), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn response_metadata_round_trips_through_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        let mut history = History::default();
+        history.push(entry(1, "hello"), 5);
+        save(&file, &history).unwrap();
+        let loaded = load(&file);
+        let response = &loaded.entries()[0].reply.response;
+        assert_eq!(
+            response.headers,
+            history.entries()[0].reply.response.headers
+        );
+        assert_eq!(response.size, history.entries()[0].reply.response.size);
+        assert_eq!(
+            response.http_version,
+            history.entries()[0].reply.response.http_version
+        );
+    }
+
+    #[test]
+    fn trim_all_walks_nested_files_and_respects_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b.json");
+        let mut history = History::default();
+        for at in 1..=4 {
+            history.push(entry(at, "{}"), 4);
+        }
+        save(&nested, &history).unwrap();
+        trim_all(dir.path(), 2);
+        assert_eq!(times(&load(&nested)), vec![4, 3]);
+        trim_all(&dir.path().join("missing"), 2);
+    }
+
+    #[test]
+    fn removing_a_missing_file_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        remove(&dir.path().join("nope.json")).unwrap();
+    }
+
+    #[test]
     fn relocating_follows_a_rename_and_tolerates_nothing_to_move() {
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (

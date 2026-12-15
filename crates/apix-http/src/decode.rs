@@ -88,6 +88,7 @@ fn decode_stage(
     let truncated = output.len() as u64 > limit;
     if truncated {
         output.truncate(limit as usize);
+        output.shrink_to_fit();
     }
     let failure = match read_result {
         Err(error) if !truncated => Some(error.to_string()),
@@ -194,6 +195,11 @@ mod tests {
         let big = vec![b'a'; 100_000];
         let decoded = decode_body(&[ContentEncoding::Gzip], gzip(&big), 1_000, false).unwrap();
         assert_eq!(decoded.bytes.len(), 1_000);
+        assert_eq!(
+            decoded.bytes.capacity(),
+            decoded.bytes.len(),
+            "truncation gives the over-read memory back"
+        );
         assert!(decoded.truncated);
     }
 

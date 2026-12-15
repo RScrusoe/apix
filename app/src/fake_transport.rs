@@ -57,7 +57,7 @@ impl FakeTransport {
 }
 
 impl Transport for FakeTransport {
-    fn send(&self, request: Request, done: Done) -> Cancel {
+    fn send(&self, request: Request, _max_body_bytes: u64, done: Done) -> Cancel {
         let outcome = {
             let mut script = self.script.lock().unwrap();
             script.sent.push(request);

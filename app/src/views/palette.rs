@@ -5,17 +5,17 @@ use rune::{El, Key, KeyEvent, Tx, col, row, text, text_input};
 use crate::commands;
 use crate::effects;
 use crate::state::{Action, State};
-use crate::theme::{font, radius, space};
 
 use super::{dismiss, keycaps, overlay};
 
-pub fn view(s: &State) -> [El; 2] {
+pub fn view(s: &State, max_height: f32) -> [El; 2] {
     let t = &s.theme;
     let selected = s.palette.as_ref().map_or(0, |p| p.selected);
     let matches = s.palette_matches();
 
-    let input = text_input(&s.palette_query, font::UI)
+    let input = text_input(&s.palette_query, t.fonts.ui)
         .key("palette-input")
+        .label("Search commands")
         .single_line()
         .w_full()
         .placeholder("Type a command", t.text_faint)
@@ -42,10 +42,10 @@ pub fn view(s: &State) -> [El; 2] {
         vec![
             text("No matching commands")
                 .key("palette-empty")
-                .font(font::UI)
+                .font(t.fonts.ui)
                 .color(t.text_faint)
-                .px(space::MD)
-                .py(space::SM),
+                .px(t.spacing.medium)
+                .py(t.spacing.small),
         ]
     } else {
         matches
@@ -60,9 +60,9 @@ pub fn view(s: &State) -> [El; 2] {
                     .label(command.title)
                     .w_full()
                     .h(34.0)
-                    .px(space::MD)
+                    .px(t.spacing.medium)
                     .center_y()
-                    .radius(radius::MD)
+                    .radius(t.radii.medium)
                     .fill(if i == selected {
                         t.hover
                     } else {
@@ -71,7 +71,7 @@ pub fn view(s: &State) -> [El; 2] {
                     .hover(t.hover)
                     .child(
                         text(command.title)
-                            .font(font::UI)
+                            .font(t.fonts.ui)
                             .color(if enabled { t.text } else { t.text_faint })
                             .grow(1.0),
                     )
@@ -86,12 +86,21 @@ pub fn view(s: &State) -> [El; 2] {
         .role("dialog")
         .label("Command palette")
         .w(560.0)
-        .radius(radius::LG)
+        .radius(t.radii.large)
         .fill(t.surface_raised)
         .border(1.0, t.border)
         .modal(true, dismiss)
-        .child(col().px(space::MD).py(space::MD).child(input))
+        .child(col().px(t.spacing.medium).py(t.spacing.medium).child(input))
         .child(super::hairline(t))
-        .child(col().key("palette-list").padding(space::SM).children(rows));
-    overlay(t, "palette", panel)
+        .child(
+            col()
+                .key("palette-list")
+                .padding(t.spacing.small)
+                .max_h((max_height - 64.0).max(120.0))
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(rows),
+        );
+    overlay(t, "palette", panel, max_height)
 }

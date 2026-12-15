@@ -3,17 +3,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apix_core::{Method, Request, Response, Size, Timing};
+use apix_core::{Body, KeyValue, Method, Request, Response, Size, Timing};
 use apix_format::{Document, Kind};
 use apix_http::SendError;
-use rune::TextEdit;
+use rune::{PointerPress, TextEdit};
 use rune_kit::PaneState;
 
+use crate::environment::{Environment, EnvironmentSet, Variable, VariableEdit};
 use crate::history::Entry;
 use crate::prefs::DEFAULT_SIDEBAR_WIDTH;
+use crate::request_editor::{self, Tab as RequestTab};
 use crate::sidebar::OpenRequest;
 use crate::state::{Outcome, State};
 use crate::transport::Reply;
+use crate::trash::TrashEntry;
 use crate::workspace::{self, Kind as NodeKind, Node};
 
 pub const SAMPLE_URL: &str = "https://api.example.com/v1/users?limit=2";
@@ -57,6 +60,10 @@ pub fn reply_with_body(body: &str) -> Reply {
                 "x-request-id".into(),
                 "7f3a9c1e-52b4-4e0a-9d61-0c2e8b7a41f5".into(),
             ),
+            (
+                "access-control-allow-credentials-and-cross-origin-policy".into(),
+                "true".into(),
+            ),
         ],
         body: Vec::new(),
         body_truncated: false,
@@ -97,11 +104,102 @@ pub fn success(s: &mut State) {
     s.outcome = Some(Outcome::Done(Box::new(sample_reply())));
 }
 
+pub fn response_cookies(s: &mut State) {
+    success(s);
+    if let Some(Outcome::Done(reply)) = &mut s.outcome {
+        reply.response.headers.extend([
+            (
+                "set-cookie".into(),
+                "session=abc123; Path=/; HttpOnly; SameSite=Lax".into(),
+            ),
+            (
+                "set-cookie".into(),
+                "theme=dark; Path=/; Secure; Max-Age=86400".into(),
+            ),
+        ]);
+    }
+    s.tab = crate::state::Tab::Cookies;
+}
+
+pub fn response_find(s: &mut State) {
+    success(s);
+    let Some(Outcome::Done(reply)) = &s.outcome else {
+        return;
+    };
+    s.find.open = true;
+    s.find.query = TextEdit::new("Ada");
+    s.find.results_query = Some("Ada".into());
+    s.find.hits = Arc::new(reply.lines.find("Ada", true));
+    s.find.selected = 0;
+}
+
 pub fn error(s: &mut State) {
     s.sidebar.pane = PaneState::new(DEFAULT_SIDEBAR_WIDTH).collapsed();
     s.url = TextEdit::new("https://api.exmple.com/v1/users");
     s.next_request_id = 1;
     s.outcome = Some(Outcome::Failed(SendError::Dns("api.exmple.com".into())));
+}
+
+pub fn request_headers(s: &mut State) {
+    empty(s);
+    s.url = TextEdit::new(SAMPLE_URL);
+    s.request_tab = RequestTab::Headers;
+    s.draft = request_editor::Draft::from_request(&Request {
+        headers: vec![
+            KeyValue::new("Accept", "application/json"),
+            KeyValue::new("Content-Type", "application/json"),
+            KeyValue::new("X-Api-Key", "demo-key"),
+        ],
+        ..Request::default()
+    });
+}
+
+pub fn request_body(s: &mut State) {
+    empty(s);
+    s.url = TextEdit::new("https://api.example.com/v1/users");
+    s.method = Method::Post;
+    s.request_tab = RequestTab::Body;
+    s.draft = request_editor::Draft::from_request(&Request {
+        method: Method::Post,
+        body: Body::Raw {
+            text: "{\n  \"name\": \"Ada\",\n  \"plan\": \"pro\"\n}".into(),
+            content_type: "application/json".into(),
+        },
+        ..Request::default()
+    });
+}
+
+pub fn graphql_body(s: &mut State) {
+    empty(s);
+    s.url = TextEdit::new("https://api.example.com/graphql");
+    s.method = Method::Post;
+    s.request_tab = RequestTab::Body;
+    s.draft = request_editor::Draft::from_request(&Request {
+        method: Method::Post,
+        body: Body::Raw {
+            text: r#"{"query":"query User($id: ID!) { user(id: $id) { name email } }","variables":{"id":"1042"}}"#.into(),
+            content_type: "application/json".into(),
+        },
+        ..Request::default()
+    });
+}
+
+pub fn request_params(s: &mut State) {
+    empty(s);
+    let request = Request {
+        url: "https://api.example.com/users/{user_id}?limit=20&cursor=next%2fpage#results".into(),
+        ..Request::default()
+    };
+    s.url = TextEdit::new(&request.url);
+    s.request_tab = RequestTab::Params;
+    s.draft = request_editor::Draft::from_request(&request);
+    s.draft.path_params[0].value = TextEdit::new("1042");
+}
+
+pub fn method_menu(s: &mut State) {
+    success(s);
+    s.method_menu = true;
+    s.method_menu_active = 1;
 }
 
 const SCENE_NOW: u64 = 1_800_000_000;
@@ -241,6 +339,11 @@ fn sample_history(s: &mut State) {
 pub fn sidebar(s: &mut State) {
     open_sample_request(s);
     sample_history(s);
+    crate::sidebar::open_context_menu(
+        s,
+        "Scratch/users/list-users.toml",
+        PointerPress { x: 150.0, y: 132.0 },
+    );
 }
 
 pub fn sidebar_collapsed(s: &mut State) {
@@ -264,17 +367,112 @@ pub fn sidebar_empty(s: &mut State) {
 
 pub fn history_menu(s: &mut State) {
     sidebar(s);
+    crate::sidebar::close_context_menu(s);
     s.history_menu = true;
 }
 
 pub fn preferences(s: &mut State) {
     sidebar(s);
+    crate::sidebar::close_context_menu(s);
     s.kept_edit = TextEdit::new(s.prefs.responses_kept.to_string());
     s.preferences = true;
 }
 
 pub fn confirm_delete(s: &mut State) {
     sidebar(s);
+    crate::sidebar::close_context_menu(s);
     s.sidebar.tree.select("Scratch/users/delete-user.toml");
-    s.sidebar.confirm_delete = Some("Scratch/users/delete-user.toml".into());
+    s.sidebar.confirm_delete = vec!["Scratch/users/delete-user.toml".into()];
+}
+
+pub fn request_history(s: &mut State) {
+    sidebar(s);
+    crate::sidebar::close_context_menu(s);
+    let mut history = crate::request_history::RequestHistory::default();
+    for (age, status, body) in [
+        (30, 200, SAMPLE_BODY),
+        (300, 404, "{\"error\": \"no such user\"}"),
+    ] {
+        history.push(
+            crate::request_history::Entry::new(
+                SCENE_NOW - age,
+                Request {
+                    name: "List users".into(),
+                    method: Method::Get,
+                    url: SAMPLE_URL.into(),
+                    ..Request::default()
+                },
+                status,
+                vec![("content-type".into(), "application/json".into())],
+                body.to_string(),
+                120,
+            ),
+            25,
+        );
+    }
+    s.request_history = history;
+    s.request_history_loaded = true;
+    s.request_history_open = true;
+}
+
+pub fn trash(s: &mut State) {
+    sidebar(s);
+    crate::sidebar::close_context_menu(s);
+    s.trash_entries = vec![
+        TrashEntry {
+            id: "1800000000-0".into(),
+            collection: "Scratch".into(),
+            rel: "users/delete-user.toml".into(),
+            name: "Delete user".into(),
+            is_request: true,
+            deleted_at: SCENE_NOW - 3_600,
+        },
+        TrashEntry {
+            id: "1799900000-0".into(),
+            collection: "Scratch".into(),
+            rel: "old-folder".into(),
+            name: "Old folder".into(),
+            is_request: false,
+            deleted_at: SCENE_NOW - 3 * 86_400,
+        },
+    ];
+    s.trash_open = true;
+}
+
+pub fn palette(s: &mut State) {
+    success(s);
+    s.palette = Some(crate::state::Palette { selected: 0 });
+    s.palette_query = TextEdit::new("send");
+}
+
+pub fn cheat_sheet(s: &mut State) {
+    success(s);
+    s.cheat_sheet = true;
+}
+
+pub fn environments(s: &mut State) {
+    sidebar(s);
+    crate::sidebar::close_context_menu(s);
+    s.environments = EnvironmentSet {
+        active: Some("Local".into()),
+        environments: vec![Environment {
+            name: "Local".into(),
+            variables: vec![
+                Variable {
+                    name: "baseUrl".into(),
+                    value: "https://api.example.test".into(),
+                },
+                Variable {
+                    name: "token".into(),
+                    value: "secret".into(),
+                },
+            ],
+        }],
+    };
+    s.environment_rows = s.environments.environments[0]
+        .variables
+        .iter()
+        .map(VariableEdit::from_variable)
+        .collect();
+    s.environment_editor = true;
 }

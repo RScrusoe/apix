@@ -6,11 +6,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use apix_core::Request;
-use rune::TextEdit;
+use rune::{PointerPress, TextEdit};
 use rune_kit::{PaneState, TreeModel};
 
+use crate::environment::EnvironmentSet;
 use crate::history;
 use crate::prefs::DEFAULT_SIDEBAR_WIDTH;
+use crate::request_editor;
 use crate::state::{Effect, Outcome, State};
 use crate::workspace::{self, Kind, Node, node_id};
 
@@ -21,13 +23,26 @@ const NEW_FOLDER_NAME: &str = "New folder";
 pub struct Sidebar {
     pub pane: PaneState,
     pub tree: TreeModel<Node>,
+    /// A workspace read requested by an edit but not run yet: a burst of edits reads the disk
+    /// once, and the first requested selection wins so the row a burst opened stays selected.
+    pending_reload: Option<Option<String>>,
     pub loaded: bool,
     /// Set once a frame has been drawn; the tree loads on the next one.
     pub armed: bool,
     /// Id of the row being renamed in place.
     pub rename: Option<String>,
     pub rename_edit: TextEdit,
-    pub confirm_delete: Option<String>,
+    /// Rows waiting for the delete confirmation.
+    pub confirm_delete: Vec<String>,
+    /// Rows marked with Shift+arrows; empty means only the cursor row is selected.
+    pub marked: Vec<String>,
+    pub clipboard: Option<Clipboard>,
+    pub context_target: Option<String>,
+    pub context_point: Option<PointerPress>,
+    pub drag_source: Option<String>,
+    pub drag_target: Option<String>,
+    /// The pointer during a drag, in window points, so the dragged row can follow it.
+    pub drag_point: Option<[f32; 2]>,
     /// The sidebar took keyboard focus by chord, which rune cannot hand to a tree directly:
     /// window-level arrows drive the tree while nothing else holds focus.
     pub keys: bool,
@@ -38,17 +53,61 @@ impl Sidebar {
         Self {
             pane: PaneState::new(DEFAULT_SIDEBAR_WIDTH).with_width(width),
             tree: workspace::new_tree(),
+            pending_reload: None,
             loaded: false,
             armed: false,
             rename: None,
             rename_edit: TextEdit::new(""),
-            confirm_delete: None,
+            confirm_delete: Vec::new(),
+            marked: Vec::new(),
+            clipboard: None,
+            context_target: None,
+            context_point: None,
+            drag_source: None,
+            drag_target: None,
+            drag_point: None,
             keys: false,
         }
     }
 
     pub fn cursor(&self) -> Option<&Node> {
         self.tree.cursor().and_then(|id| self.tree.get(id))
+    }
+
+    /// Marked rows when there are any, else the cursor row.
+    pub fn selection(&self) -> Vec<String> {
+        if !self.marked.is_empty() {
+            return self.marked.clone();
+        }
+        self.tree
+            .cursor()
+            .map(|id| vec![id.to_string()])
+            .unwrap_or_default()
+    }
+
+    /// Queues a read; the first selection wins so a burst keeps the row it opened first.
+    fn request_reload(&mut self, select: Option<&str>) {
+        if self.pending_reload.is_none() {
+            self.pending_reload = Some(select.map(str::to_string));
+        }
+    }
+
+    fn take_reload(&mut self) -> Option<Option<String>> {
+        self.pending_reload.take()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Clipboard {
+    Copy(Vec<String>),
+    Cut(Vec<String>),
+}
+
+impl Clipboard {
+    pub fn ids(&self) -> &[String] {
+        match self {
+            Self::Copy(ids) | Self::Cut(ids) => ids,
+        }
     }
 }
 
@@ -73,6 +132,7 @@ pub struct PendingSave {
 
 pub fn load_workspace(s: &mut State) {
     let Some(paths) = &s.paths else { return };
+    crate::trash::purge(paths, (s.clock)());
     match workspace::load(paths.workspace()) {
         Ok(tree) => {
             s.sidebar.tree = tree;
@@ -132,6 +192,17 @@ fn open_request(s: &mut State, node: &Node, request: &Request) -> Vec<Effect> {
     }
     s.method = request.method.clone();
     s.url = TextEdit::new(&request.url);
+    s.draft = request_editor::Draft::from_request(request);
+    let env_path = s
+        .paths
+        .as_ref()
+        .map(|paths| paths.environments_file(&node.collection));
+    s.environments = env_path
+        .as_ref()
+        .and_then(|path| EnvironmentSet::load(path).ok())
+        .unwrap_or_default();
+    s.environment_path = env_path;
+    s.environment_rows.clear();
     s.open = Some(OpenRequest {
         collection: node.collection.clone(),
         rel: node.rel.clone(),
@@ -225,17 +296,38 @@ pub fn cancel_rename(s: &mut State) {
 }
 
 pub fn commit_rename(s: &mut State) {
-    let Some(id) = s.sidebar.rename.take() else {
+    let Some(id) = s.sidebar.rename.clone() else {
         return;
     };
-    s.sidebar.rename_edit.focused = false;
     let new_name = s.sidebar.rename_edit.text.trim().to_string();
     let (Some(node), Some(paths)) = (s.sidebar.tree.get(&id).cloned(), s.paths.clone()) else {
         return;
     };
-    if new_name.is_empty() || new_name == node.name {
+    if new_name.is_empty() {
+        s.notice = Some("A name is required".into());
         return;
     }
+    if new_name == node.name {
+        cancel_rename(s);
+        return;
+    }
+    let parent = match node.rel.rsplit_once('/') {
+        Some((parent, _)) => node_id(&node.collection, parent),
+        None => node.collection.clone(),
+    };
+    let taken = s.sidebar.tree.children(Some(&parent)).any(|sibling_id| {
+        sibling_id != id
+            && s.sidebar
+                .tree
+                .get(sibling_id)
+                .is_some_and(|sibling| sibling.name.eq_ignore_ascii_case(&new_name))
+    });
+    if taken {
+        s.notice = Some(format!("A \"{new_name}\" already exists here"));
+        return;
+    }
+    s.sidebar.rename = None;
+    s.sidebar.rename_edit.focused = false;
     flush_autosave(s);
     let dir = paths.collection_dir(&node.collection);
     match apix_store::rename(&dir, Path::new(&node.rel), &new_name) {
@@ -279,50 +371,394 @@ fn follow_open_request(s: &mut State, node: &Node, new_rel: &str, new_name: &str
 }
 
 pub fn begin_delete(s: &mut State) {
-    match s.sidebar.cursor() {
-        Some(node) if node.kind != Kind::Collection => {
-            s.sidebar.confirm_delete = Some(node.id());
+    let deletable: Vec<String> = s
+        .sidebar
+        .selection()
+        .into_iter()
+        .filter(|id| {
+            s.sidebar
+                .tree
+                .get(id)
+                .is_some_and(|node| node.kind != Kind::Collection)
+        })
+        .collect();
+    if deletable.is_empty() {
+        if s.sidebar.cursor().is_some() {
+            s.notice = Some("Collections cannot be deleted yet".into());
         }
-        Some(_) => s.notice = Some("Collections cannot be deleted yet".into()),
-        None => {}
+        return;
     }
+    s.sidebar.confirm_delete = deletable;
 }
 
-pub fn confirm_delete(s: &mut State) {
-    let Some(id) = s.sidebar.confirm_delete.take() else {
+pub fn open_context_menu(s: &mut State, id: &str, point: PointerPress) {
+    let Some(node) = s.sidebar.tree.get(id) else {
         return;
     };
-    let (Some(node), Some(paths)) = (s.sidebar.tree.get(&id).cloned(), s.paths.clone()) else {
+    if node.kind == Kind::Collection {
+        return;
+    }
+    s.sidebar.tree.select(id);
+    if !s.sidebar.marked.iter().any(|marked| marked == id) {
+        s.sidebar.marked.clear();
+        s.sidebar.marked.push(id.to_string());
+    }
+    s.sidebar.context_target = Some(id.to_string());
+    s.sidebar.context_point = Some(point);
+}
+
+pub fn close_context_menu(s: &mut State) {
+    s.sidebar.context_target = None;
+    s.sidebar.context_point = None;
+}
+
+pub fn duplicate_context_item(s: &mut State) {
+    let ids = s.sidebar.selection();
+    s.sidebar.context_point = None;
+    let Some(paths) = s.paths.clone() else {
         return;
     };
     flush_autosave(s);
-    let dir = paths.collection_dir(&node.collection);
-    if let Err(error) = apix_store::delete(&dir, Path::new(&node.rel)) {
-        s.notice = Some(format!("Could not delete: {error}"));
+    let mut first_new: Option<String> = None;
+    let mut first_request: Option<String> = None;
+    for id in ids {
+        let Some(node) = s.sidebar.tree.get(&id).cloned() else {
+            continue;
+        };
+        if node.kind == Kind::Collection {
+            continue;
+        }
+        let dir = paths.collection_dir(&node.collection);
+        let result = if node.is_request() {
+            apix_store::duplicate_request(&dir, Path::new(&node.rel))
+        } else {
+            apix_store::duplicate_folder(&dir, Path::new(&node.rel))
+        };
+        match result {
+            Ok(rel) => {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                let duplicate_id = node_id(&node.collection, &rel);
+                if node.is_request() {
+                    first_request.get_or_insert_with(|| duplicate_id.clone());
+                }
+                first_new.get_or_insert(duplicate_id);
+                request_reload(s, first_new.as_deref());
+            }
+            Err(error) => s.notice = Some(format!("Could not duplicate: {error}")),
+        }
+    }
+    s.sidebar.marked.clear();
+    flush_reload(s);
+    if let Some(request) = first_request {
+        open_node(s, &request);
+    }
+}
+
+pub fn rename_context_request(s: &mut State) {
+    let Some(id) = s.sidebar.context_target.take() else {
+        return;
+    };
+    s.sidebar.context_point = None;
+    if s.sidebar.tree.contains(&id) {
+        s.sidebar.tree.select(&id);
+        begin_rename(s);
+    }
+}
+
+pub fn delete_context_request(s: &mut State) {
+    let Some(id) = s.sidebar.context_target.take() else {
+        return;
+    };
+    s.sidebar.context_point = None;
+    if s.sidebar.tree.contains(&id) {
+        s.sidebar.tree.select(&id);
+        begin_delete(s);
+    }
+}
+
+/// Marks the cursor row, keeping the row it moved away from when the marks were empty.
+pub fn extend_selection(s: &mut State, from: Option<String>) {
+    if s.sidebar.marked.is_empty()
+        && let Some(from) = from
+    {
+        s.sidebar.marked.push(from);
+    }
+    if let Some(now) = s.sidebar.tree.cursor().map(str::to_string)
+        && !s.sidebar.marked.contains(&now)
+    {
+        s.sidebar.marked.push(now);
+    }
+}
+
+pub fn copy_selection(s: &mut State, cut: bool) {
+    let ids = s.sidebar.selection();
+    if ids.is_empty() {
         return;
     }
-    let history_path = if node.is_request() {
-        paths.history_file(&node.collection, &node.rel)
+    s.sidebar.clipboard = Some(if cut {
+        Clipboard::Cut(ids)
     } else {
-        paths.history_dir(&node.collection, &node.rel)
-    };
-    let _ = if node.is_request() {
-        history::remove(&history_path)
-    } else {
-        std::fs::remove_dir_all(&history_path)
-    };
-    let row = s.sidebar.tree.visible_row(&id).unwrap_or(0);
-    let was_open = s.open.as_ref().is_some_and(|open| {
-        open.collection == node.collection
-            && (open.rel == node.rel || open.rel.starts_with(&format!("{}/", node.rel)))
+        Clipboard::Copy(ids)
     });
-    if was_open {
-        s.open = None;
-        s.autosave = None;
+}
+
+pub fn paste_selection(s: &mut State) {
+    let Some(clipboard) = s.sidebar.clipboard.clone() else {
+        s.notice = Some("Nothing to paste".into());
+        return;
+    };
+    let target_id = s
+        .sidebar
+        .context_target
+        .clone()
+        .or_else(|| s.sidebar.tree.cursor().map(str::to_string));
+    let (Some(target), Some(paths)) = (
+        target_id.and_then(|id| s.sidebar.tree.get(&id).cloned()),
+        s.paths.clone(),
+    ) else {
+        return;
+    };
+    s.sidebar.context_point = None;
+    let destination = target.container_rel();
+    flush_autosave(s);
+    let mut pasted = 0;
+    let mut first_new: Option<String> = None;
+    for id in clipboard.ids() {
+        let Some(node) = s.sidebar.tree.get(id).cloned() else {
+            continue;
+        };
+        if node.collection != target.collection || node.kind == Kind::Collection {
+            continue;
+        }
+        let dir = paths.collection_dir(&node.collection);
+        let source = Path::new(&node.rel);
+        let result = match &clipboard {
+            Clipboard::Cut(_) => apix_store::move_item(&dir, source, Path::new(&destination)),
+            Clipboard::Copy(_) => {
+                let duplicate = if node.is_request() {
+                    apix_store::duplicate_request(&dir, source)
+                } else {
+                    apix_store::duplicate_folder(&dir, source)
+                };
+                duplicate.and_then(|copy| {
+                    if copy.parent() == Some(Path::new(&destination)) {
+                        Ok(copy)
+                    } else {
+                        apix_store::move_item(&dir, &copy, Path::new(&destination))
+                    }
+                })
+            }
+        };
+        match result {
+            Ok(new_rel) => {
+                let new_rel = new_rel.to_string_lossy().replace('\\', "/");
+                if matches!(clipboard, Clipboard::Cut(_)) {
+                    relocate_history(s, &node, &new_rel);
+                    follow_open_request(s, &node, &new_rel, &node.name);
+                }
+                first_new.get_or_insert_with(|| node_id(&node.collection, &new_rel));
+                request_reload(s, first_new.as_deref());
+                pasted += 1;
+            }
+            Err(error) => s.notice = Some(format!("Could not paste: {error}")),
+        }
     }
-    reload_tree(s, None);
+    if matches!(clipboard, Clipboard::Cut(_)) && pasted > 0 {
+        s.sidebar.clipboard = None;
+    }
+    if pasted > 0 {
+        s.sidebar.marked.clear();
+        flush_reload(s);
+    }
+}
+
+pub fn collapse_all(s: &mut State) {
+    for id in all_ids(&s.sidebar.tree) {
+        s.sidebar.tree.set_expanded(&id, false);
+    }
+}
+
+/// Collapses the cursor's entry and everything under it.
+pub fn collapse_children(s: &mut State) {
+    let Some(id) = s.sidebar.tree.cursor().map(str::to_string) else {
+        return;
+    };
+    let mut stack: Vec<String> = s
+        .sidebar
+        .tree
+        .children(Some(&id))
+        .map(str::to_string)
+        .collect();
+    s.sidebar.tree.set_expanded(&id, false);
+    while let Some(descendant) = stack.pop() {
+        s.sidebar.tree.set_expanded(&descendant, false);
+        stack.extend(
+            s.sidebar
+                .tree
+                .children(Some(&descendant))
+                .map(str::to_string),
+        );
+    }
+}
+
+pub fn request_drag_start(s: &mut State, id: &str) {
+    if s.sidebar.tree.get(id).is_some_and(Node::is_request) {
+        s.sidebar.drag_source = Some(id.to_string());
+        s.sidebar.drag_target = Some(id.to_string());
+    }
+}
+
+pub fn request_drag_point(s: &mut State, point: [f32; 2]) {
+    s.sidebar.drag_point = Some(point);
+}
+
+pub fn request_drag_target(s: &mut State, target: Option<&str>) {
+    s.sidebar.drag_target = target.map(str::to_string);
+}
+
+pub fn request_drag_end(s: &mut State, cancelled: bool) {
+    let source_id = s.sidebar.drag_source.take();
+    let target_id = s.sidebar.drag_target.take();
+    s.sidebar.drag_point = None;
+    if !cancelled && let (Some(source), Some(target)) = (source_id, target_id) {
+        drop_request(s, &source, &target);
+    }
+}
+
+fn drop_request(s: &mut State, source_id: &str, target_id: &str) {
+    let (Some(source), Some(target), Some(paths)) = (
+        s.sidebar.tree.get(source_id).cloned(),
+        s.sidebar.tree.get(target_id).cloned(),
+        s.paths.clone(),
+    ) else {
+        return;
+    };
+    if !source.is_request() || source_id == target_id || source.collection != target.collection {
+        return;
+    }
+
+    let source_parent = source.container_rel();
+    let target_is_request = target.is_request();
+    let destination = target.container_rel();
+    flush_autosave(s);
+    let dir = paths.collection_dir(&source.collection);
+    let moved = match apix_store::move_item(&dir, Path::new(&source.rel), Path::new(&destination)) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(error) => {
+            s.notice = Some(format!("Could not move request: {error}"));
+            return;
+        }
+    };
+    if source_parent != destination {
+        relocate_history(s, &source, &moved);
+        follow_open_request(s, &source, &moved, &source.name);
+    }
+
+    if target_is_request {
+        let parent_id = node_id(&target.collection, &destination);
+        let mut order: Vec<String> = s
+            .sidebar
+            .tree
+            .children(Some(&parent_id))
+            .filter_map(|id| s.sidebar.tree.get(id))
+            .filter(|node| node.id() != source_id)
+            .map(item_slug)
+            .collect();
+        let new_slug = Path::new(&moved)
+            .file_stem()
+            .map(|slug| slug.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let target_slug = item_slug(&target);
+        let at = order
+            .iter()
+            .position(|slug| slug == &target_slug)
+            .unwrap_or(order.len());
+        order.insert(at, new_slug);
+        if let Err(error) = apix_store::reorder(&dir, Path::new(&destination), order) {
+            s.notice = Some(format!("Could not reorder requests: {error}"));
+            return;
+        }
+    }
+
+    let moved_id = node_id(&source.collection, &moved);
+    reload_tree(s, Some(&moved_id));
+    if s.open.as_ref().is_some_and(|open| open.id() == moved_id) {
+        s.sidebar.tree.select(&moved_id);
+    }
+}
+
+fn item_slug(node: &Node) -> String {
+    let rel = Path::new(&node.rel);
+    if node.is_request() {
+        rel.file_stem()
+    } else {
+        rel.file_name()
+    }
+    .map(|slug| slug.to_string_lossy().into_owned())
+    .unwrap_or_default()
+}
+
+pub fn confirm_delete(s: &mut State) {
+    let ids = std::mem::take(&mut s.sidebar.confirm_delete);
+    if ids.is_empty() {
+        return;
+    }
+    let Some(paths) = s.paths.clone() else {
+        return;
+    };
+    flush_autosave(s);
+    let now = (s.clock)();
+    let first_row = ids
+        .first()
+        .and_then(|id| s.sidebar.tree.visible_row(id))
+        .unwrap_or(0);
+    let mut deleted = 0;
+    for id in &ids {
+        let Some(node) = s.sidebar.tree.get(id).cloned() else {
+            continue;
+        };
+        match crate::trash::trash(
+            &paths,
+            &node.collection,
+            &node.rel,
+            &node.name,
+            node.is_request(),
+            now,
+        ) {
+            Ok(()) => {
+                deleted += 1;
+                request_reload(s, None);
+            }
+            Err(error) => {
+                s.notice = Some(format!("Could not move {} to Trash: {error}", node.name));
+                continue;
+            }
+        }
+        let was_open = s.open.as_ref().is_some_and(|open| {
+            open.collection == node.collection
+                && (open.rel == node.rel || open.rel.starts_with(&format!("{}/", node.rel)))
+        });
+        if was_open {
+            s.open = None;
+            s.autosave = None;
+        }
+    }
+    if deleted == 0 {
+        return;
+    }
+    s.sidebar.marked.clear();
+    s.notice = Some(if deleted == 1 {
+        "Moved to Trash · kept 14 days".into()
+    } else {
+        format!("{deleted} items moved to Trash · kept 14 days")
+    });
+    flush_reload(s);
     let last = s.sidebar.tree.visible_len().saturating_sub(1);
-    let neighbor = s.sidebar.tree.visible_id(row.min(last)).map(str::to_string);
+    let neighbor = s
+        .sidebar
+        .tree
+        .visible_id(first_row.min(last))
+        .map(str::to_string);
     if let Some(id) = neighbor {
         s.sidebar.tree.select(&id);
     }
@@ -338,9 +774,28 @@ fn all_ids(tree: &TreeModel<Node>) -> Vec<String> {
     found
 }
 
-/// Re-reads the workspace after a structural edit, keeping every folder as open or closed as
-/// it was.
-fn reload_tree(s: &mut State, select: Option<&str>) {
+/// Queues a workspace read after a structural edit. A burst of edits before the flush reads
+/// the disk once, and the first requested selection wins.
+pub(crate) fn request_reload(s: &mut State, select: Option<&str>) {
+    s.sidebar.request_reload(select);
+}
+
+/// Runs the read a burst of edits requested, if any, keeping every folder as open or closed
+/// as it was.
+pub(crate) fn flush_reload(s: &mut State) {
+    let Some(select) = s.sidebar.take_reload() else {
+        return;
+    };
+    reload_now(s, select.as_deref());
+}
+
+/// One edit, one read.
+pub(crate) fn reload_tree(s: &mut State, select: Option<&str>) {
+    request_reload(s, select);
+    flush_reload(s);
+}
+
+fn reload_now(s: &mut State, select: Option<&str>) {
     let Some(paths) = &s.paths else { return };
     let previous: Vec<(String, bool)> = all_ids(&s.sidebar.tree)
         .into_iter()
@@ -368,10 +823,8 @@ fn reload_tree(s: &mut State, select: Option<&str>) {
 
 /// What the editor holds, as the request it would save.
 pub fn editor_request(s: &State) -> Option<Request> {
-    s.open.as_ref().map(|open| Request {
-        method: s.method.clone(),
-        url: s.url.text.clone(),
-        ..open.saved.clone()
+    s.open.as_ref().map(|open| {
+        request_editor::request_with_draft(&open.saved, &s.draft, &s.method, &s.url.text)
     })
 }
 
@@ -511,6 +964,46 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_of_reload_requests_reads_the_workspace_once() {
+        let (dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        request_reload(&mut s, Some("Scratch/ping.toml"));
+        std::fs::remove_file(dir.path().join("collections/Scratch/users/list.toml")).unwrap();
+        request_reload(&mut s, None);
+        assert!(
+            s.sidebar.tree.contains("Scratch/users/list.toml"),
+            "nothing is read before the flush"
+        );
+
+        flush_reload(&mut s);
+
+        assert!(!s.sidebar.tree.contains("Scratch/users/list.toml"));
+        assert!(s.sidebar.tree.is_expanded("Scratch"), "expands survive");
+        assert_eq!(
+            cursor_id(&s),
+            "Scratch/ping.toml",
+            "the first selection wins"
+        );
+        assert!(s.sidebar.pending_reload.is_none());
+    }
+
+    #[test]
+    fn flushing_without_a_request_leaves_the_tree_alone() {
+        let (_dir, mut s) = loaded();
+        let rows = visible(&s);
+        flush_reload(&mut s);
+        assert_eq!(visible(&s), rows);
+    }
+
+    #[test]
+    fn one_edit_still_reads_immediately() {
+        let (_dir, mut s) = loaded();
+        reload_tree(&mut s, Some("Scratch/users"));
+        assert_eq!(cursor_id(&s), "Scratch/users");
+        assert!(s.sidebar.pending_reload.is_none());
+    }
+
+    #[test]
     fn the_tree_moves_expands_and_collapses_by_key() {
         let (_dir, mut s) = loaded();
         focus(&mut s);
@@ -569,6 +1062,81 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_folder_inside_a_selected_folder_builds_a_nested_tree() {
+        let (dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.select("Scratch/users");
+        new_folder(&mut s);
+        let created = s.sidebar.rename.clone().unwrap();
+        assert_eq!(created, "Scratch/users/new-folder");
+        assert!(
+            dir.path()
+                .join("collections/Scratch/users/new-folder")
+                .is_dir()
+        );
+        assert!(s.sidebar.tree.is_expanded("Scratch/users"));
+        assert!(s.sidebar.tree.contains(&created));
+    }
+
+    #[test]
+    fn context_duplicate_creates_and_opens_a_copy_of_the_selected_request() {
+        let (dir, mut s) = loaded();
+        open_context_menu(
+            &mut s,
+            "Scratch/ping.toml",
+            PointerPress { x: 20.0, y: 30.0 },
+        );
+        duplicate_context_item(&mut s);
+        let duplicate = "Scratch/ping-copy.toml";
+        assert!(
+            dir.path()
+                .join("collections/Scratch/ping-copy.toml")
+                .exists()
+        );
+        assert_eq!(s.open.as_ref().unwrap().id(), duplicate);
+        assert_eq!(s.sidebar.tree.get(duplicate).unwrap().name, "ping copy");
+    }
+
+    #[test]
+    fn dragging_a_request_over_a_folder_moves_it_and_preserves_nested_navigation() {
+        let (dir, mut s) = loaded();
+        request_drag_start(&mut s, "Scratch/ping.toml");
+        request_drag_target(&mut s, Some("Scratch/users"));
+        request_drag_end(&mut s, false);
+        assert!(!dir.path().join("collections/Scratch/ping.toml").exists());
+        assert!(
+            dir.path()
+                .join("collections/Scratch/users/ping.toml")
+                .exists()
+        );
+        assert!(s.sidebar.tree.contains("Scratch/users/ping.toml"));
+    }
+
+    #[test]
+    fn dragging_a_request_onto_a_sibling_reorders_the_explicit_folder_order() {
+        let (dir, mut s) = loaded();
+        let root = Paths::under(dir.path()).collection_dir("Scratch");
+        apix_store::create_request(
+            &root,
+            Path::new(""),
+            &draft("zulu", Method::Get, "https://z.test"),
+        )
+        .unwrap();
+        load_workspace(&mut s);
+        request_drag_start(&mut s, "Scratch/zulu.toml");
+        request_drag_target(&mut s, Some("Scratch/ping.toml"));
+        request_drag_end(&mut s, false);
+        let loaded = apix_store::load_collection(&root).unwrap();
+        let ordered: Vec<_> = loaded
+            .paths
+            .iter()
+            .map(|path| path.rel_path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(ordered.first().map(String::as_str), Some("zulu.toml"));
+        assert!(s.sidebar.tree.contains("Scratch/zulu.toml"));
+    }
+
+    #[test]
     fn renaming_moves_the_file_and_the_history_and_the_open_request_follows() {
         let (dir, mut s) = loaded();
         let paths = Paths::under(dir.path());
@@ -612,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_or_blank_rename_touches_nothing() {
+    fn an_unchanged_rename_closes_and_a_blank_one_is_refused() {
         let (dir, mut s) = loaded();
         s.sidebar.tree.set_expanded("Scratch", true);
         s.sidebar.tree.select("Scratch/ping.toml");
@@ -620,7 +1188,105 @@ mod tests {
         s.sidebar.rename_edit = TextEdit::new("   ");
         commit_rename(&mut s);
         assert!(dir.path().join("collections/Scratch/ping.toml").exists());
+        assert_eq!(s.notice.as_deref(), Some("A name is required"));
+        assert!(s.sidebar.rename.is_some(), "the field stays open to fix it");
+
+        s.notice = None;
+        s.sidebar.rename_edit = TextEdit::new("ping");
+        commit_rename(&mut s);
+        assert!(s.sidebar.rename.is_none());
         assert!(s.notice.is_none());
+    }
+
+    #[test]
+    fn a_rename_onto_a_sibling_name_is_refused() {
+        let (_dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.select("Scratch/ping.toml");
+        begin_rename(&mut s);
+        s.sidebar.rename_edit = TextEdit::new("Users");
+        commit_rename(&mut s);
+        assert_eq!(s.notice.as_deref(), Some("A \"Users\" already exists here"));
+        assert!(s.sidebar.rename.is_some());
+    }
+
+    #[test]
+    fn copy_paste_puts_a_copy_in_the_target_folder() {
+        let (dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.select("Scratch/ping.toml");
+        copy_selection(&mut s, false);
+        s.sidebar.tree.select("Scratch/users");
+        paste_selection(&mut s);
+        assert!(
+            dir.path()
+                .join("collections/Scratch/users/ping-copy.toml")
+                .exists()
+        );
+        assert!(dir.path().join("collections/Scratch/ping.toml").exists());
+        assert!(matches!(s.sidebar.clipboard, Some(Clipboard::Copy(_))));
+    }
+
+    #[test]
+    fn cut_paste_moves_the_item_and_forgets_the_clipboard() {
+        let (dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.select("Scratch/ping.toml");
+        copy_selection(&mut s, true);
+        s.sidebar.tree.select("Scratch/users");
+        paste_selection(&mut s);
+        assert!(!dir.path().join("collections/Scratch/ping.toml").exists());
+        assert!(
+            dir.path()
+                .join("collections/Scratch/users/ping.toml")
+                .exists()
+        );
+        assert!(s.sidebar.clipboard.is_none());
+    }
+
+    #[test]
+    fn shift_extension_keeps_the_row_it_moved_from() {
+        let (_dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.select("Scratch/ping.toml");
+        extend_selection(&mut s, Some("Scratch/users".into()));
+        assert_eq!(s.sidebar.marked, ["Scratch/users", "Scratch/ping.toml"]);
+        assert_eq!(
+            s.sidebar.selection(),
+            ["Scratch/users", "Scratch/ping.toml"]
+        );
+    }
+
+    #[test]
+    fn deleting_a_marked_set_trashes_every_row() {
+        let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.marked = vec!["Scratch/ping.toml".into(), "Scratch/users".into()];
+        begin_delete(&mut s);
+        assert_eq!(s.sidebar.confirm_delete.len(), 2);
+        confirm_delete(&mut s);
+        assert!(!paths.collection_dir("Scratch").join("ping.toml").exists());
+        assert!(!paths.collection_dir("Scratch").join("users").exists());
+        assert_eq!(crate::trash::list(&paths).len(), 2);
+        assert!(s.sidebar.marked.is_empty());
+    }
+
+    #[test]
+    fn collapsing_can_target_one_subtree_or_everything() {
+        let (_dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.set_expanded("Scratch/users", true);
+        s.sidebar.tree.select("Scratch");
+        collapse_children(&mut s);
+        assert!(!s.sidebar.tree.is_expanded("Scratch"));
+        assert!(!s.sidebar.tree.is_expanded("Scratch/users"));
+
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.set_expanded("Scratch/users", true);
+        collapse_all(&mut s);
+        assert!(!s.sidebar.tree.is_expanded("Scratch"));
+        assert!(!s.sidebar.tree.is_expanded("Scratch/users"));
     }
 
     #[test]
@@ -646,7 +1312,7 @@ mod tests {
         assert!(s.sidebar.rename.is_none() && s.notice.is_some());
         s.notice = None;
         begin_delete(&mut s);
-        assert!(s.sidebar.confirm_delete.is_none() && s.notice.is_some());
+        assert!(s.sidebar.confirm_delete.is_empty() && s.notice.is_some());
     }
 
     #[test]
@@ -666,18 +1332,145 @@ mod tests {
         crate::history::save(&paths.history_file("Scratch", "ping.toml"), &s.history).unwrap();
 
         begin_delete(&mut s);
-        assert_eq!(
-            s.sidebar.confirm_delete.as_deref(),
-            Some("Scratch/ping.toml")
-        );
+        assert_eq!(s.sidebar.confirm_delete, ["Scratch/ping.toml"]);
         assert!(paths.collection_dir("Scratch").join("ping.toml").exists());
 
         confirm_delete(&mut s);
         assert!(!paths.collection_dir("Scratch").join("ping.toml").exists());
         assert!(!paths.history_file("Scratch", "ping.toml").exists());
         assert!(s.open.is_none());
-        assert!(s.sidebar.confirm_delete.is_none());
+        assert!(s.sidebar.confirm_delete.is_empty());
+        assert_eq!(
+            crate::trash::list(&paths).len(),
+            1,
+            "the item waits in Trash"
+        );
         assert!(s.sidebar.tree.cursor().is_some());
+    }
+
+    #[test]
+    fn toggle_collapses_and_restores_the_pane_and_releases_the_keys() {
+        let (_dir, mut s) = loaded();
+        s.sidebar.keys = true;
+        toggle(&mut s);
+        assert_eq!(s.sidebar.pane.shown_width(), 0.0);
+        assert!(!s.sidebar.keys);
+        toggle(&mut s);
+        assert!(s.sidebar.pane.shown_width() > 0.0);
+    }
+
+    #[test]
+    fn set_width_resizes_the_pane() {
+        let (_dir, mut s) = loaded();
+        set_width(&mut s, 320.0);
+        assert_eq!(s.sidebar.pane.width(), 320.0);
+    }
+
+    #[test]
+    fn opening_an_unknown_node_does_nothing_and_a_folder_toggles() {
+        let (_dir, mut s) = loaded();
+        assert!(open_node(&mut s, "nope").is_empty());
+        let expanded = s.sidebar.tree.is_expanded("Scratch/users");
+        open_node(&mut s, "Scratch/users");
+        assert_ne!(s.sidebar.tree.is_expanded("Scratch/users"), expanded);
+    }
+
+    #[test]
+    fn the_editor_request_merges_the_saved_request_with_the_draft() {
+        let (_dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        open_node(&mut s, "Scratch/ping.toml");
+        s.method = Method::Put;
+        s.draft
+            .headers
+            .push(crate::request_editor::Field::new("X-A", "b"));
+        let request = editor_request(&s).unwrap();
+        assert_eq!(request.method, Method::Put);
+        assert_eq!(request.headers, vec![apix_core::KeyValue::new("X-A", "b")]);
+        assert_eq!(request.url, "https://a.test/ping");
+    }
+
+    #[test]
+    fn flush_autosave_writes_the_draft_and_clears_the_pending_save() {
+        let (dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        open_node(&mut s, "Scratch/ping.toml");
+        s.draft
+            .headers
+            .push(crate::request_editor::Field::new("X-Test", "1"));
+        autosave_tick(&mut s, 0.0);
+        assert!(s.autosave.is_some(), "a save is pending");
+        flush_autosave(&mut s);
+        assert!(s.autosave.is_none());
+        let text =
+            std::fs::read_to_string(dir.path().join("collections/Scratch/ping.toml")).unwrap();
+        assert!(text.contains("X-Test"), "{text}");
+    }
+
+    #[test]
+    fn switching_requests_saves_the_open_one_first() {
+        let (dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        open_node(&mut s, "Scratch/ping.toml");
+        s.draft
+            .headers
+            .push(crate::request_editor::Field::new("X-Before-Switch", "1"));
+        open_node(&mut s, "Scratch/users/list.toml");
+        let text =
+            std::fs::read_to_string(dir.path().join("collections/Scratch/ping.toml")).unwrap();
+        assert!(text.contains("X-Before-Switch"), "{text}");
+        assert_eq!(s.open.as_ref().unwrap().rel, "users/list.toml");
+    }
+
+    #[test]
+    fn closing_the_context_menu_clears_its_target() {
+        let (_dir, mut s) = loaded();
+        open_context_menu(
+            &mut s,
+            "Scratch/ping.toml",
+            PointerPress { x: 10.0, y: 20.0 },
+        );
+        assert!(s.sidebar.context_point.is_some());
+        close_context_menu(&mut s);
+        assert!(s.sidebar.context_point.is_none());
+        assert!(s.sidebar.context_target.is_none());
+    }
+
+    #[test]
+    fn context_rename_and_delete_act_on_the_target_row() {
+        let (_dir, mut s) = loaded();
+        open_context_menu(
+            &mut s,
+            "Scratch/ping.toml",
+            PointerPress { x: 10.0, y: 20.0 },
+        );
+        rename_context_request(&mut s);
+        assert!(s.sidebar.rename.is_some());
+        cancel_rename(&mut s);
+
+        open_context_menu(
+            &mut s,
+            "Scratch/ping.toml",
+            PointerPress { x: 10.0, y: 20.0 },
+        );
+        delete_context_request(&mut s);
+        assert_eq!(s.sidebar.confirm_delete, ["Scratch/ping.toml"]);
+    }
+
+    #[test]
+    fn context_duplicate_works_on_a_folder_subtree() {
+        let (dir, mut s) = loaded();
+        open_context_menu(&mut s, "Scratch/users", PointerPress { x: 10.0, y: 20.0 });
+        duplicate_context_item(&mut s);
+        let copy = dir.path().join("collections/Scratch/users-copy");
+        assert!(copy.join("list.toml").exists(), "the subtree is copied");
+    }
+
+    #[test]
+    fn a_collection_has_no_context_menu() {
+        let (_dir, mut s) = loaded();
+        open_context_menu(&mut s, "Scratch", PointerPress { x: 10.0, y: 20.0 });
+        assert!(s.sidebar.context_point.is_none());
     }
 
     #[test]
@@ -688,7 +1481,7 @@ mod tests {
         begin_delete(&mut s);
         assert!(s.overlay_open());
         apply(&mut s, Action::Dismiss);
-        assert!(s.sidebar.confirm_delete.is_none());
+        assert!(s.sidebar.confirm_delete.is_empty());
         assert!(dir.path().join("collections/Scratch/ping.toml").exists());
     }
 

@@ -290,6 +290,105 @@ fn create_request_and_folder_handle_collisions() {
 }
 
 #[test]
+fn duplicate_request_preserves_content_and_creates_a_unique_sibling() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let folder = create_folder(root, Path::new(""), "Folder").unwrap();
+    let mut original = request("Original");
+    original.headers = vec![KeyValue::new("X-Test", "value")];
+    original.body = Body::Raw {
+        text: r#"{"ok":true}"#.into(),
+        content_type: "application/json".into(),
+    };
+    let source = create_request(root, &folder, &original).unwrap();
+
+    let duplicate = duplicate_request(root, &source).unwrap();
+    let second_duplicate = duplicate_request(root, &source).unwrap();
+
+    assert_eq!(duplicate, Path::new("folder/original-copy.toml"));
+    assert_eq!(second_duplicate, Path::new("folder/original-copy-2.toml"));
+    let loaded = load_collection(root).unwrap();
+    let Item::Folder { items, .. } = &loaded.collection.items[0] else {
+        panic!()
+    };
+    let requests: Vec<_> = items
+        .iter()
+        .map(|item| match item {
+            Item::Request(request) => request,
+            Item::Folder { .. } => panic!(),
+        })
+        .collect();
+    assert_eq!(requests[0], &original);
+    let mut expected_copy = original.clone();
+    expected_copy.name = "Original copy".into();
+    assert_eq!(requests[1], &expected_copy);
+    expected_copy.name = "Original copy 2".into();
+    assert_eq!(requests[2], &expected_copy);
+}
+
+#[test]
+fn duplicate_folder_copies_the_whole_subtree_with_a_unique_name() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let source = create_folder(root, Path::new(""), "Users").unwrap();
+    create_request(root, &source, &request("List")).unwrap();
+    let nested = create_folder(root, &source, "Admin").unwrap();
+    create_request(root, &nested, &request("Ban")).unwrap();
+
+    let copy = duplicate_folder(root, &source).unwrap();
+    assert_eq!(copy, Path::new("users-copy"));
+
+    let loaded = load_collection(root).unwrap();
+    let names = names(&loaded.collection.items);
+    assert_eq!(names, ["Users/", "Users copy/"]);
+    let Item::Folder { items, .. } = &loaded.collection.items[1] else {
+        panic!()
+    };
+    let mut inside: Vec<_> = items
+        .iter()
+        .map(|item| match item {
+            Item::Folder { name, .. } => format!("{name}/"),
+            Item::Request(request) => request.name.clone(),
+        })
+        .collect();
+    inside.sort();
+    assert_eq!(inside, ["Admin/", "List"]);
+
+    let second = duplicate_folder(root, &source).unwrap();
+    assert_eq!(second, Path::new("users-copy-2"));
+}
+
+#[test]
+fn duplicate_folder_rejects_request_sources() {
+    let dir = TempDir::new().unwrap();
+    let file = create_request(dir.path(), Path::new(""), &request("Ping")).unwrap();
+    assert!(matches!(
+        duplicate_folder(dir.path(), &file),
+        Err(StoreError::InvalidPath(_))
+    ));
+}
+
+#[test]
+fn duplicate_request_rejects_non_request_sources() {
+    let dir = TempDir::new().unwrap();
+    let folder = create_folder(dir.path(), Path::new(""), "Folder").unwrap();
+    fs::write(dir.path().join("notes.txt"), "not a request").unwrap();
+
+    assert!(matches!(
+        duplicate_request(dir.path(), &folder),
+        Err(StoreError::NotARequest(_))
+    ));
+    assert!(matches!(
+        duplicate_request(dir.path(), Path::new("notes.txt")),
+        Err(StoreError::NotARequest(_))
+    ));
+    assert!(matches!(
+        duplicate_request(dir.path(), Path::new("missing.toml")),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[test]
 fn malformed_files_become_warnings_and_the_rest_loads() {
     let dir = TempDir::new().unwrap();
     create_request(dir.path(), Path::new(""), &request("Good")).unwrap();

@@ -64,4 +64,30 @@ mod tests {
         assert_eq!(unique_slug("A", &taken), "a-3");
         assert_eq!(unique_slug("b", &taken), "b");
     }
+
+    #[test]
+    fn slugify_keeps_digits_and_collapses_leading_and_trailing_dashes() {
+        assert_eq!(slugify("-- 200 OK --"), "200-ok");
+        assert_eq!(slugify("v1.2.3"), "v1-2-3");
+        assert_eq!(slugify("a---b"), "a-b");
+    }
+
+    #[test]
+    fn slugify_drops_underscores_so_it_cannot_collide_with_folder_meta() {
+        assert_eq!(slugify("_folder"), "folder");
+        assert_eq!(slugify("_folder.toml"), "folder-toml");
+    }
+
+    #[test]
+    fn unique_slug_compares_case_insensitively() {
+        let taken: HashSet<String> = ["readme".to_string()].into_iter().collect();
+        assert_eq!(unique_slug("README", &taken), "readme-2");
+    }
+
+    #[test]
+    fn first_free_starts_at_two_and_skips_every_taken_counter() {
+        let taken: HashSet<String> = ["x", "x-2", "x-3"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(first_free("x".into(), &taken), "x-4");
+        assert_eq!(first_free("y".into(), &taken), "y");
+    }
 }

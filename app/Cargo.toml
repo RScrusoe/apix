@@ -10,13 +10,15 @@ workspace = true
 
 [dependencies]
 apix-core.workspace = true
+apix-curl.workspace = true
 apix-http.workspace = true
 apix-format.workspace = true
 apix-store.workspace = true
+apix-postman.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"
-rune = { path = "../vendor/rune", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }
+rune = { path = "../vendor/rune", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "native-file-dialog"] }
 rune-kit = { path = "../vendor/rune-kit" }
 
 [dev-dependencies]

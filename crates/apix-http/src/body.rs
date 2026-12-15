@@ -82,6 +82,40 @@ impl http_body::Body for SegmentBody {
     }
 }
 
+/// Response body collector that keeps its buffer close to the bytes actually received:
+/// it reserves from the advertised length (never past the cap) and gives memory back when
+/// the body was cut at the cap.
+pub(crate) struct WireBody {
+    bytes: Vec<u8>,
+    cap: u64,
+    truncated: bool,
+}
+
+impl WireBody {
+    pub(crate) fn new(cap: u64, expected: Option<u64>) -> Self {
+        let reserve = expected.unwrap_or(0).min(cap);
+        Self {
+            bytes: Vec::with_capacity(usize::try_from(reserve).unwrap_or(usize::MAX)),
+            cap,
+            truncated: false,
+        }
+    }
+
+    /// False once the cap was hit; `append_capped` then cut the chunk to fit.
+    pub(crate) fn push(&mut self, chunk: &Bytes) -> bool {
+        let complete = crate::exchange::append_capped(&mut self.bytes, chunk, self.cap);
+        self.truncated |= !complete;
+        complete
+    }
+
+    pub(crate) fn finish(mut self) -> (Vec<u8>, bool) {
+        if self.truncated {
+            self.bytes.shrink_to_fit();
+        }
+        (self.bytes, self.truncated)
+    }
+}
+
 pub(crate) struct PreparedBody {
     pub body: SegmentBody,
     /// Set when the body dictates the Content-Type (multipart, because of its boundary).
@@ -333,6 +367,24 @@ mod tests {
         };
         let error = prepare_body(&body).await.err().unwrap();
         assert!(matches!(error, SendError::File { ref path, .. } if path.ends_with("here.bin")));
+    }
+
+    #[test]
+    fn wire_body_reserves_the_expected_length_capped_by_the_limit() {
+        assert_eq!(WireBody::new(1024, Some(4096)).bytes.capacity(), 1024);
+        assert_eq!(WireBody::new(1024, Some(100)).bytes.capacity(), 100);
+        assert_eq!(WireBody::new(1024, None).bytes.capacity(), 0);
+    }
+
+    #[test]
+    fn wire_body_shrinks_after_the_cap_cut_the_body() {
+        let mut body = WireBody::new(5, None);
+        assert!(body.push(&Bytes::from_static(b"a")));
+        assert!(!body.push(&Bytes::from_static(b"bbbbbbbbbb")));
+        let (bytes, truncated) = body.finish();
+        assert!(truncated);
+        assert_eq!(bytes, b"abbbb");
+        assert_eq!(bytes.capacity(), bytes.len());
     }
 
     #[tokio::test]

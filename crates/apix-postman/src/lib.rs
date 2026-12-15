@@ -1,9 +1,10 @@
 //! Postman Collection v2.0 / v2.1 JSON → `apix_core::Collection`.
 
 mod auth;
+mod export;
 mod request;
 
-use apix_core::{Auth, Collection, Item};
+use apix_core::{Auth, Collection, Item, Request};
 use serde_json::Value;
 
 #[derive(Debug, thiserror::Error)]
@@ -16,12 +17,42 @@ pub enum ImportError {
     UnsupportedVersion(String),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("could not serialize Postman collection: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Imported {
     pub collection: Collection,
     /// Collection-level `variable` entries, for a future environment feature.
     pub variables: Vec<(String, String)>,
     pub warnings: Vec<String>,
+}
+
+/// Export an apix collection as a formatted Postman Collection v2.1 JSON document.
+///
+/// Variable references such as `{{baseUrl}}` are preserved in request strings. Collection
+/// variables are not part of `apix_core::Collection`, so callers that need to export those
+/// should add them to the returned JSON separately.
+pub fn export(collection: &Collection) -> Result<String, ExportError> {
+    serialize(export::collection(collection))
+}
+
+/// Export any item tree (a folder, or a whole workspace) under `name` as Postman v2.1.
+pub fn export_items(name: &str, items: &[Item]) -> Result<String, ExportError> {
+    serialize(export::document(name, items))
+}
+
+/// Export a flat selection of requests as Postman v2.1, for requests picked from
+/// several collections.
+pub fn export_requests(name: &str, requests: &[Request]) -> Result<String, ExportError> {
+    serialize(export::requests(name, requests))
+}
+
+fn serialize(value: Value) -> Result<String, ExportError> {
+    Ok(serde_json::to_string_pretty(&value)?)
 }
 
 pub fn import(json: &str) -> Result<Imported, ImportError> {

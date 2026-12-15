@@ -4,7 +4,6 @@ use apix_http::SendError;
 use rune::{El, col, text};
 
 use crate::state::State;
-use crate::theme::{font, radius, space};
 
 pub struct Explanation {
     pub title: &'static str,
@@ -74,21 +73,21 @@ pub fn view(s: &State, error: &SendError) -> El {
         .key("error-panel")
         .role("alert")
         .w(440.0)
-        .gap(space::SM)
-        .padding(space::XL)
-        .radius(radius::LG)
+        .gap(t.spacing.small)
+        .padding(t.spacing.x_large)
+        .radius(t.radii.large)
         .fill(t.surface)
         .border(1.0, t.border)
         .child(
             text(explanation.title)
                 .key("error-title")
-                .font(font::TITLE)
+                .font(t.fonts.title)
                 .color(accent),
         )
         .child(
             text(explanation.hint)
                 .key("error-hint")
-                .font(font::UI)
+                .font(t.fonts.ui)
                 .color(t.text_muted)
                 .wrap(),
         );
@@ -96,7 +95,7 @@ pub fn view(s: &State, error: &SendError) -> El {
         card = card.child(
             text(explanation.detail)
                 .key("error-detail")
-                .font(font::MONO)
+                .font(t.fonts.mono)
                 .color(t.text_faint)
                 .wrap(),
         );

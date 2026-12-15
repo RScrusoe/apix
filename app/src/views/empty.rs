@@ -5,7 +5,6 @@ use rune_kit::Spinner;
 
 use crate::fmt;
 use crate::state::State;
-use crate::theme::{font, radius, space};
 
 pub const HINT: &str = "⌘L focus URL · ⌘↵ send · ⌘K commands";
 
@@ -14,21 +13,21 @@ pub fn view(s: &State) -> El {
     col().key("empty").grow(1.0).w_full().center().child(
         col()
             .key("empty-card")
-            .gap(space::SM)
-            .padding(space::XL)
+            .gap(t.spacing.small)
+            .padding(t.spacing.x_large)
             .center()
-            .radius(radius::LG)
+            .radius(t.radii.large)
             .fill(t.surface)
             .border(1.0, t.border)
             .child(
                 text("Send your first request")
-                    .font(font::TITLE)
+                    .font(t.fonts.title)
                     .color(t.text),
             )
             .child(
                 text(HINT)
                     .key("empty-hint")
-                    .font(font::UI)
+                    .font(t.fonts.ui)
                     .color(t.text_muted),
             ),
     )
@@ -39,18 +38,18 @@ pub fn sending(s: &State) -> El {
     let elapsed = std::time::Duration::from_secs_f64(s.elapsed().unwrap_or(0.0));
     col().key("sending").grow(1.0).w_full().center().child(
         row()
-            .gap(space::MD)
+            .gap(t.spacing.medium)
             .center_y()
             .child(Spinner::new().size(18.0).color(t.text_muted).build(&s.kit))
             .child(
                 text("Waiting for response")
-                    .font(font::UI)
+                    .font(t.fonts.ui)
                     .color(t.text_muted),
             )
             .child(
                 text(fmt::duration(elapsed))
                     .key("sending-elapsed")
-                    .font(font::NUMERIC)
+                    .font(t.fonts.numeric)
                     .color(t.text_faint),
             ),
     )

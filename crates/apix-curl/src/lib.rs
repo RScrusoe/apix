@@ -6,10 +6,12 @@
 
 mod codec;
 mod export;
+mod httpie;
 mod multipart;
 mod options;
 mod parse;
 mod tokenizer;
 
 pub use export::to_curl;
+pub use httpie::looks_like_httpie;
 pub use parse::{ParseError, Parsed, looks_like_curl, parse};

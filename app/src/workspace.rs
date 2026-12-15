@@ -230,6 +230,73 @@ mod tests {
     }
 
     #[test]
+    fn node_ids_join_collection_and_relative_path() {
+        assert_eq!(node_id("Scratch", ""), "Scratch");
+        assert_eq!(node_id("Scratch", "a/b.toml"), "Scratch/a/b.toml");
+        let node = Node {
+            name: "Label".into(),
+            kind: Kind::Folder,
+            collection: "C".into(),
+            rel: "x".into(),
+        };
+        assert_eq!(node.id(), "C/x");
+        assert_eq!(label(&node), "Label");
+        assert!(node.request().is_none());
+        assert!(node.method().is_none());
+        assert!(!node.is_request());
+    }
+
+    #[test]
+    fn collection_directories_sort_case_insensitively_and_skip_hidden_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["beta", "Alpha", ".hidden"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("a-file.txt"), "x").unwrap();
+        let tree = load(dir.path()).unwrap();
+        assert_eq!(ids(&tree), vec!["Alpha", "beta"]);
+    }
+
+    #[test]
+    fn a_malformed_collection_is_skipped_but_the_rest_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path()).unwrap();
+        let broken = dir.path().join("Broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("bad.toml"), "not = [valid").unwrap();
+        let tree = load(dir.path()).unwrap();
+        let rows = ids(&tree);
+        assert!(rows.contains(&"Scratch".to_string()));
+        assert!(
+            rows.contains(&"Broken".to_string()),
+            "a collection with one bad request still shows its other rows"
+        );
+    }
+
+    #[test]
+    fn folders_are_collapsed_until_the_collection_row_expands() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path()).unwrap();
+        let scratch = dir.path().join("Scratch");
+        let folder = create_folder(&scratch, Path::new(""), "Nested").unwrap();
+        create_request(&scratch, &folder, &named("Inside", Method::Get)).unwrap();
+        let tree = load(dir.path()).unwrap();
+        assert!(tree.is_expanded("Scratch"));
+        assert!(!tree.is_expanded("Scratch/nested"));
+    }
+
+    #[test]
+    fn has_requests_sees_through_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path()).unwrap();
+        let scratch = dir.path().join("Scratch");
+        let folder = create_folder(&scratch, Path::new(""), "Deep").unwrap();
+        assert!(!has_requests(&load(dir.path()).unwrap()));
+        create_request(&scratch, &folder, &named("Hidden", Method::Get)).unwrap();
+        assert!(has_requests(&load(dir.path()).unwrap()));
+    }
+
+    #[test]
     fn a_container_is_the_folder_itself_or_a_requests_parent() {
         let request = Node {
             name: "r".into(),

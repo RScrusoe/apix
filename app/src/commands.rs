@@ -16,6 +16,9 @@ pub enum CommandId {
     NextMethod,
     PrevMethod,
     CopyBody,
+    CopyAsCurl,
+    ImportPostman,
+    ExportPostman,
     ToggleWrap,
     Find,
     Palette,
@@ -26,9 +29,21 @@ pub enum CommandId {
     NewFolder,
     RenameItem,
     DeleteItem,
+    CopyItem,
+    CutItem,
+    PasteItem,
+    DuplicateItem,
+    CollapseAll,
+    CollapseChildren,
     HistoryPrev,
     HistoryNext,
+    Environments,
+    OpenTrash,
+    OpenRequestHistory,
     Preferences,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 pub struct Command {
@@ -61,6 +76,15 @@ fn has_workspace(s: &State) -> bool {
 
 fn has_selection(s: &State) -> bool {
     s.sidebar.cursor().is_some()
+}
+
+/// The sidebar owns the keyboard, so ⌘C/⌘X/⌘V don't take plain text copy away.
+fn tree_selected(s: &State) -> bool {
+    s.sidebar.keys && has_selection(s)
+}
+
+fn can_paste(s: &State) -> bool {
+    s.sidebar.keys && s.sidebar.clipboard.is_some()
 }
 
 fn has_older(s: &State) -> bool {
@@ -121,6 +145,30 @@ pub const REGISTRY: &[Command] = &[
         title: "Copy response body",
         keys: "mod+shift+c",
         enabled: has_response,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::CopyAsCurl,
+        title: "Copy request as curl",
+        keys: "alt+c",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ImportPostman,
+        title: "Import Postman collection",
+        keys: "mod+shift+i",
+        enabled: has_workspace,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ExportPostman,
+        title: "Export Postman collection",
+        keys: "mod+shift+e",
+        enabled: has_selection,
         works_in_overlay: false,
         sidebar_only: false,
     },
@@ -205,6 +253,54 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: true,
     },
     Command {
+        id: CommandId::CopyItem,
+        title: "Copy selected item",
+        keys: "mod+c",
+        enabled: tree_selected,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
+        id: CommandId::CutItem,
+        title: "Cut selected item",
+        keys: "mod+x",
+        enabled: tree_selected,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
+        id: CommandId::PasteItem,
+        title: "Paste into selected folder",
+        keys: "mod+v",
+        enabled: can_paste,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
+        id: CommandId::DuplicateItem,
+        title: "Duplicate selected item",
+        keys: "mod+d",
+        enabled: has_selection,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
+        id: CommandId::CollapseAll,
+        title: "Collapse all folders",
+        keys: "alt+left",
+        enabled: has_workspace,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
+        id: CommandId::CollapseChildren,
+        title: "Collapse selected and its children",
+        keys: "alt+shift+left",
+        enabled: has_selection,
+        works_in_overlay: false,
+        sidebar_only: true,
+    },
+    Command {
         id: CommandId::HistoryPrev,
         title: "Older response",
         keys: "mod+[",
@@ -221,9 +317,57 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::Environments,
+        title: "Environments",
+        keys: "mod+e",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::OpenTrash,
+        title: "Open Trash",
+        keys: "mod+shift+backspace",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::OpenRequestHistory,
+        title: "Request history",
+        keys: "mod+shift+h",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::Preferences,
         title: "Preferences",
         keys: "mod+comma",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ZoomIn,
+        title: "Zoom in",
+        keys: "mod+plus, mod+equal",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ZoomOut,
+        title: "Zoom out",
+        keys: "mod+minus",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ZoomReset,
+        title: "Reset zoom",
+        keys: "mod+0",
         enabled: always,
         works_in_overlay: true,
         sidebar_only: false,
@@ -270,6 +414,30 @@ pub fn chord_labels(id: CommandId) -> Vec<String> {
 
 /// Runs the command bound to `ev`, if any is enabled. Returns whether the key was consumed.
 pub fn dispatch(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.method_menu {
+        let handled = match (&ev.key, ev.mods.alt, ev.mods.cmd) {
+            (rune::Key::Up, false, false) => {
+                effects::dispatch(s, Action::MethodMenuMove(-1), tx);
+                true
+            }
+            (rune::Key::Down, false, false) => {
+                effects::dispatch(s, Action::MethodMenuMove(1), tx);
+                true
+            }
+            (rune::Key::Enter, false, false) => {
+                effects::dispatch(s, Action::MethodMenuChoose, tx);
+                true
+            }
+            (rune::Key::Escape, _, _) => {
+                effects::dispatch(s, Action::MethodMenu(false), tx);
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            return true;
+        }
+    }
     let overlay_open = s.overlay_open();
     let tree_has_focus = matches!(tx.focused(), None | Some(crate::workspace::TREE_KEY));
     let hit = REGISTRY.iter().find(|command| {
@@ -291,10 +459,20 @@ fn route_to_sidebar(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.sidebar.keys || s.overlay_open() || s.sidebar.rename.is_some() || tx.focused().is_some() {
         return false;
     }
+    let shifting = ev.mods.shift && matches!(ev.key, rune::Key::Up | rune::Key::Down);
+    let before = s.sidebar.tree.cursor().map(str::to_string);
     match s.sidebar.tree.handle_key(ev, crate::workspace::label, tx) {
         rune_kit::TreeKey::Ignored => false,
-        rune_kit::TreeKey::Handled => true,
+        rune_kit::TreeKey::Handled => {
+            if shifting {
+                crate::sidebar::extend_selection(s, before);
+            } else if matches!(ev.key, rune::Key::Up | rune::Key::Down) {
+                s.sidebar.marked.clear();
+            }
+            true
+        }
         rune_kit::TreeKey::Open(id) => {
+            s.sidebar.marked.clear();
             effects::dispatch(s, Action::OpenNode(id), tx);
             true
         }
@@ -355,6 +533,9 @@ mod tests {
             CommandId::NextMethod,
             CommandId::PrevMethod,
             CommandId::CopyBody,
+            CommandId::CopyAsCurl,
+            CommandId::ImportPostman,
+            CommandId::ExportPostman,
             CommandId::ToggleWrap,
             CommandId::Find,
             CommandId::Palette,
@@ -365,9 +546,21 @@ mod tests {
             CommandId::NewFolder,
             CommandId::RenameItem,
             CommandId::DeleteItem,
+            CommandId::CopyItem,
+            CommandId::CutItem,
+            CommandId::PasteItem,
+            CommandId::DuplicateItem,
+            CommandId::CollapseAll,
+            CommandId::CollapseChildren,
             CommandId::HistoryPrev,
             CommandId::HistoryNext,
+            CommandId::Environments,
+            CommandId::OpenTrash,
+            CommandId::OpenRequestHistory,
             CommandId::Preferences,
+            CommandId::ZoomIn,
+            CommandId::ZoomOut,
+            CommandId::ZoomReset,
         ];
         for id in ids {
             assert_eq!(
@@ -428,5 +621,78 @@ mod tests {
         assert!(!is_enabled(&s, CommandId::CopyBody));
         s.url = rune::TextEdit::new("http://a.test");
         assert!(is_enabled(&s, CommandId::Send));
+    }
+
+    #[test]
+    fn command_lookup_returns_the_registered_row_for_every_id() {
+        for command in REGISTRY {
+            let found = super::command(command.id);
+            assert_eq!(found.id, command.id);
+            assert_eq!(found.title, command.title);
+        }
+    }
+
+    #[test]
+    fn zoom_and_preferences_commands_are_always_available() {
+        let s = State::default();
+        for id in [
+            CommandId::ZoomIn,
+            CommandId::ZoomOut,
+            CommandId::ZoomReset,
+            CommandId::Preferences,
+            CommandId::Palette,
+            CommandId::CheatSheet,
+        ] {
+            assert!(is_enabled(&s, id), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn history_navigation_commands_follow_the_history_stack() {
+        let mut s = State::default();
+        assert!(!is_enabled(&s, CommandId::HistoryPrev));
+        assert!(!is_enabled(&s, CommandId::HistoryNext));
+        s.history.push(
+            crate::history::Entry {
+                at: 1,
+                reply: crate::scenes::reply_with_body("{}"),
+                truncated: false,
+            },
+            5,
+        );
+        assert!(!is_enabled(&s, CommandId::HistoryPrev), "nothing older yet");
+        assert!(!is_enabled(&s, CommandId::HistoryNext), "already newest");
+        s.history.push(
+            crate::history::Entry {
+                at: 2,
+                reply: crate::scenes::reply_with_body("{}"),
+                truncated: false,
+            },
+            5,
+        );
+        assert!(is_enabled(&s, CommandId::HistoryPrev));
+        assert!(!is_enabled(&s, CommandId::HistoryNext));
+    }
+
+    #[test]
+    fn every_command_has_a_non_empty_title_and_a_chord() {
+        for command in REGISTRY {
+            assert!(!command.title.trim().is_empty(), "{:?}", command.id);
+            assert!(!command.keys.trim().is_empty(), "{:?}", command.id);
+            assert!(
+                !ranked(command.title).is_empty(),
+                "the palette can find {:?} by its own title",
+                command.id
+            );
+        }
+    }
+
+    #[test]
+    fn ranked_matches_are_stable_and_best_first() {
+        let first = ranked("request").iter().map(|c| c.id).collect::<Vec<_>>();
+        let second = ranked("request").iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(first, second);
+        assert_eq!(ranked("send")[0].id, CommandId::Send);
+        assert_eq!(ranked("zoom in")[0].id, CommandId::ZoomIn);
     }
 }

@@ -129,6 +129,7 @@ async fn run(
     validate_headers(&headers)?;
     let mut timings = TimingAccumulator::default();
     let mut redirects_followed = 0;
+    let mut digest_attempted = false;
     loop {
         let http_method = hyper::Method::from_bytes(method.as_str().as_bytes())
             .map_err(|_| SendError::Other(format!("invalid HTTP method {:?}", method.as_str())))?;
@@ -150,6 +151,21 @@ async fn run(
         )
         .await?;
         timings.add(hop.timing);
+        if hop.status == 401
+            && !digest_attempted
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            && let Some(challenge) = digest_challenge(&hop.headers)
+            && let Some(authorization) =
+                request
+                    .auth
+                    .digest_authorization(challenge, method.as_str(), &request_target(&url))
+        {
+            digest_attempted = true;
+            headers.push(("Authorization".into(), authorization));
+            continue;
+        }
         let location = header_value(&hop.headers, "location");
         let redirect = match options.follow_redirects {
             true => plan_redirect(hop.status, &method, &url, location)?,
@@ -179,6 +195,26 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
+}
+
+fn digest_challenge(headers: &[(String, String)]) -> Option<&str> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
+        .map(|(_, value)| value.as_str())
+        .find(|value| {
+            value
+                .trim_start()
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("digest"))
+        })
+}
+
+fn request_target(url: &Url) -> String {
+    match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    }
 }
 
 fn finish(

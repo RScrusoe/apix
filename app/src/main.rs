@@ -1,17 +1,24 @@
 mod commands;
 mod effects;
+mod environment;
 mod fmt;
 mod history;
 mod paths;
 mod prefs;
+mod request_editor;
+mod request_history;
 mod scenes;
 mod sidebar;
 mod startup;
 mod state;
+mod text_nav;
 mod theme;
+mod theme_config;
 mod transport;
+mod trash;
 mod views;
 mod workspace;
+mod zoom;
 
 #[cfg(test)]
 mod e2e;
@@ -25,7 +32,7 @@ use std::sync::Arc;
 use rune::{App, AppSpec, Titlebar};
 
 use crate::effects::{Job, Runner};
-use crate::state::State;
+use crate::state::{Action, State};
 use crate::transport::HttpTransport;
 
 fn main() {
@@ -35,6 +42,8 @@ fn main() {
         scenes: &[
             ("empty", scenes::empty),
             ("success", scenes::success),
+            ("response-cookies", scenes::response_cookies),
+            ("response-find", scenes::response_find),
             ("error", scenes::error),
             ("sidebar", scenes::sidebar),
             ("sidebar-collapsed", scenes::sidebar_collapsed),
@@ -42,13 +51,32 @@ fn main() {
             ("history-menu", scenes::history_menu),
             ("preferences", scenes::preferences),
             ("confirm-delete", scenes::confirm_delete),
+            ("environments", scenes::environments),
+            ("trash", scenes::trash),
+            ("request-history", scenes::request_history),
+            ("request-headers", scenes::request_headers),
+            ("request-body", scenes::request_body),
+            ("graphql-body", scenes::graphql_body),
+            ("request-params", scenes::request_params),
+            ("method-menu", scenes::method_menu),
+            ("palette", scenes::palette),
+            ("cheat-sheet", scenes::cheat_sheet),
         ],
         poll: Some(effects::poll),
         on_key: Some(on_key),
         min_size: Some((900.0, 560.0)),
-        ..AppSpec::new("apix", (1280.0, 820.0), State::default, views::view)
+        ..AppSpec::new(
+            "apix",
+            (
+                theme::layout::DEFAULT_WINDOW_WIDTH,
+                theme::layout::DEFAULT_WINDOW_HEIGHT,
+            ),
+            State::default,
+            views::view,
+        )
     })
-    .titlebar(Titlebar::new(theme::space::TITLEBAR));
+    .titlebar(Titlebar::new(theme::layout::TITLEBAR))
+    .on_close(on_close);
     let handle = app.handle();
     let deliver: effects::Deliver =
         Arc::new(move |job: Job| handle.update(move |s, tx| job(s, tx)));
@@ -62,4 +90,9 @@ fn main() {
 
 fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     commands::dispatch(s, ev, tx)
+}
+
+/// The window can close between an edit and its debounced save; flush it so nothing is lost.
+fn on_close(s: &mut State, tx: &mut rune::Tx) {
+    effects::dispatch(s, Action::Quit, tx);
 }
