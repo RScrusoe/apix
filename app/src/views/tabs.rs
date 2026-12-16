@@ -4,13 +4,14 @@ use rune::{El, row, text};
 
 use crate::effects;
 use crate::state::{Action, State};
-use crate::tabs::{self, OpenTab};
+use crate::tabs::{self, OpenTab, TabIdentity};
 use crate::theme::request_editor as size;
 
 use super::Clearance;
 
 pub fn view(s: &State, clearance: Clearance) -> El {
     let t = &s.theme;
+    let titles = tab_titles(s);
     let mut strip = row()
         .key("open-tabs")
         .w_full()
@@ -21,24 +22,42 @@ pub fn view(s: &State, clearance: Clearance) -> El {
         .gap(t.spacing.x_small)
         .center_y();
     for (index, tab) in s.tabs.iter().enumerate() {
-        strip = strip.child(chip(s, index, tab));
+        strip = strip.child(chip(s, index, tab, &titles[index]));
     }
     strip.child(add_button(s))
 }
 
-fn chip(s: &State, index: usize, tab: &OpenTab) -> El {
+/// Every tab's title, in strip order, with duplicates told apart by host.
+fn tab_titles(s: &State) -> Vec<String> {
+    let identities: Vec<TabIdentity<'_>> = s
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            if index == s.active_tab {
+                tabs::active_identity(s)
+            } else {
+                tab.identity()
+            }
+        })
+        .collect();
+    tabs::titles(&identities)
+}
+
+fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
     let t = &s.theme;
     let active = index == s.active_tab;
-    let title = if active {
-        tabs::active_title(s)
-    } else {
-        tab.title()
-    };
     let method = if active { &s.method } else { tab.method() };
+    let identity = if active {
+        tabs::active_identity(s)
+    } else {
+        tab.identity()
+    };
     row()
         .key(format!("open-tab-{index}"))
         .role("tab")
-        .label(title.clone())
+        .label(identity.label(title))
+        .help(identity.url.to_string())
         .h(size::TAB_CHIP_HEIGHT)
         .max_w(size::TAB_CHIP_MAX_WIDTH)
         // Several tabs share the strip: let each one shrink and truncate instead of
@@ -51,6 +70,8 @@ fn chip(s: &State, index: usize, tab: &OpenTab) -> El {
         .radius(t.radii.small)
         .fill(if active { t.surface_raised } else { t.surface })
         .hover(t.hover)
+        // Descendants (the close glyph) reveal themselves while the chip is hovered.
+        .hover_group()
         .focusable(true)
         .focus_ring(
             t.metrics.focus_ring_width,
@@ -63,20 +84,20 @@ fn chip(s: &State, index: usize, tab: &OpenTab) -> El {
                 .color(t.method_color(method)),
         )
         .child(
-            text(title)
+            text(title.to_string())
                 .font(t.fonts.ui_medium)
                 .color(if active { t.text } else { t.text_muted })
                 .max_w(size::TAB_TITLE_MAX_WIDTH)
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(close_button(s, index))
+        .child(close_button(s, index, active))
         .on_press_tx(move |s, tx| effects::dispatch(s, Action::OpenTabSelect(index), tx))
 }
 
-fn close_button(s: &State, index: usize) -> El {
+fn close_button(s: &State, index: usize, active: bool) -> El {
     let t = &s.theme;
-    row()
+    let button = row()
         .key(format!("open-tab-close-{index}"))
         .role("button")
         .label("Close tab")
@@ -84,14 +105,21 @@ fn close_button(s: &State, index: usize) -> El {
         .center()
         .radius(t.radii.small)
         .hover(t.hover)
-        .focusable(true)
+        // A hidden control must not take keyboard focus; activating the tab reveals it.
+        .focusable(active)
         .focus_ring(
             t.metrics.focus_ring_width,
             t.metrics.focus_ring_gap,
             t.focus_ring,
         )
         .child(text("×").font(t.fonts.small).color(t.text_muted))
-        .on_press_tx(move |s, tx| effects::dispatch(s, Action::OpenTabClose(index), tx))
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::OpenTabClose(index), tx));
+    if active {
+        button
+    } else {
+        // Paint-only: the slot keeps its width, so chips do not jump when hovered.
+        button.group_opacity(0.0, 1.0)
+    }
 }
 
 fn add_button(s: &State) -> El {

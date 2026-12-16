@@ -16,6 +16,7 @@ mod request_editor;
 mod request_history;
 mod response;
 mod sidebar;
+mod tab_row;
 mod tabs;
 mod timing;
 mod toast;
@@ -28,10 +29,26 @@ use apix_core::Method;
 use rune::{Align, Side};
 use rune_kit::{PopupItem, PopupList};
 
+use crate::ai::AiState;
 use crate::commands::{self, CommandId};
 use crate::effects;
 use crate::state::{Action, State};
 use crate::theme::{Theme, layout};
+
+/// Every content type the app offers: the body's type menu and a Content-Type header's
+/// suggestion menu share this one list.
+const CONTENT_TYPES: [&str; 10] = [
+    "application/json",
+    "application/xml",
+    "application/graphql-response+json",
+    "application/x-www-form-urlencoded",
+    "application/vnd.api+json",
+    "application/problem+json",
+    "text/plain",
+    "text/html",
+    "text/csv",
+    "application/octet-stream",
+];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = &s.theme;
@@ -46,33 +63,52 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // titlebar row so the controls stay centred on it.
     cx.titlebar_height(layout::TITLEBAR * s.zoom.max(1.0));
     let clearance = window_controls_clearance(cx, &s.theme, s.zoom);
-    let sidebar_open = s.sidebar.pane.is_open();
+    let ai_open = s.ai.open && !s.prefs.ai_disabled;
+    let sidebar_width = s.sidebar.pane.shown_width();
+    // The AI panel gives way first, then the sidebar: both are derived from the window width
+    // for this frame only, so widening the window brings them back without touching the saved
+    // sidebar preference.
+    let sidebar_visible = s.sidebar.pane.is_open()
+        && (!ai_open || AiState::sidebar_fits(window_width, sidebar_width));
+    let ai_width = AiState::clamp_width(s.ai.width, window_width, sidebar_width);
     let main_clearance = Clearance {
-        leading: if sidebar_open {
+        leading: if sidebar_visible {
             t.spacing.large
         } else {
             clearance.leading
         },
         trailing: clearance.trailing,
     };
+    // The URL bar sits below the tab strip, so the traffic lights never overlap it.
+    let url_bar_clearance = Clearance {
+        leading: t.spacing.large,
+        trailing: clearance.trailing,
+    };
+    let main_width = window_width / s.zoom
+        - if sidebar_visible { sidebar_width } else { 0.0 }
+        - if ai_open { ai_width } else { 0.0 };
+    let compact_url_bar = main_width < layout::COMPACT_URL_BAR_WIDTH;
     let main = col()
         .key("main")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .child(tabs::view(s, main_clearance))
-        .child(url_bar::view(s, main_clearance))
+        .child(url_bar::view(s, url_bar_clearance, compact_url_bar))
         .child(hairline(t))
-        .child(request_editor::view(s, frame_height))
-        .child(request_resize_grip(s))
+        .child(request_editor::view(s, frame_height, main_width))
+        .child(request_resize_grip(
+            s,
+            request_editor::height(s, frame_height, main_width),
+        ))
         .child(response::view(s));
-    let mut app = row()
-        .key("app")
-        .fill(t.bg)
-        .child(sidebar::view(s, clearance))
-        .child(main);
-    if s.ai.open && !s.prefs.ai_disabled {
-        app = app.child(ai_panel::view(s));
+    let mut app = row().key("app").fill(t.bg);
+    if !(s.sidebar.pane.is_open() && !sidebar_visible) {
+        app = app.child(sidebar::view(s, clearance));
+    }
+    app = app.child(main);
+    if ai_open {
+        app = app.child(ai_panel::view(s, ai_width));
     }
     let base = app;
 
@@ -95,10 +131,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.request_history_open {
         layers.extend(request_history::view(s, panel_height));
     }
-    if !s.sidebar.confirm_delete.is_empty() {
+    if s.empty_trash_confirm {
         layers.extend(confirm_delete::view(s, panel_height));
     }
     sidebar::context_menu_layer(s, &mut layers);
+    environment::menu_layer(s, &mut layers);
+    headers::menu_layer(s, &mut layers);
+    timing::breakdown_layer(s, &mut layers);
     if s.history_menu {
         let menu_height = (frame_height - layout::TITLEBAR - 74.0 - 24.0).max(160.0);
         layers.extend(history::menu(s, menu_height));
@@ -138,14 +177,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .on_close(|s: &mut State| s.body_mode_menu = false)
         .build(&s.kit, &mut layers);
-    const CONTENT_TYPES: [&str; 6] = [
-        "application/json",
-        "text/plain",
-        "application/xml",
-        "text/html",
-        "application/x-www-form-urlencoded",
-        "application/octet-stream",
-    ];
     PopupList::new("content-type-menu", "body-content-type-select")
         .open(
             s.content_type_menu
@@ -156,7 +187,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         )
         .side(Side::Bottom)
         .align(Align::Start)
-        .width(300.0)
+        .width(crate::theme::request_editor::CONTENT_TYPE_MENU_WIDTH)
         .items(
             CONTENT_TYPES
                 .into_iter()
@@ -194,17 +225,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .on_close(|s: &mut State| s.ai.model_menu = false)
         .build(&s.kit, &mut layers);
-    const HEADER_CONTENT_TYPES: [&str; 9] = [
-        "application/json",
-        "application/xml",
-        "application/graphql-response+json",
-        "application/x-www-form-urlencoded",
-        "application/vnd.api+json",
-        "application/problem+json",
-        "text/plain",
-        "text/html",
-        "text/csv",
-    ];
     for (index, header) in s.draft.headers.iter().enumerate() {
         if header.name.text.eq_ignore_ascii_case("content-type") {
             PopupList::new(
@@ -216,7 +236,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .align(Align::Start)
             .width(crate::theme::request_editor::CONTENT_TYPE_MENU_WIDTH)
             .items(
-                HEADER_CONTENT_TYPES
+                CONTENT_TYPES
                     .into_iter()
                     .map(|kind| PopupItem::new(kind, kind)),
             )
@@ -264,7 +284,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     )
 }
 
-fn request_resize_grip(s: &State) -> El {
+fn request_resize_grip(s: &State, height: f32) -> El {
     row()
         .key("request-response-resize-grip")
         .role("separator")
@@ -275,8 +295,8 @@ fn request_resize_grip(s: &State) -> El {
         .cursor(Cursor::ResizeRow)
         .child(el().w_full().h(1.0).fill(s.theme.border))
         .on_drag(
-            |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
-                Phase::Down => drag.data = s.request_editor_height,
+            move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
+                Phase::Down => drag.data = height,
                 Phase::Move => {
                     tx.instant();
                     effects::dispatch(s, Action::RequestEditorHeight(drag.data + drag.dy), tx);
@@ -290,6 +310,7 @@ fn request_resize_grip(s: &State) -> El {
                 }
             },
         )
+        .on_double_press_tx(|s, tx| effects::dispatch(s, Action::RequestEditorHeightReset, tx))
 }
 
 /// Space the window's own controls take at each end of the titlebar band. Whichever pane sits

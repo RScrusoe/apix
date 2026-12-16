@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use apix_core::Request;
 use apix_http::SendError;
 
-use crate::transport::{Cancel, Done, Reply, Transport};
+use crate::transport::{Cancel, Done, Reply, SendConfig, Transport};
 
 type Outcome = Result<Reply, SendError>;
 
@@ -57,7 +57,7 @@ impl FakeTransport {
 }
 
 impl Transport for FakeTransport {
-    fn send(&self, request: Request, _max_body_bytes: u64, done: Done) -> Cancel {
+    fn send(&self, request: Request, _config: SendConfig, done: Done) -> Cancel {
         let outcome = {
             let mut script = self.script.lock().unwrap();
             script.sent.push(request);

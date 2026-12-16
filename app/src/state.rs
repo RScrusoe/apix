@@ -17,6 +17,7 @@ use crate::environment::{self, EnvironmentSet, VariableEdit};
 use crate::history::{self, Entry, History};
 use crate::paths::Paths;
 use crate::prefs::{self, Preferences};
+use crate::redact;
 use crate::request_editor::{self, AuthKind, BodyMode, Draft, Tab as RequestTab};
 use crate::sidebar::{self, OpenRequest, PendingSave, Sidebar};
 use crate::tabs::{self, OpenTab};
@@ -24,6 +25,10 @@ use crate::theme::Theme;
 use crate::transport::{Cancel, Reply};
 
 pub const TICK: Duration = Duration::from_millis(100);
+/// How long a toast stays up before it dismisses itself.
+pub const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+/// Commands the palette remembers under Recent.
+pub const RECENT_COMMANDS: usize = 5;
 /// Typing pause before a find runs, so every keystroke doesn't scan the response.
 pub const FIND_DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -40,6 +45,16 @@ pub struct ResponseCookie {
     pub value: String,
     pub attributes: Vec<(String, Option<String>)>,
     pub raw: String,
+}
+
+/// Headers listed on the response Headers tab.
+pub fn response_header_count(headers: &[(String, String)]) -> usize {
+    headers.len()
+}
+
+/// Cookies listed on the response Cookies tab.
+pub fn response_cookie_count(headers: &[(String, String)]) -> usize {
+    parse_response_cookies(headers).len()
 }
 
 pub fn parse_response_cookies(headers: &[(String, String)]) -> Vec<ResponseCookie> {
@@ -76,6 +91,73 @@ pub fn parse_response_cookies(headers: &[(String, String)]) -> Vec<ResponseCooki
         .collect()
 }
 
+/// An attribute of a `Set-Cookie` value (`Domain`, `Path`, `Expires`, …), empty when absent.
+pub fn cookie_attribute(cookie: &ResponseCookie, name: &str) -> String {
+    cookie
+        .attributes
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+/// The two tables of the response pane, so a menu row and the view that draws it can never
+/// disagree about what a column holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseTableKind {
+    Headers,
+    Cookies,
+}
+
+impl ResponseTableKind {
+    /// Column titles, in display order.
+    pub fn columns(self) -> &'static [&'static str] {
+        match self {
+            Self::Headers => &["Name", "Value"],
+            Self::Cookies => &["Name", "Value", "Domain", "Path", "Expires"],
+        }
+    }
+
+    /// How many rows the reply has in this table.
+    pub fn len(self, reply: &Reply) -> usize {
+        match self {
+            Self::Headers => reply.response.headers.len(),
+            Self::Cookies => response_cookie_count(&reply.response.headers),
+        }
+    }
+
+    /// Row `index` as one string per column, empty attributes as "".
+    pub fn row(self, reply: &Reply, index: usize) -> Option<Vec<String>> {
+        match self {
+            Self::Headers => reply
+                .response
+                .headers
+                .get(index)
+                .map(|(name, value)| vec![name.clone(), value.clone()]),
+            Self::Cookies => {
+                let cookies = parse_response_cookies(&reply.response.headers);
+                let cookie = cookies.get(index)?;
+                Some(vec![
+                    cookie.name.clone(),
+                    cookie.value.clone(),
+                    cookie_attribute(cookie, "Domain"),
+                    cookie_attribute(cookie, "Path"),
+                    cookie_attribute(cookie, "Expires"),
+                ])
+            }
+        }
+    }
+}
+
+/// An open context menu on a response table: which table, row and column, and where it opened.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponseTableMenu {
+    pub kind: ResponseTableKind,
+    pub row: usize,
+    pub column: usize,
+    pub point: PointerPress,
+}
+
 pub enum Flight {
     Idle,
     Sending {
@@ -92,8 +174,35 @@ pub enum Outcome {
     Failed(SendError),
 }
 
+/// What the palette is scoped to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteScope {
+    All,
+    /// Only the workspace's requests, from ⌘P.
+    Requests,
+}
+
 pub struct Palette {
     pub selected: usize,
+    pub scope: PaletteScope,
+}
+
+/// What running a palette row does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteItem {
+    Command(CommandId),
+    /// Opens this sidebar row (a request's node id).
+    Request(String),
+    /// Makes this environment active.
+    Environment(String),
+}
+
+/// One row of the palette: its group heading, its title and what it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub group: String,
+    pub title: String,
+    pub item: PaletteItem,
 }
 
 pub struct ResponseFind {
@@ -111,6 +220,94 @@ pub struct PendingFind {
     pub query: String,
     /// When to run it; `None` once sent, while its results are on the way.
     pub due: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+pub struct ToastAction {
+    pub label: String,
+    pub action: Action,
+}
+
+/// A short-lived notice with a tone and an optional action, like "Deleted 'X' · Undo".
+pub struct Toast {
+    pub text: String,
+    pub tone: ToastTone,
+    pub action: Option<ToastAction>,
+    /// Clock seconds when it goes; `None` while the countdown is paused or not yet armed.
+    pub due: Option<f64>,
+    /// Seconds left when the pointer froze the countdown; `None` when not paused.
+    pub remaining: Option<f64>,
+    /// The pointer is over the toast, so the countdown must not run.
+    pub hovered: bool,
+}
+
+impl Toast {
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: ToastTone::Info,
+            action: None,
+            due: None,
+            remaining: None,
+            hovered: false,
+        }
+    }
+
+    pub fn success(text: impl Into<String>) -> Self {
+        Self {
+            tone: ToastTone::Success,
+            ..Self::info(text)
+        }
+    }
+
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self {
+            tone: ToastTone::Warning,
+            ..Self::info(text)
+        }
+    }
+
+    pub fn danger(text: impl Into<String>) -> Self {
+        Self {
+            tone: ToastTone::Danger,
+            ..Self::info(text)
+        }
+    }
+
+    pub fn with_action(mut self, label: impl Into<String>, action: Action) -> Self {
+        self.action = Some(ToastAction {
+            label: label.into(),
+            action,
+        });
+        self
+    }
+}
+
+impl From<&str> for Toast {
+    fn from(text: &str) -> Self {
+        Self::info(text)
+    }
+}
+
+impl From<String> for Toast {
+    fn from(text: String) -> Self {
+        Self::info(text)
+    }
+}
+
+impl std::ops::Deref for Toast {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
 }
 
 impl Default for ResponseFind {
@@ -135,6 +332,11 @@ pub struct State {
     pub flight: Flight,
     pub next_request_id: u64,
     pub outcome: Option<Outcome>,
+    /// The last finished reply, kept on screen (dimmed) while a re-send is in flight and
+    /// collapsible under an error.
+    pub previous: Option<Reply>,
+    /// Whether the previous reply's disclosure under an error is expanded.
+    pub previous_open: bool,
     pub find: ResponseFind,
     pub tab: Tab,
     pub request_tab: RequestTab,
@@ -144,15 +346,21 @@ pub struct State {
     /// UI scale, `1.0` at the default size.
     pub zoom: f32,
     pub wrap: bool,
-    pub request_editor_height: f32,
+    /// `None` has no cap; `Some` is the upper bound the user dragged to. The pane hugs its
+    /// content below either.
+    pub request_editor_height: Option<f32>,
     pub body_mode_menu: bool,
     pub content_type_menu: bool,
     pub content_type_header_menu: Option<usize>,
     pub palette: Option<Palette>,
+    /// The last commands run, newest first, for the palette's Recent group.
+    pub recent: Vec<CommandId>,
     /// Lives outside `palette` so the input's edit accessor never has to unwrap.
     pub palette_query: TextEdit,
     pub cheat_sheet: bool,
-    pub notice: Option<String>,
+    /// The cheat sheet's search text.
+    pub cheat_query: TextEdit,
+    pub notice: Option<Toast>,
     pub runner: Option<Runner>,
     pub cancel: Option<Cancel>,
     /// `None` keeps tests and scenes away from the real disk.
@@ -165,18 +373,31 @@ pub struct State {
     pub history_menu: bool,
     pub request_history: crate::request_history::RequestHistory,
     pub request_history_open: bool,
+    /// Search text and selected row (a real index into the history) of the history modal.
+    pub request_history_query: TextEdit,
+    pub request_history_selected: Option<usize>,
     /// The history file is read on first use, never at startup.
     pub request_history_loaded: bool,
     pub trash_open: bool,
     pub trash_entries: Vec<crate::trash::TrashEntry>,
+    /// The "Empty trash?" confirmation is up.
+    pub empty_trash_confirm: bool,
     pub environment_editor: bool,
+    /// The environment dropdown under the tab row.
+    pub environment_menu: bool,
+    /// The environment being renamed inline in the dialog's list, and its edit buffer.
+    pub environment_rename: Option<String>,
+    pub environment_rename_edit: TextEdit,
     pub environments: EnvironmentSet,
     pub environment_path: Option<std::path::PathBuf>,
     pub environment_name: TextEdit,
     pub environment_rows: Vec<VariableEdit>,
+    /// Selection and column widths of the dialog's variable table.
+    pub environment_table: rune_kit::TableState,
     pub preferences: bool,
     pub kept_edit: TextEdit,
     pub max_edit: TextEdit,
+    pub timeout_edit: TextEdit,
     /// Unix seconds; injectable so relative timestamps are stable in tests and scenes.
     pub clock: fn() -> u64,
     pub ai: crate::ai::AiState,
@@ -186,6 +407,16 @@ pub struct State {
     /// Every open request tab; the active one's session is the fields above.
     pub tabs: Vec<OpenTab>,
     pub active_tab: usize,
+    /// Closed blocks of the response body currently shown.
+    pub folds: crate::fold::FoldState,
+    /// The pointer is over the inline timing bar, so its breakdown is open.
+    pub timing_hover: bool,
+    /// Selection, sort and keyboard cursor of the response Headers table.
+    pub response_headers_table: rune_kit::TableState,
+    /// The same for the response Cookies table.
+    pub response_cookies_table: rune_kit::TableState,
+    /// The row context menu of either response table, when open.
+    pub response_table_menu: Option<ResponseTableMenu>,
 }
 
 fn unix_now() -> u64 {
@@ -213,6 +444,8 @@ impl State {
             flight: Flight::Idle,
             next_request_id: 0,
             outcome: None,
+            previous: None,
+            previous_open: false,
             find: ResponseFind::default(),
             tab: Tab::Body,
             request_tab: RequestTab::Headers,
@@ -221,13 +454,15 @@ impl State {
             method_menu_active: 0,
             zoom: crate::zoom::DEFAULT,
             wrap: true,
-            request_editor_height: prefs::DEFAULT_REQUEST_EDITOR_HEIGHT,
+            request_editor_height: None,
             body_mode_menu: false,
             content_type_menu: false,
             content_type_header_menu: None,
             palette: None,
+            recent: Vec::new(),
             palette_query: TextEdit::new(""),
             cheat_sheet: false,
+            cheat_query: TextEdit::new(""),
             notice: None,
             runner: None,
             cancel: None,
@@ -240,23 +475,36 @@ impl State {
             history_menu: false,
             request_history: crate::request_history::RequestHistory::default(),
             request_history_open: false,
+            request_history_query: TextEdit::new(""),
+            request_history_selected: None,
             request_history_loaded: false,
             trash_open: false,
             trash_entries: Vec::new(),
+            empty_trash_confirm: false,
             environment_editor: false,
+            environment_menu: false,
+            environment_rename: None,
+            environment_rename_edit: TextEdit::new(""),
             environments: EnvironmentSet::default(),
             environment_path: None,
             environment_name: TextEdit::new(""),
             environment_rows: Vec::new(),
+            environment_table: rune_kit::TableState::new(),
             preferences: false,
             kept_edit: TextEdit::new(""),
             max_edit: TextEdit::new(""),
+            timeout_edit: TextEdit::new(""),
             clock: unix_now,
             ai: crate::ai::AiState::default(),
             themes: Vec::new(),
             themes_loaded: false,
             tabs: vec![OpenTab::default()],
             active_tab: 0,
+            folds: crate::fold::FoldState::default(),
+            timing_hover: false,
+            response_headers_table: rune_kit::TableState::new().key("headers"),
+            response_cookies_table: rune_kit::TableState::new().key("cookies"),
+            response_table_menu: None,
         }
     }
 }
@@ -312,6 +560,10 @@ pub enum Action {
     },
     Tick(f64),
     SelectTab(Tab),
+    ToggleFold(usize),
+    FoldAll,
+    UnfoldAll,
+    TogglePreviousResponse,
     SelectRequestTab(RequestTab),
     OpenTabNew,
     OpenTabClose(usize),
@@ -323,6 +575,7 @@ pub enum Action {
     PasteCurl(String),
     PostmanFile(Result<String, String>),
     PostmanExported(Result<String, String>),
+    BodySaved(Result<String, String>),
     AddHeader,
     RemoveHeader(usize),
     ToggleHeader(usize),
@@ -332,6 +585,7 @@ pub enum Action {
     RemovePathParam(usize),
     TogglePathParam(usize),
     SetAuthKind(AuthKind),
+    ToggleAuthReveal,
     ToggleApiKeyLocation,
     SetBodyMode(BodyMode),
     SetContentType(String),
@@ -345,17 +599,28 @@ pub enum Action {
     ChooseBinaryFile,
     BinaryFile(Option<std::path::PathBuf>),
     RequestEditorHeight(f32),
+    RequestEditorHeightReset,
     RequestEditorHeightSettled,
     AddFormField,
     RemoveFormField(usize),
     AddPart,
     RemovePart(usize),
-    TogglePartFile(usize),
+    SetPartFile {
+        index: usize,
+        file: bool,
+    },
+    ChoosePartFile(usize),
+    PartFile {
+        index: usize,
+        path: std::path::PathBuf,
+    },
     TogglePart(usize),
+    FormatBody,
     PaletteMove(isize),
     PaletteReset,
     PaletteRunSelected,
     PaletteRun(CommandId),
+    PaletteRunItem(PaletteItem),
     Dismiss,
     /// The window is closing: flush anything still waiting to reach disk.
     Quit,
@@ -364,7 +629,6 @@ pub enum Action {
     ClickNode(String),
     RenameCommit,
     RenameCancel,
-    ConfirmDelete,
     SidebarContextMenu {
         id: String,
         point: PointerPress,
@@ -376,7 +640,11 @@ pub enum Action {
     CutItem,
     PasteItem,
     RequestDragStart(String),
-    RequestDragTarget(Option<String>),
+    RequestDragTarget {
+        id: Option<String>,
+        row: Option<usize>,
+        side: crate::sidebar::DropSide,
+    },
     RequestDragPoint([f32; 2]),
     RequestDragEnd(bool),
     SidebarWidth(f32),
@@ -384,6 +652,12 @@ pub enum Action {
     SidebarWidthReset,
     SetKept(u32),
     SetMaxResponseMb(u32),
+    /// The cap's +/- buttons: moves it and keeps the input in step.
+    StepMaxResponse(i32),
+    SetTimeout(u64),
+    ToggleVerifyTls,
+    ToggleFollowRedirects,
+    SetEditorFontSize(f32),
     CopyThemePrompt,
     CopyThemePath,
     ReloadTheme,
@@ -393,18 +667,34 @@ pub enum Action {
     EnvironmentMenu(bool),
     RequestHistoryOpen(bool),
     RequestHistoryReopen(usize),
+    RequestHistorySelect(usize),
+    RequestHistoryMove(isize),
+    RequestHistorySubmit,
     RequestHistoryClear,
     SetRequestHistoryKept(u32),
     TrashOpen(bool),
     TrashRestore(usize),
     TrashEmpty,
+    /// Puts trashed entries back where they came from (the undo toast's action).
+    UndoDelete(Vec<crate::trash::TrashEntry>),
+    /// Asks before emptying Trash for good.
+    TrashEmptyAsk,
     EnvironmentSelect(String),
+    EnvironmentClear,
+    EnvironmentMenuToggle,
     EnvironmentAdd,
     EnvironmentRemove,
-    EnvironmentNameCommit,
+    EnvironmentRenameStart(String),
+    EnvironmentRenameCommit,
+    EnvironmentRenameCancel,
     AddEnvironmentVariable,
     RemoveEnvironmentVariable(usize),
+    ToggleEnvironmentVariableEnabled(usize),
+    ToggleEnvironmentVariableSecret(usize),
+    RevealEnvironmentVariable(usize),
     TreeKey(String),
+    /// The sidebar filter box changed; re-applies its text to the tree.
+    SidebarFilter,
     AiToggle,
     AiSend,
     AiCancel,
@@ -413,6 +703,8 @@ pub enum Action {
     AiWidthReset,
     AiModelMenu(bool),
     AiModelSelect(Option<String>),
+    /// Open or close the raw-JSON disclosure of one tool card.
+    AiToolToggle(String),
     SetAiDisabled(bool),
     ThemeSelect(String),
     ThemeDelete(String),
@@ -425,6 +717,21 @@ pub enum Action {
         generation: u64,
     },
     AiFailed(String),
+    /// Copy one cell of a response table (the row menu's "Copy value").
+    CopyResponseCell {
+        kind: ResponseTableKind,
+        row: usize,
+        column: usize,
+    },
+    /// Copy a whole response table row, columns joined by tabs.
+    CopyResponseRow {
+        kind: ResponseTableKind,
+        row: usize,
+    },
+    /// Copy the error card's text (class, hint and technical detail).
+    CopyErrorDetails(String),
+    /// The pointer entered or left the toast; the countdown pauses while it is over it.
+    ToastHover(bool),
 }
 
 pub enum Effect {
@@ -435,6 +742,12 @@ pub enum Effect {
     },
     Cancel,
     Copy(String),
+    /// Read the clipboard and paste it as a cURL request.
+    PasteCurl,
+    SaveBody {
+        text: String,
+        file_name: String,
+    },
     WakeAfter(Duration),
     OpenPostman,
     ExportPostman {
@@ -442,6 +755,7 @@ pub enum Effect {
         file_name: String,
     },
     ChooseBinaryFile,
+    ChoosePartFile(usize),
     FindResponse {
         query: String,
         generation: u64,
@@ -478,6 +792,19 @@ impl State {
         }
     }
 
+    /// The reply the response pane is showing: the previous one while a re-send runs, or under
+    /// an error when its disclosure is open, otherwise the finished reply.
+    pub fn shown_reply(&self) -> Option<&Reply> {
+        if self.is_sending() {
+            return self.previous.as_ref();
+        }
+        match &self.outcome {
+            Some(Outcome::Done(reply)) => Some(reply),
+            Some(Outcome::Failed(_)) if self.previous_open => self.previous.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn has_url(&self) -> bool {
         !self.url.text.trim().is_empty()
     }
@@ -490,19 +817,110 @@ impl State {
             || self.request_history_open
             || self.trash_open
             || self.environment_editor
+            || self.environment_menu
             || self.method_menu
             || self.body_mode_menu
             || self.content_type_menu
             || self.content_type_header_menu.is_some()
             || self.sidebar.context_point.is_some()
-            || !self.sidebar.confirm_delete.is_empty()
+            || self.empty_trash_confirm
     }
 
-    pub fn palette_matches(&self) -> Vec<&'static commands::Command> {
-        commands::ranked(&self.palette_query.text)
-            .into_iter()
-            .filter(|command| !(self.prefs.ai_disabled && command.id.is_ai()))
-            .collect()
+    /// Every row the palette shows, in order, grouped by source: Recent, the command
+    /// groups, Requests and Environments. Hidden when disabled, so ↑/↓ never lands on a
+    /// row that cannot run.
+    pub fn palette_matches(&self) -> Vec<PaletteEntry> {
+        use commands::CommandGroup;
+
+        let scope = self
+            .palette
+            .as_ref()
+            .map_or(PaletteScope::All, |palette| palette.scope);
+        let query = self.palette_query.text.trim().to_lowercase();
+        let mut entries: Vec<PaletteEntry> = Vec::new();
+        let mut already: Vec<CommandId> = Vec::new();
+        if scope == PaletteScope::All {
+            if query.is_empty() {
+                for id in &self.recent {
+                    if !self.command_available(*id) {
+                        continue;
+                    }
+                    entries.push(PaletteEntry {
+                        group: "Recent".into(),
+                        title: commands::command(*id).title.into(),
+                        item: PaletteItem::Command(*id),
+                    });
+                    already.push(*id);
+                }
+            }
+            // `ranked` is the scorer: it decides both membership (no loose subsequences)
+            // and the order inside each group.
+            let ordered = commands::ranked(&query);
+            for group in CommandGroup::ALL {
+                for command in ordered.iter().filter(|command| {
+                    command.group == group
+                        && !already.contains(&command.id)
+                        && self.command_available(command.id)
+                }) {
+                    entries.push(PaletteEntry {
+                        group: group.title().into(),
+                        title: command.title.into(),
+                        item: PaletteItem::Command(command.id),
+                    });
+                }
+            }
+            for environment in self
+                .environments
+                .environments
+                .iter()
+                .filter(|env| query.is_empty() || env.name.to_lowercase().contains(&query))
+            {
+                entries.push(PaletteEntry {
+                    group: "Environments".into(),
+                    title: environment.name.clone(),
+                    item: PaletteItem::Environment(environment.name.clone()),
+                });
+            }
+        }
+        for id in self.request_ids() {
+            let Some(node) = self.sidebar.tree.get(&id) else {
+                continue;
+            };
+            if !query.is_empty() && commands::match_score(&query, &node.name).is_none() {
+                continue;
+            }
+            entries.push(PaletteEntry {
+                group: "Requests".into(),
+                title: node.name.clone(),
+                item: PaletteItem::Request(id),
+            });
+        }
+        entries
+    }
+
+    /// Whether a command can run now and is not hidden by a disabled feature.
+    fn command_available(&self, id: CommandId) -> bool {
+        !(self.prefs.ai_disabled && id.is_ai()) && commands::is_enabled(self, id)
+    }
+
+    /// Every request in the workspace tree, depth first, whether or not its folder is open.
+    fn request_ids(&self) -> Vec<String> {
+        let tree = &self.sidebar.tree;
+        let mut ids: Vec<String> = tree
+            .children(None)
+            .flat_map(|root| tree.subtree(root))
+            .filter(|node| node.is_request())
+            .map(|node| node.id())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The monospace style, scaled by the editor font size preference.
+    pub fn mono_font(&self) -> rune::TextStyle {
+        let mut font = self.theme.fonts.mono;
+        font.size = self.prefs.editor_font_size;
+        font
     }
 
     fn request(&self) -> Request {
@@ -570,13 +988,18 @@ fn paste_curl(s: &mut State, text: &str) -> Vec<Effect> {
                 }
             }
             s.outcome = None;
-            s.notice = Some(if parsed.notes.is_empty() {
-                format!("Pasted {source_name} request")
-            } else {
-                parsed.notes.join(" · ")
-            });
+            s.previous = None;
+            s.previous_open = false;
+            s.notice = Some(
+                if parsed.notes.is_empty() {
+                    format!("Pasted {source_name} request")
+                } else {
+                    parsed.notes.join(" · ")
+                }
+                .into(),
+            );
         }
-        Err(error) => s.notice = Some(format!("Could not parse {source_name}: {error}")),
+        Err(error) => s.notice = Some(format!("Could not parse {source_name}: {error}").into()),
     }
     Vec::new()
 }
@@ -666,14 +1089,14 @@ fn import_postman(s: &mut State, result: Result<String, String>) -> Vec<Effect> 
     let json = match result {
         Ok(json) => json,
         Err(error) => {
-            s.notice = Some(format!("Could not read the collection: {error}"));
+            s.notice = Some(format!("Could not read the collection: {error}").into());
             return Vec::new();
         }
     };
     let imported = match apix_postman::import(&json) {
         Ok(imported) => imported,
         Err(error) => {
-            s.notice = Some(format!("Could not import the collection: {error}"));
+            s.notice = Some(format!("Could not import the collection: {error}").into());
             return Vec::new();
         }
     };
@@ -691,15 +1114,15 @@ fn import_postman(s: &mut State, result: Result<String, String>) -> Vec<Effect> 
             } else {
                 format!("Imported {name} · {warnings} warnings")
             };
-            s.notice = Some(note);
+            s.notice = Some(note.into());
         }
-        Err(error) => s.notice = Some(format!("Could not save the import: {error}")),
+        Err(error) => s.notice = Some(format!("Could not save the import: {error}").into()),
     }
     Vec::new()
 }
 
 pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
-    if !matches!(action, Action::Tick(_)) {
+    if !matches!(action, Action::Tick(_) | Action::ToastHover(_)) {
         s.notice = None;
     }
     match action {
@@ -734,6 +1157,29 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::Tick(now) => tick(s, now),
         Action::SelectTab(tab) => {
             s.tab = tab;
+            s.response_table_menu = None;
+            Vec::new()
+        }
+        Action::ToggleFold(line) => {
+            let lines = s.reply().map(|reply| reply.lines.clone());
+            if let Some(lines) = lines {
+                s.folds.toggle(&lines, line);
+            }
+            Vec::new()
+        }
+        Action::FoldAll => {
+            let lines = s.reply().map(|reply| reply.lines.clone());
+            if let Some(lines) = lines {
+                s.folds.fold_all(&lines);
+            }
+            Vec::new()
+        }
+        Action::UnfoldAll => {
+            s.folds.unfold_all();
+            Vec::new()
+        }
+        Action::TogglePreviousResponse => {
+            s.previous_open = !s.previous_open;
             Vec::new()
         }
         Action::SelectRequestTab(tab) => {
@@ -750,7 +1196,9 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         }
         Action::OpenTabClose(index) => {
             if !tabs::close(s, index) {
-                s.notice = Some("Cancel the running request before closing its tab".to_string());
+                s.notice = Some(Toast::warning(
+                    "Cancel the running request before closing its tab",
+                ));
             }
             Vec::new()
         }
@@ -787,10 +1235,23 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::PasteCurl(text) => paste_curl(s, &text),
         Action::PostmanFile(result) => import_postman(s, result),
         Action::PostmanExported(result) => {
-            s.notice = Some(match result {
-                Ok(path) => format!("Exported Postman collection to {path}"),
-                Err(error) => format!("Could not export Postman collection: {error}"),
-            });
+            s.notice = Some(
+                match result {
+                    Ok(path) => format!("Exported Postman collection to {path}"),
+                    Err(error) => format!("Could not export Postman collection: {error}"),
+                }
+                .into(),
+            );
+            Vec::new()
+        }
+        Action::BodySaved(result) => {
+            s.notice = Some(
+                match result {
+                    Ok(path) => format!("Saved response body to {path}"),
+                    Err(error) => format!("Could not save response body: {error}"),
+                }
+                .into(),
+            );
             Vec::new()
         }
         Action::AddHeader => {
@@ -843,6 +1304,11 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         }
         Action::SetAuthKind(kind) => {
             s.draft.auth.kind = kind;
+            s.draft.auth.revealed = false;
+            Vec::new()
+        }
+        Action::ToggleAuthReveal => {
+            s.draft.auth.revealed = !s.draft.auth.revealed;
             Vec::new()
         }
         Action::ToggleApiKeyLocation => {
@@ -893,7 +1359,13 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::RequestEditorHeight(height) => {
-            s.request_editor_height = clamp_request_editor_height(height);
+            s.request_editor_height = Some(clamp_request_editor_height(height));
+            Vec::new()
+        }
+        Action::RequestEditorHeightReset => {
+            s.request_editor_height = None;
+            s.prefs.request_editor_height = None;
+            save_prefs(s);
             Vec::new()
         }
         Action::RequestEditorHeightSettled => {
@@ -924,10 +1396,22 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Action::TogglePartFile(at) => {
-            if let Some(part) = s.draft.body.parts.get_mut(at) {
-                part.file = !part.file;
+        Action::SetPartFile { index, file } => {
+            if let Some(part) = s.draft.body.parts.get_mut(index) {
+                part.file = file;
             }
+            Vec::new()
+        }
+        Action::ChoosePartFile(index) => vec![Effect::ChoosePartFile(index)],
+        Action::PartFile { index, path } => {
+            if let Some(part) = s.draft.body.parts.get_mut(index) {
+                part.file = true;
+                part.value = TextEdit::new(path.to_string_lossy().into_owned());
+            }
+            Vec::new()
+        }
+        Action::FormatBody => {
+            s.draft.format_body();
             Vec::new()
         }
         Action::TogglePart(at) => {
@@ -954,14 +1438,38 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             let matches = s.palette_matches();
             let selected = s.palette.as_ref().map_or(0, |palette| palette.selected);
             match matches.get(selected) {
-                Some(command) => run_from_palette(s, command.id),
+                Some(entry) => match entry.item.clone() {
+                    PaletteItem::Command(id) => run_from_palette(s, id),
+                    item => apply(s, Action::PaletteRunItem(item)),
+                },
                 None => Vec::new(),
             }
         }
         Action::PaletteRun(id) => run_from_palette(s, id),
+        Action::PaletteRunItem(item) => {
+            s.palette = None;
+            match item {
+                PaletteItem::Command(id) => {
+                    if commands::is_enabled(s, id) {
+                        run_command(s, id)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                PaletteItem::Request(id) => sidebar::open_node(s, &id),
+                PaletteItem::Environment(name) => {
+                    s.environment_menu = false;
+                    s.environments.active = Some(name);
+                    sync_environment_rows(s);
+                    persist_environments(s);
+                    Vec::new()
+                }
+            }
+        }
         Action::Dismiss => {
             s.palette = None;
             s.cheat_sheet = false;
+            s.cheat_query.focused = false;
             s.preferences = false;
             s.history_menu = false;
             s.request_history_open = false;
@@ -972,10 +1480,11 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.content_type_menu = false;
             s.find.open = false;
             s.find.query.focused = false;
+            s.response_table_menu = None;
             sidebar::close_context_menu(s);
             s.sidebar.drag_source = None;
             s.sidebar.drag_target = None;
-            s.sidebar.confirm_delete.clear();
+            s.empty_trash_confirm = false;
             persist_environments(s);
             Vec::new()
         }
@@ -1003,8 +1512,8 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             sidebar::cancel_rename(s);
             Vec::new()
         }
-        Action::ConfirmDelete => {
-            sidebar::confirm_delete(s);
+        Action::TrashEmptyAsk => {
+            s.empty_trash_confirm = true;
             Vec::new()
         }
         Action::SidebarContextMenu { id, point } => {
@@ -1039,8 +1548,8 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             sidebar::request_drag_start(s, &id);
             Vec::new()
         }
-        Action::RequestDragTarget(id) => {
-            sidebar::request_drag_target(s, id.as_deref());
+        Action::RequestDragTarget { id, row, side } => {
+            sidebar::request_drag_target(s, id.as_deref(), row, side);
             Vec::new()
         }
         Action::RequestDragPoint(point) => {
@@ -1073,6 +1582,40 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             save_prefs(s);
             Vec::new()
         }
+        Action::StepMaxResponse(delta) => {
+            let current = s.prefs.max_response_mb as i32;
+            let value = (current + delta).clamp(
+                prefs::MIN_MAX_RESPONSE_MB as i32,
+                prefs::MAX_RESPONSE_MB as i32,
+            ) as u32;
+            s.prefs.max_response_mb = value;
+            // The stepper is not the text field: rewrite it so the input always shows the
+            // value that is actually in effect.
+            s.max_edit = TextEdit::new(value.to_string());
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::SetTimeout(seconds) => {
+            s.prefs.request_timeout_s = seconds.clamp(prefs::MIN_TIMEOUT_S, prefs::MAX_TIMEOUT_S);
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::ToggleVerifyTls => {
+            s.prefs.verify_tls = !s.prefs.verify_tls;
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::ToggleFollowRedirects => {
+            s.prefs.follow_redirects = !s.prefs.follow_redirects;
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::SetEditorFontSize(size) => {
+            s.prefs.editor_font_size =
+                size.clamp(prefs::MIN_EDITOR_FONT_SIZE, prefs::MAX_EDITOR_FONT_SIZE);
+            save_prefs(s);
+            Vec::new()
+        }
         Action::CopyThemePrompt => copy_theme_prompt(s),
         Action::CopyThemePath => copy_theme_path(s),
         Action::ReloadTheme => reload_theme(s),
@@ -1090,7 +1633,22 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.request_history_open = open;
             if open {
                 ensure_request_history(s);
+                s.request_history_query = TextEdit::new("");
+                s.request_history_query.focused = true;
+                s.request_history_selected = None;
             }
+            Vec::new()
+        }
+        Action::RequestHistorySelect(at) => {
+            s.request_history_selected = Some(at);
+            Vec::new()
+        }
+        Action::RequestHistoryMove(delta) => {
+            move_request_history_selection(s, delta);
+            Vec::new()
+        }
+        Action::RequestHistorySubmit => {
+            submit_request_history(s);
             Vec::new()
         }
         Action::RequestHistoryReopen(at) => {
@@ -1128,37 +1686,53 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             };
             match crate::trash::restore(&paths, &entry) {
                 Ok(rel) => {
-                    s.notice = Some(format!("Restored {}", entry.name));
+                    s.notice = Some(format!("Restored {}", entry.name).into());
                     s.trash_entries = crate::trash::list(&paths);
                     let id = crate::workspace::node_id(&entry.collection, &rel);
                     sidebar::reload_tree(s, Some(&id));
                 }
-                Err(error) => s.notice = Some(format!("Could not restore: {error}")),
+                Err(error) => s.notice = Some(format!("Could not restore: {error}").into()),
             }
             Vec::new()
         }
         Action::TrashEmpty => {
+            s.empty_trash_confirm = false;
             if let Some(paths) = &s.paths
                 && let Err(error) = crate::trash::empty(paths)
             {
-                s.notice = Some(format!("Could not empty Trash: {error}"));
+                s.notice = Some(format!("Could not empty Trash: {error}").into());
             }
             s.trash_entries.clear();
             Vec::new()
         }
+        Action::UndoDelete(entries) => undo_delete(s, entries),
         Action::EnvironmentMenu(open) => {
             s.environment_editor = open;
+            s.environment_menu = false;
             if open {
                 s.url.focused = false;
                 s.environment_name = TextEdit::new("");
                 sync_environment_rows(s);
             } else {
+                s.environment_rename = None;
                 persist_environments(s);
             }
             Vec::new()
         }
+        Action::EnvironmentMenuToggle => {
+            s.environment_menu = !s.environment_menu;
+            Vec::new()
+        }
         Action::EnvironmentSelect(name) => {
+            s.environment_menu = false;
             s.environments.active = Some(name);
+            sync_environment_rows(s);
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::EnvironmentClear => {
+            s.environment_menu = false;
+            s.environments.active = None;
             sync_environment_rows(s);
             persist_environments(s);
             Vec::new()
@@ -1196,28 +1770,49 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             persist_environments(s);
             Vec::new()
         }
-        Action::EnvironmentNameCommit => {
-            let new_name = s.environment_name.text.trim().to_string();
-            if new_name.is_empty() {
-                sync_environment_rows(s);
+        Action::EnvironmentRenameStart(name) => {
+            s.environment_rename = Some(name.clone());
+            s.environment_rename_edit = TextEdit::new(&name);
+            s.environment_rename_edit.focused = true;
+            Vec::new()
+        }
+        Action::EnvironmentRenameCommit => {
+            let Some(from) = s.environment_rename.take() else {
+                return Vec::new();
+            };
+            let new_name = s.environment_rename_edit.text.trim().to_string();
+            if new_name.is_empty() || new_name == from {
                 return Vec::new();
             }
-            let old_name = s.environments.active.clone();
-            if let Some(active) = old_name.clone()
-                && let Some(env) = s
-                    .environments
-                    .environments
-                    .iter_mut()
-                    .find(|env| env.name == active)
+            if s.environments
+                .environments
+                .iter()
+                .any(|env| env.name == new_name)
+            {
+                s.notice = Some("An environment with that name already exists".into());
+                s.environment_rename = Some(from);
+                return Vec::new();
+            }
+            if let Some(env) = s
+                .environments
+                .environments
+                .iter_mut()
+                .find(|env| env.name == from)
             {
                 env.name = new_name.clone();
             }
-            s.environments.active = Some(new_name);
-            s.environment_name = TextEdit::new("");
+            if s.environments.active.as_deref() == Some(from.as_str()) {
+                s.environments.active = Some(new_name);
+            }
             persist_environments(s);
             Vec::new()
         }
+        Action::EnvironmentRenameCancel => {
+            s.environment_rename = None;
+            Vec::new()
+        }
         Action::AddEnvironmentVariable => {
+            let variable = environment::Variable::default();
             if let Some(active) = s.environments.active.clone()
                 && let Some(env) = s
                     .environments
@@ -1225,15 +1820,33 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
                     .iter_mut()
                     .find(|env| env.name == active)
             {
-                env.variables.push(environment::Variable {
-                    name: String::new(),
-                    value: String::new(),
-                });
-                s.environment_rows.push(VariableEdit {
-                    name: TextEdit::new(""),
-                    value: TextEdit::new(""),
-                });
+                env.variables.push(variable.clone());
+                s.environment_rows
+                    .push(VariableEdit::from_variable(&variable));
                 persist_environments(s);
+            }
+            Vec::new()
+        }
+        Action::ToggleEnvironmentVariableEnabled(at) => {
+            if let Some(row) = s.environment_rows.get_mut(at) {
+                row.enabled = !row.enabled;
+            }
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::ToggleEnvironmentVariableSecret(at) => {
+            if let Some(row) = s.environment_rows.get_mut(at) {
+                row.secret = !row.secret;
+                if !row.secret {
+                    row.revealed = false;
+                }
+            }
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::RevealEnvironmentVariable(at) => {
+            if let Some(row) = s.environment_rows.get_mut(at) {
+                row.revealed = !row.revealed;
             }
             Vec::new()
         }
@@ -1253,6 +1866,10 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::TreeKey(id) => sidebar::open_node(s, &id),
+        Action::SidebarFilter => {
+            sidebar::apply_filter(s);
+            Vec::new()
+        }
         Action::AiToggle => {
             if s.prefs.ai_disabled {
                 return Vec::new();
@@ -1273,7 +1890,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             vec![Effect::AiSend { text }]
         }
         Action::AiWidth(width) => {
-            s.ai.width = crate::ai::AiState::clamp_width(width);
+            s.ai.width = crate::ai::AiState::requested_width(width);
             Vec::new()
         }
         Action::AiWidthSettled => {
@@ -1294,6 +1911,14 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::AiModelSelect(model) => {
             s.ai.model_choice = model;
             s.ai.model_menu = false;
+            Vec::new()
+        }
+        Action::AiToolToggle(id) => {
+            s.ai.tool_open = if s.ai.tool_open.as_deref() == Some(id.as_str()) {
+                None
+            } else {
+                Some(id)
+            };
             Vec::new()
         }
         Action::ThemeSelect(id) => select_theme(s, &id),
@@ -1341,7 +1966,65 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.ai.notice(message);
             Vec::new()
         }
+        Action::CopyResponseCell { kind, row, column } => copy_response_cell(s, kind, row, column),
+        Action::CopyResponseRow { kind, row } => copy_response_row(s, kind, row),
+        Action::CopyErrorDetails(text) => {
+            s.notice = Some("Copied error details".into());
+            vec![Effect::Copy(redact::redact(&text).into_owned())]
+        }
+        Action::ToastHover(hovered) => toast_hover(s, hovered),
     }
+}
+
+/// Freezes the toast countdown while the pointer is over it and resumes it with the time
+/// that was left. Nothing is scheduled while it is paused, so a hovered toast costs no wakes.
+fn toast_hover(s: &mut State, hovered: bool) -> Vec<Effect> {
+    let now = (s.clock)() as f64;
+    let Some(toast) = &mut s.notice else {
+        return Vec::new();
+    };
+    toast.hovered = hovered;
+    if hovered {
+        if let Some(due) = toast.due.take() {
+            toast.remaining = Some((due - now).max(0.0));
+        }
+        return Vec::new();
+    }
+    let remaining = toast
+        .remaining
+        .take()
+        .unwrap_or(TOAST_LIFETIME.as_secs_f64());
+    toast.due = Some(now + remaining);
+    vec![Effect::WakeAfter(Duration::from_secs_f64(remaining))]
+}
+
+fn copy_response_cell(
+    s: &mut State,
+    kind: ResponseTableKind,
+    row: usize,
+    column: usize,
+) -> Vec<Effect> {
+    s.response_table_menu = None;
+    let Some(reply) = s.shown_reply() else {
+        return Vec::new();
+    };
+    let Some(cells) = kind.row(reply, row) else {
+        return Vec::new();
+    };
+    cells
+        .get(column)
+        .map(|value| vec![Effect::Copy(value.clone())])
+        .unwrap_or_default()
+}
+
+fn copy_response_row(s: &mut State, kind: ResponseTableKind, row: usize) -> Vec<Effect> {
+    s.response_table_menu = None;
+    let Some(reply) = s.shown_reply() else {
+        return Vec::new();
+    };
+    kind.row(reply, row)
+        .map(|cells| vec![Effect::Copy(cells.join("\t"))])
+        .unwrap_or_default()
 }
 
 fn save_sidebar_width(s: &mut State) {
@@ -1381,7 +2064,7 @@ fn reload_theme(s: &mut State) -> Vec<Effect> {
     let theme = theme_for(&paths, id.as_deref());
     s.theme = theme;
     s.kit = theme.to_kit();
-    s.notice = Some("Theme reloaded".into());
+    s.notice = Some(Toast::success("Theme reloaded"));
     // The picker's names and swatches may have changed on disk too.
     s.themes_loaded = false;
     vec![Effect::LoadThemes]
@@ -1397,7 +2080,7 @@ fn reset_theme(s: &mut State) -> Vec<Effect> {
             }
             let backup = free_backup_path(&file);
             if let Err(error) = std::fs::rename(&file, &backup) {
-                s.notice = Some(format!("Could not back up the theme file: {error}"));
+                s.notice = Some(format!("Could not back up the theme file: {error}").into());
                 return Vec::new();
             }
             backups.push(backup.file_name().map_or_else(
@@ -1406,14 +2089,17 @@ fn reset_theme(s: &mut State) -> Vec<Effect> {
             ));
         }
     }
-    s.notice = Some(if backups.is_empty() {
-        "Theme reset to default".into()
-    } else {
-        format!(
-            "Theme reset to default. Your file is saved as {}",
-            backups.join(", ")
-        )
-    });
+    s.notice = Some(
+        if backups.is_empty() {
+            "Theme reset to default".to_string()
+        } else {
+            format!(
+                "Theme reset to default. Your file is saved as {}",
+                backups.join(", ")
+            )
+        }
+        .into(),
+    );
     s.theme = crate::theme::Theme::dark();
     s.kit = s.theme.to_kit();
     s.prefs.theme = None;
@@ -1555,7 +2241,7 @@ fn save_request_history(s: &mut State) {
     if let Err(error) =
         crate::request_history::save(&paths.request_history_file(), &s.request_history)
     {
-        s.notice = Some(format!("Could not save request history: {error}"));
+        s.notice = Some(format!("Could not save request history: {error}").into());
     }
 }
 
@@ -1584,6 +2270,37 @@ fn set_request_history_kept(s: &mut State, n: u32) {
     save_request_history(s);
 }
 
+/// The history entries the modal's search leaves visible, as real indices.
+fn request_history_visible(s: &State) -> Vec<usize> {
+    crate::request_history::matches(&s.request_history, &s.request_history_query.text)
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The highlighted row: the selected one when the search still shows it, else the first.
+fn request_history_cursor(s: &State, visible: &[usize]) -> Option<usize> {
+    crate::request_history::cursor(visible, s.request_history_selected)
+}
+
+fn move_request_history_selection(s: &mut State, delta: isize) {
+    let visible = request_history_visible(s);
+    let Some(current) = request_history_cursor(s, &visible) else {
+        s.request_history_selected = None;
+        return;
+    };
+    let position = visible.iter().position(|at| *at == current).unwrap_or(0);
+    let next = (position as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+    s.request_history_selected = Some(visible[next]);
+}
+
+fn submit_request_history(s: &mut State) {
+    let visible = request_history_visible(s);
+    if let Some(at) = request_history_cursor(s, &visible) {
+        reopen_request_history(s, at);
+    }
+}
+
 /// Opens a saved exchange as a draft: the request is editable and its response is shown.
 fn reopen_request_history(s: &mut State, at: usize) {
     ensure_request_history(s);
@@ -1597,6 +2314,8 @@ fn reopen_request_history(s: &mut State, at: usize) {
     s.method = entry.request.method.clone();
     s.url = TextEdit::new(&entry.request.url);
     s.draft = Draft::from_request(&entry.request);
+    s.previous = None;
+    s.previous_open = false;
     s.outcome = Some(Outcome::Done(Box::new(reply_from_history(&entry))));
 }
 
@@ -1661,6 +2380,8 @@ pub fn show_history(s: &mut State, at: usize) {
     if let Some(entry) = s.history.select(at) {
         let reply = entry.reply.clone();
         invalidate_response_find(s);
+        s.previous = None;
+        s.previous_open = false;
         s.outcome = Some(Outcome::Done(Box::new(reply)));
     }
 }
@@ -1669,6 +2390,8 @@ fn step_history(s: &mut State, older: bool) {
     if let Some(entry) = s.history.step(older) {
         let reply = entry.reply.clone();
         invalidate_response_find(s);
+        s.previous = None;
+        s.previous_open = false;
         s.outcome = Some(Outcome::Done(Box::new(reply)));
     }
 }
@@ -1727,8 +2450,13 @@ fn step_response_find(s: &mut State, previous: bool) -> Vec<Effect> {
 }
 
 fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
+    s.recent.retain(|recent| *recent != id);
+    s.recent.insert(0, id);
+    s.recent.truncate(RECENT_COMMANDS);
     match id {
         CommandId::Send => send(s),
+        CommandId::Retry => send(s),
+        CommandId::PasteCurl => vec![Effect::PasteCurl],
         CommandId::Cancel => cancel(s),
         CommandId::FocusUrl => {
             s.sidebar.keys = false;
@@ -1748,11 +2476,24 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             None => Vec::new(),
         },
         CommandId::CopyAsCurl => {
-            let curl = apix_curl::to_curl(&s.request());
-            s.notice = Some("Copied request as curl".into());
-            vec![Effect::Copy(curl)]
+            let secrets = s.environments.secret_values();
+            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let plain = apix_curl::to_curl(&s.request());
+            let curl = redact::redact_with(&plain, &secret_refs);
+            s.notice = Some("Copied request as cURL (secrets redacted)".into());
+            vec![Effect::Copy(curl.into_owned())]
         }
+        CommandId::SaveBody => match s.reply() {
+            Some(reply) => {
+                let text = reply.lines.text().to_string();
+                let file_name = response_file_name(s);
+                s.notice = Some("Choose where to save the response body".into());
+                vec![Effect::SaveBody { text, file_name }]
+            }
+            None => Vec::new(),
+        },
         CommandId::ImportPostman => {
+            s.sidebar.pane.set_open(true);
             s.notice = Some("Choose a Postman collection".into());
             vec![Effect::OpenPostman]
         }
@@ -1764,14 +2505,14 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             let selected = s.sidebar.cursor().cloned();
             match export_selection(selected.as_ref(), &paths) {
                 Ok((name, json)) => {
-                    s.notice = Some(format!("Choose where to export {name}"));
+                    s.notice = Some(format!("Choose where to export {name}").into());
                     vec![Effect::ExportPostman {
                         json,
                         file_name: format!("{name}.postman_collection.json"),
                     }]
                 }
                 Err(error) => {
-                    s.notice = Some(error);
+                    s.notice = Some(error.into());
                     Vec::new()
                 }
             }
@@ -1794,19 +2535,26 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
                 step_response_find(s, false)
             }
         }
-        CommandId::Palette => {
+        CommandId::Palette | CommandId::PaletteRequests => {
             let opening = s.palette.is_none();
             s.cheat_sheet = false;
             s.url.focused = false;
             s.palette_query = TextEdit::new("");
             s.palette_query.focused = opening;
-            s.palette = opening.then_some(Palette { selected: 0 });
+            let scope = if id == CommandId::PaletteRequests {
+                PaletteScope::Requests
+            } else {
+                PaletteScope::All
+            };
+            s.palette = opening.then_some(Palette { selected: 0, scope });
             Vec::new()
         }
         CommandId::CheatSheet => {
             s.palette = None;
             s.url.focused = false;
             s.cheat_sheet = !s.cheat_sheet;
+            s.cheat_query = TextEdit::new("");
+            s.cheat_query.focused = s.cheat_sheet;
             Vec::new()
         }
         CommandId::ToggleSidebar => {
@@ -1820,14 +2568,20 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         CommandId::CloseTab => {
             let index = s.active_tab;
             if !tabs::close(s, index) {
-                s.notice = Some("Cancel the running request before closing its tab".to_string());
+                s.notice = Some(Toast::warning(
+                    "Cancel the running request before closing its tab",
+                ));
             }
+            Vec::new()
+        }
+        CommandId::DuplicateTab => {
+            tabs::duplicate(s);
             Vec::new()
         }
         CommandId::SaveRequest => {
             if s.open.is_some() {
                 sidebar::flush_autosave(s);
-                s.notice = Some("Saved".to_string());
+                s.notice = Some(Toast::success("Saved"));
             } else {
                 sidebar::save_as_new(s);
             }
@@ -1900,14 +2654,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             s.preferences = false;
             s.history_menu = false;
             s.url.focused = false;
-            s.environment_editor = opening;
-            if opening {
-                s.environment_name = TextEdit::new("");
-                sync_environment_rows(s);
-            } else {
-                persist_environments(s);
-            }
-            Vec::new()
+            apply(s, Action::EnvironmentMenu(opening))
         }
         CommandId::OpenRequestHistory => {
             let opening = !s.request_history_open;
@@ -1936,6 +2683,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             s.url.focused = false;
             s.kept_edit = TextEdit::new(s.prefs.responses_kept.to_string());
             s.max_edit = TextEdit::new(s.prefs.max_response_mb.to_string());
+            s.timeout_edit = TextEdit::new(s.prefs.request_timeout_s.to_string());
             s.preferences = !s.preferences;
             if s.preferences && !s.themes_loaded {
                 vec![Effect::LoadThemes]
@@ -1957,7 +2705,29 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         }
         CommandId::AiToggle => apply(s, Action::AiToggle),
         CommandId::AiCancel => apply(s, Action::AiCancel),
+        CommandId::ResetRequestEditorHeight => apply(s, Action::RequestEditorHeightReset),
+        CommandId::FoldAll => apply(s, Action::FoldAll),
+        CommandId::UnfoldAll => apply(s, Action::UnfoldAll),
+        CommandId::FormatBody => apply(s, Action::FormatBody),
     }
+}
+
+fn response_file_name(s: &State) -> String {
+    let content_type = s.reply().and_then(|reply| {
+        reply
+            .response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.to_ascii_lowercase())
+    });
+    let extension = match content_type.as_deref() {
+        Some(kind) if kind.contains("json") => "json",
+        Some(kind) if kind.contains("xml") => "xml",
+        Some(kind) if kind.contains("html") => "html",
+        _ => "txt",
+    };
+    format!("response.{extension}")
 }
 
 fn step_method(s: &mut State, step: isize) -> Vec<Effect> {
@@ -1981,12 +2751,16 @@ fn send(s: &mut State) -> Vec<Effect> {
     let expanded = environment::expand_request(&s.request(), &s.environments.active_variables());
     if !expanded.unresolved.is_empty() {
         let names = expanded.unresolved.join(", ");
-        s.notice = Some(format!("Unresolved variables: {names}"));
+        s.notice = Some(Toast::warning(format!("Unresolved variables: {names}")));
     }
     s.next_request_id += 1;
     invalidate_response_find(s);
     let id = s.next_request_id;
-    s.outcome = None;
+    s.previous = match s.outcome.take() {
+        Some(Outcome::Done(reply)) => Some(*reply),
+        _ => None,
+    };
+    s.previous_open = false;
     s.flight = Flight::Sending {
         id,
         clock_start: None,
@@ -2008,7 +2782,11 @@ pub fn cancel(s: &mut State) -> Vec<Effect> {
         return Vec::new();
     }
     s.flight = Flight::Idle;
-    s.outcome = Some(Outcome::Failed(SendError::Cancelled));
+    s.previous_open = false;
+    s.outcome = Some(match s.previous.take() {
+        Some(reply) => Outcome::Done(Box::new(reply)),
+        None => Outcome::Failed(SendError::Cancelled),
+    });
     vec![Effect::Cancel]
 }
 
@@ -2026,17 +2804,29 @@ fn complete(s: &mut State, id: u64, result: Result<Reply, SendError>) -> Vec<Eff
     }
     s.flight = Flight::Idle;
     s.cancel = None;
-    s.outcome = Some(match result {
+    match result {
         Ok(reply) => {
             remember(s, &reply);
             record_request_history(s, sent, &reply);
-            Outcome::Done(Box::new(reply))
+            s.previous = None;
+            s.previous_open = false;
+            s.outcome = Some(Outcome::Done(Box::new(reply)));
         }
+        Err(SendError::Cancelled) => match s.previous.take() {
+            Some(reply) => {
+                s.previous_open = false;
+                s.outcome = Some(Outcome::Done(Box::new(reply)));
+            }
+            None => {
+                s.history.clear_view();
+                s.outcome = Some(Outcome::Failed(SendError::Cancelled));
+            }
+        },
         Err(error) => {
             s.history.clear_view();
-            Outcome::Failed(error)
+            s.outcome = Some(Outcome::Failed(error));
         }
-    });
+    }
     Vec::new()
 }
 
@@ -2056,6 +2846,7 @@ fn remember(s: &mut State, reply: &Reply) {
 fn tick(s: &mut State, now: f64) -> Vec<Effect> {
     let mut effects = sidebar::autosave_tick(s, now);
     effects.extend(find_tick(s, now));
+    effects.extend(toast_tick(s));
     let Flight::Sending {
         clock_start,
         elapsed,
@@ -2099,6 +2890,73 @@ fn find_tick(s: &mut State, now: f64) -> Vec<Effect> {
                 due: Some(now + FIND_DEBOUNCE.as_secs_f64()),
             });
             vec![Effect::WakeAfter(FIND_DEBOUNCE)]
+        }
+    }
+}
+
+/// Puts trashed entries back and reloads the tree to the last restored row.
+fn undo_delete(s: &mut State, entries: Vec<crate::trash::TrashEntry>) -> Vec<Effect> {
+    let Some(paths) = s.paths.clone() else {
+        return Vec::new();
+    };
+    let mut restored = 0;
+    let mut selected = None;
+    for entry in &entries {
+        match crate::trash::restore(&paths, entry) {
+            Ok(rel) => {
+                restored += 1;
+                selected = Some(crate::workspace::node_id(&entry.collection, &rel));
+            }
+            Err(error) => s.notice = Some(format!("Could not restore: {error}").into()),
+        }
+    }
+    if let Some(id) = selected {
+        sidebar::reload_tree(s, Some(&id));
+    }
+    if restored > 0 {
+        s.notice = Some(
+            if restored == 1 {
+                "Restored the deleted item".to_string()
+            } else {
+                format!("Restored {restored} items")
+            }
+            .into(),
+        );
+    }
+    if s.trash_open {
+        s.trash_entries = crate::trash::list(&paths);
+    }
+    Vec::new()
+}
+
+/// Arms and expires the toast's deadline. A wake is only scheduled while a toast is up, so
+/// once it dismisses nothing runs again: idle CPU stays at zero.
+fn toast_tick(s: &mut State) -> Vec<Effect> {
+    let now = (s.clock)() as f64;
+    let Some(toast) = &mut s.notice else {
+        return Vec::new();
+    };
+    if toast.hovered {
+        if let Some(due) = toast.due.take() {
+            toast.remaining = Some((due - now).max(0.0));
+        }
+        return Vec::new();
+    }
+    match toast.due {
+        Some(due) if now >= due => {
+            s.notice = None;
+            Vec::new()
+        }
+        Some(due) => vec![Effect::WakeAfter(Duration::from_secs_f64(
+            (due - now).max(0.05),
+        ))],
+        None => {
+            let remaining = toast
+                .remaining
+                .take()
+                .unwrap_or(TOAST_LIFETIME.as_secs_f64());
+            toast.due = Some(now + remaining);
+            vec![Effect::WakeAfter(Duration::from_secs_f64(remaining))]
         }
     }
 }
@@ -2184,6 +3042,69 @@ mod tests {
         assert_eq!(cookies[0].raw, headers[0].1);
         assert_eq!(cookies[1].name, "theme");
         assert_eq!(cookies[1].attributes, vec![("Secure".into(), None)]);
+    }
+
+    #[test]
+    fn response_table_menu_copies_one_cell_and_the_whole_row() {
+        let mut s = typed("https://api.test/cookies");
+        let mut r = reply("");
+        r.response.headers = vec![(
+            "Set-Cookie".into(),
+            "session=abc; Domain=example.com; Path=/api".into(),
+        )];
+        s.outcome = Some(Outcome::Done(Box::new(r)));
+        let effects = apply(
+            &mut s,
+            Action::CopyResponseCell {
+                kind: ResponseTableKind::Cookies,
+                row: 0,
+                column: 2,
+            },
+        );
+        assert!(matches!(effects.as_slice(), [Effect::Copy(value)] if value == "example.com"));
+        let effects = apply(
+            &mut s,
+            Action::CopyResponseRow {
+                kind: ResponseTableKind::Cookies,
+                row: 0,
+            },
+        );
+        assert!(
+            matches!(effects.as_slice(), [Effect::Copy(value)] if value == "session\tabc\texample.com\t/api\t")
+        );
+    }
+
+    #[test]
+    fn shown_reply_is_the_previous_one_while_a_resend_runs() {
+        let mut s = typed("https://api.test/again");
+        s.outcome = Some(Outcome::Done(Box::new(reply("old"))));
+        assert_eq!(s.shown_reply().map(|r| r.response.status), Some(200));
+        s.previous = s.outcome.take().and_then(|outcome| match outcome {
+            Outcome::Done(reply) => Some(*reply),
+            _ => None,
+        });
+        s.flight = Flight::Sending {
+            id: 1,
+            clock_start: None,
+            elapsed: 0.0,
+            request: Box::new(Request::default()),
+        };
+        assert!(s.shown_reply().is_some(), "the previous reply stays shown");
+        s.previous = None;
+        assert!(s.shown_reply().is_none());
+    }
+
+    #[test]
+    fn response_tab_counts_only_count_what_is_there() {
+        let headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Set-Cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+        ];
+        assert_eq!(response_header_count(&headers), 3);
+        assert_eq!(response_cookie_count(&headers), 2);
+        assert_eq!(response_header_count(&[]), 0);
+        assert_eq!(response_cookie_count(&[]), 0);
     }
 
     #[test]
@@ -2333,7 +3254,7 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::Copy(text)] if text == "line1\nline2"));
         assert_eq!(s.notice.as_deref(), Some("Copied response body"));
         apply(&mut s, Action::SelectTab(Tab::Headers));
-        assert_eq!(s.notice, None, "any later action clears the notice");
+        assert!(s.notice.is_none(), "any later action clears the notice");
     }
 
     #[test]
@@ -2422,11 +3343,8 @@ mod tests {
     }
 
     #[test]
-    fn the_default_split_is_half_the_space_below_the_titlebar() {
-        assert_eq!(
-            State::default().request_editor_height,
-            (crate::theme::layout::DEFAULT_WINDOW_HEIGHT - crate::theme::layout::TITLEBAR) / 2.0
-        );
+    fn the_request_editor_starts_in_auto_height() {
+        assert_eq!(State::default().request_editor_height, None);
     }
 
     #[test]
@@ -2435,10 +3353,13 @@ mod tests {
         apply(&mut s, Action::RequestEditorHeight(10_000.0));
         assert_eq!(
             s.request_editor_height,
-            crate::theme::request_editor::MAX_HEIGHT
+            Some(crate::theme::request_editor::MAX_HEIGHT)
         );
         apply(&mut s, Action::RequestEditorHeightSettled);
         assert_eq!(s.prefs.request_editor_height, s.request_editor_height);
+        apply(&mut s, Action::RequestEditorHeightReset);
+        assert_eq!(s.request_editor_height, None);
+        assert_eq!(s.prefs.request_editor_height, None);
     }
 
     #[test]
@@ -2508,6 +3429,56 @@ mod tests {
         apply(&mut s, Action::PaletteRunSelected);
         assert!(s.palette.is_none());
         assert_eq!(s.method, Method::Post);
+    }
+
+    #[test]
+    fn the_palette_lists_recent_first_and_each_group_once() {
+        let s = State {
+            recent: vec![CommandId::ZoomIn],
+            palette: Some(Palette {
+                selected: 0,
+                scope: PaletteScope::All,
+            }),
+            ..State::default()
+        };
+        let entries = s.palette_matches();
+        assert_eq!(entries[0].group, "Recent");
+        assert_eq!(entries[0].title, "Zoom in");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.item, PaletteItem::Command(CommandId::ZoomIn)))
+                .count(),
+            1,
+            "a recent command is not listed again under its own group"
+        );
+        let mut groups: Vec<&str> = Vec::new();
+        for entry in &entries {
+            if groups.last() != Some(&entry.group.as_str()) {
+                assert!(
+                    !groups.contains(&entry.group.as_str()),
+                    "{} split",
+                    entry.group
+                );
+                groups.push(&entry.group);
+            }
+        }
+    }
+
+    #[test]
+    fn the_requests_scope_hides_commands_and_environments() {
+        let s = State {
+            palette: Some(Palette {
+                selected: 0,
+                scope: PaletteScope::Requests,
+            }),
+            ..State::default()
+        };
+        assert!(
+            s.palette_matches()
+                .iter()
+                .all(|entry| matches!(entry.item, PaletteItem::Request(_)))
+        );
     }
 
     #[test]
@@ -2908,7 +3879,38 @@ mod tests {
         assert_eq!(copied.len(), 1);
         assert!(copied[0].contains("-H 'X-Key: secret'"));
         assert!(copied[0].contains("--data-raw"));
-        assert_eq!(s.notice.as_deref(), Some("Copied request as curl"));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("Copied request as cURL (secrets redacted)")
+        );
+    }
+
+    #[test]
+    fn copy_as_curl_redacts_auth_headers_and_environment_secrets() {
+        let mut s = typed("https://api.test/x?key=env-secret-456");
+        apply(&mut s, Action::AddHeader);
+        s.draft.headers[0].name = TextEdit::new("Authorization");
+        s.draft.headers[0].value = TextEdit::new("Bearer secret-token-123");
+        s.environments = EnvironmentSet {
+            active: Some("Local".into()),
+            environments: vec![environment::Environment {
+                name: "Local".into(),
+                variables: vec![environment::Variable {
+                    name: "apiKey".into(),
+                    value: "env-secret-456".into(),
+                    secret: true,
+                    enabled: true,
+                }],
+            }],
+        };
+
+        let effects = apply(&mut s, Action::Run(CommandId::CopyAsCurl));
+        let [Effect::Copy(copied)] = effects.as_slice() else {
+            panic!("expected one copied curl");
+        };
+        assert!(!copied.contains("secret-token-123"), "{copied}");
+        assert!(!copied.contains("env-secret-456"), "{copied}");
+        assert!(copied.contains("Authorization: ••••"), "{copied}");
     }
 
     #[test]
@@ -3031,6 +4033,32 @@ mod tests {
                 if file_name == "group.postman_collection.json"
                     && apix_postman::import(json).is_ok()
         ));
+    }
+
+    #[test]
+    fn save_body_command_names_the_file_after_the_content_type() {
+        let mut s = typed("https://api.test/users");
+        apply(&mut s, Action::Run(CommandId::Send));
+        let id = sending(&s);
+        let mut answer = reply("{\"a\":1}");
+        answer.response.headers = vec![("content-type".into(), "application/json".into())];
+        apply(
+            &mut s,
+            Action::Completed {
+                id,
+                result: Ok(answer),
+            },
+        );
+        let effects = apply(&mut s, Action::Run(CommandId::SaveBody));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SaveBody { text, file_name }]
+                if text == "{\"a\":1}" && file_name == "response.json"
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("Choose where to save the response body")
+        );
     }
 
     #[test]
@@ -3172,12 +4200,37 @@ mod tests {
         apply(&mut s, Action::AddPart);
         assert_eq!(s.draft.body.parts.len(), 1);
         assert!(!s.draft.body.parts[0].file);
-        apply(&mut s, Action::TogglePartFile(0));
+        apply(
+            &mut s,
+            Action::SetPartFile {
+                index: 0,
+                file: true,
+            },
+        );
         assert!(s.draft.body.parts[0].file);
         apply(&mut s, Action::TogglePart(0));
         assert!(!s.draft.body.parts[0].enabled);
-        apply(&mut s, Action::TogglePartFile(9));
+        apply(
+            &mut s,
+            Action::SetPartFile {
+                index: 9,
+                file: true,
+            },
+        );
         apply(&mut s, Action::TogglePart(9));
+        assert!(matches!(
+            apply(&mut s, Action::ChoosePartFile(0)).as_slice(),
+            [Effect::ChoosePartFile(0)]
+        ));
+        apply(
+            &mut s,
+            Action::PartFile {
+                index: 0,
+                path: "/tmp/a.txt".into(),
+            },
+        );
+        assert!(s.draft.body.parts[0].file);
+        assert_eq!(s.draft.body.parts[0].value.text, "/tmp/a.txt");
         apply(&mut s, Action::RemovePart(0));
         assert!(s.draft.body.parts.is_empty());
         apply(&mut s, Action::RemovePart(9));
@@ -3387,5 +4440,79 @@ mod tests {
         assert!(!s.find.query.focused);
         apply(&mut s, Action::FindPrevious);
         apply(&mut s, Action::FindNext);
+    }
+
+    static TOAST_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn toast_clock() -> u64 {
+        TOAST_NOW.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_toast_schedules_one_wake_then_stops_once_it_is_gone() {
+        use std::sync::atomic::Ordering;
+
+        TOAST_NOW.store(1000, Ordering::Relaxed);
+        let mut s = State {
+            clock: toast_clock,
+            notice: Some(Toast::info("Deleted “x”")),
+            ..State::default()
+        };
+
+        let armed = apply(&mut s, Action::Tick(1000.0));
+        assert!(matches!(armed.as_slice(), [Effect::WakeAfter(d)] if *d == TOAST_LIFETIME));
+
+        TOAST_NOW.store(1002, Ordering::Relaxed);
+        let waiting = apply(&mut s, Action::Tick(1002.0));
+        assert!(
+            matches!(waiting.as_slice(), [Effect::WakeAfter(d)] if *d == Duration::from_secs(2))
+        );
+
+        TOAST_NOW.store(1004, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::Tick(1004.0)).is_empty());
+        assert!(s.notice.is_none());
+        assert!(
+            apply(&mut s, Action::Tick(1005.0)).is_empty(),
+            "no wake is scheduled after the toast is gone"
+        );
+    }
+
+    static HOVER_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn hover_clock() -> u64 {
+        HOVER_NOW.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn hovering_the_toast_pauses_its_countdown_and_leaving_resumes_it() {
+        use std::sync::atomic::Ordering;
+
+        HOVER_NOW.store(1000, Ordering::Relaxed);
+        let mut s = State {
+            clock: hover_clock,
+            notice: Some(Toast::info("Deleted “x”")),
+            ..State::default()
+        };
+        apply(&mut s, Action::Tick(1000.0));
+
+        HOVER_NOW.store(1001, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::ToastHover(true)).is_empty());
+        assert!(s.notice.is_some(), "hovering must not dismiss the toast");
+
+        HOVER_NOW.store(1003, Ordering::Relaxed);
+        assert!(
+            apply(&mut s, Action::Tick(1003.0)).is_empty(),
+            "no wake is scheduled while the pointer holds the toast"
+        );
+
+        let resumed = apply(&mut s, Action::ToastHover(false));
+        assert!(
+            matches!(resumed.as_slice(), [Effect::WakeAfter(d)] if *d == Duration::from_secs(3)),
+            "leaving resumes the three seconds that were left"
+        );
+
+        HOVER_NOW.store(1006, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::Tick(1006.0)).is_empty());
+        assert!(s.notice.is_none());
     }
 }

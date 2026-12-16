@@ -14,9 +14,10 @@ use crate::effects;
 use crate::state::{Action, State};
 use crate::theme::layout;
 
+use crate::sidebar::DropSide;
 use crate::workspace::{Node, TREE_KEY, label};
 
-use super::{Clearance, hairline, keycaps};
+use super::{Clearance, keycaps};
 
 /// The pane and its resize grip, sized by the spring-driven `shown_width`.
 pub fn view(s: &State, clearance: Clearance) -> El {
@@ -107,13 +108,61 @@ fn panel(s: &State, clearance: Clearance) -> El {
         .label("Workspace")
         .h_full()
         .fill(t.surface)
-        .child(header(s, clearance))
-        .child(hairline(t))
-        .child(tree(s));
+        // No divider under the header: the main column's hairline sits at the bottom of the
+        // tab strip + URL bar, lower than this header, and two offset rules read as a glitch.
+        .child(header(s, clearance));
+    if s.sidebar.loaded && !crate::sidebar::is_empty(s) {
+        body = body.child(filter_field(s));
+    }
+    body = body.child(tree(s));
     if crate::sidebar::is_empty(s) && s.sidebar.loaded {
         body = body.child(empty_hint(s));
     }
     body
+}
+
+fn filter_field(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("sidebar-filter-row")
+        .w_full()
+        .px(t.spacing.small)
+        .pb(t.spacing.x_small)
+        .child(
+            text_input(&s.sidebar.filter, t.fonts.small)
+                .key("sidebar-filter")
+                .label("Filter requests")
+                .placeholder("Filter requests", t.text_faint)
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .radius(t.radii.small)
+                .fill(t.bg)
+                .border(
+                    1.0,
+                    if s.sidebar.filter.focused {
+                        t.focus_ring
+                    } else {
+                        t.border
+                    },
+                )
+                .color(t.text)
+                .caret(t.text, t.selection)
+                .on_edit(|s: &mut State| &mut s.sidebar.filter)
+                .on_input_change(|s: &mut State, tx: &mut Tx| {
+                    effects::dispatch(s, Action::SidebarFilter, tx)
+                })
+                .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                    if ev.key != Key::Escape {
+                        return false;
+                    }
+                    s.sidebar.filter = rune::TextEdit::new("");
+                    s.sidebar.filter.focused = false;
+                    s.sidebar.keys = true;
+                    effects::dispatch(s, Action::SidebarFilter, tx);
+                    true
+                }),
+        )
 }
 
 fn header(s: &State, clearance: Clearance) -> El {
@@ -244,7 +293,7 @@ fn tree(s: &State) -> El {
             |s: &State, i| Cow::Borrowed(s.sidebar.tree.visible_id(i).unwrap_or_default()),
             build_row,
         );
-    let viewport = col()
+    let mut viewport = col()
         .key("viewport")
         .w_full()
         .min_h(0.0)
@@ -253,6 +302,10 @@ fn tree(s: &State) -> El {
         })
         .padding(t.spacing.small)
         .child(rows);
+    let no_matches = model.is_filtering() && count == 0;
+    if let Some(line) = drop_indicator(s, t) {
+        viewport = viewport.child(line);
+    }
     let viewport = if crate::sidebar::is_empty(s) {
         viewport.h(count as f32 * t.metrics.sidebar_row_height + 2.0 * t.spacing.small)
     } else {
@@ -273,8 +326,18 @@ fn tree(s: &State) -> El {
                     true
                 }
             }
-        })
-        .child(viewport);
+        });
+    if no_matches {
+        root = root.child(
+            text("No matches")
+                .key("sidebar-filter-empty")
+                .font(t.fonts.small)
+                .color(t.text_faint)
+                .px(t.spacing.small)
+                .pb(t.spacing.x_small),
+        );
+    }
+    root = root.child(viewport);
     if !crate::sidebar::is_empty(s) {
         root = root.grow(1.0).min_h(0.0);
     }
@@ -299,6 +362,8 @@ fn build_row(s: &State, i: usize) -> El {
         t.selection
     } else if marked {
         t.selection.alpha(0.55)
+    } else if drag_target && s.sidebar.drag_side == DropSide::Into {
+        t.accent.alpha(0.16)
     } else if drag_target || (r.cursor && s.sidebar.keys) {
         t.hover
     } else {
@@ -373,13 +438,59 @@ fn build_row(s: &State, i: usize) -> El {
                             .clamp(0, s.sidebar.tree.visible_len().saturating_sub(1) as isize)
                             as usize;
                         let target = s.sidebar.tree.visible_id(target_row).map(str::to_string);
-                        effects::dispatch(s, Action::RequestDragTarget(target), tx);
+                        let into_folder = target
+                            .as_deref()
+                            .and_then(|id| s.sidebar.tree.get(id))
+                            .is_some_and(|node| !node.is_request());
+                        let side = if into_folder {
+                            DropSide::Into
+                        } else if delta > 0 {
+                            DropSide::After
+                        } else {
+                            DropSide::Before
+                        };
+                        effects::dispatch(
+                            s,
+                            Action::RequestDragTarget {
+                                id: target,
+                                row: Some(target_row),
+                                side,
+                            },
+                            tx,
+                        );
                     }
                     Phase::Up => effects::dispatch(s, Action::RequestDragEnd(drag.cancelled()), tx),
                 },
             );
     }
     line
+}
+
+/// The insertion line between rows while a request is dragged. Dropping onto a folder
+/// highlights the folder instead, so no line is drawn there.
+fn drop_indicator(s: &State, t: &crate::theme::Theme) -> Option<El> {
+    let row = s.sidebar.drag_row?;
+    let source = s.sidebar.drag_source.as_deref()?;
+    let target = s.sidebar.drag_target.as_deref()?;
+    if source == target || s.sidebar.drag_side == DropSide::Into {
+        return None;
+    }
+    let y = t.spacing.small
+        + row as f32 * t.metrics.sidebar_row_height
+        + if s.sidebar.drag_side == DropSide::After {
+            t.metrics.sidebar_row_height
+        } else {
+            0.0
+        };
+    Some(
+        el().key("sidebar-drop-indicator")
+            .absolute(0.0, y - 1.0)
+            .h(2.0)
+            .w_full()
+            .fill(t.accent)
+            .radius(1.0)
+            .a11y_hidden(),
+    )
 }
 
 fn chevron(s: &State, r: &TreeRow<'_>) -> El {
@@ -413,22 +524,9 @@ fn lead(s: &State, node: &Node) -> El {
                 .center()
                 .radius(t.radii.small)
                 .fill(color.alpha(0.14))
-                .child(
-                    text(short_method(method.as_str()))
-                        .font(t.fonts.tag)
-                        .color(color),
-                )
+                .child(text(method.as_str()).font(t.fonts.tag).color(color))
         }
         None => el().w(0.0),
-    }
-}
-
-fn short_method(name: &str) -> String {
-    match name {
-        "DELETE" => "DEL".into(),
-        "OPTIONS" => "OPT".into(),
-        "PATCH" => "PTCH".into(),
-        other => other.chars().take(4).collect(),
     }
 }
 
@@ -458,25 +556,12 @@ fn rename_input(s: &State) -> El {
 
 fn empty_hint(s: &State) -> El {
     let t = &s.theme;
-    let tip = |label: &'static str, id: CommandId| {
-        row()
-            .w_full()
-            .h(26.0)
-            .center_y()
-            .child(
-                text(label)
-                    .font(t.fonts.small)
-                    .color(t.text_muted)
-                    .grow(1.0),
-            )
-            .child(keycaps(t, id))
-    };
     col()
         .key("sidebar-empty")
         .w_full()
         .px(t.spacing.large)
         .py(t.spacing.large)
-        .gap(t.spacing.x_small)
+        .gap(t.spacing.small)
         .child(
             text("No requests yet")
                 .font(t.fonts.ui_medium)
@@ -488,21 +573,50 @@ fn empty_hint(s: &State) -> El {
                 .color(t.text_faint)
                 .pb(t.spacing.small),
         )
-        .child(tip("New request", CommandId::NewRequest))
-        .child(tip("New folder", CommandId::NewFolder))
-        .child(tip("Toggle sidebar", CommandId::ToggleSidebar))
+        .child(hint_action(
+            s,
+            "sidebar-empty-new-request",
+            "New request",
+            CommandId::NewRequest,
+        ))
+        .child(hint_action(
+            s,
+            "sidebar-empty-new-folder",
+            "New folder",
+            CommandId::NewFolder,
+        ))
+}
+
+/// An action row in the empty hint: a real button with its keycap, not just a tip.
+fn hint_action(s: &State, key: &str, label: &'static str, id: CommandId) -> El {
+    let t = &s.theme;
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .w_full()
+        .h(t.metrics.sidebar_row_height)
+        .px(t.spacing.small)
+        .center_y()
+        .gap(t.spacing.small)
+        .radius(t.radii.small)
+        .fill(t.surface_raised)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, t.focus_ring)
+        .child(
+            text(label)
+                .font(t.fonts.small_medium)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(keycaps(t, id))
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::Run(id), tx))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::short_method;
-
-    #[test]
-    fn long_method_names_shorten_to_fit_the_tag() {
-        assert_eq!(short_method("GET"), "GET");
-        assert_eq!(short_method("DELETE"), "DEL");
-        assert_eq!(short_method("OPTIONS"), "OPT");
-        assert_eq!(short_method("PATCH"), "PTCH");
-        assert_eq!(short_method("PROPFIND"), "PROP");
-    }
+    // The old short-method test moved with the behaviour: badges now show the full method
+    // name from AX-07, so there is nothing left to shorten.
 }

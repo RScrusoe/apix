@@ -8,10 +8,11 @@ use crate::ai::{AiMessage, AiTool, Role};
 use crate::commands;
 use crate::effects;
 use crate::markdown::{self, Block, Inline, Style};
+use crate::redact;
 use crate::state::{Action, State};
 use crate::theme::{Theme, ai};
 
-pub fn view(s: &State) -> El {
+pub fn view(s: &State, width: f32) -> El {
     let t = &s.theme;
     let content = col()
         .key("ai-content")
@@ -28,13 +29,13 @@ pub fn view(s: &State) -> El {
         .role("complementary")
         .label("AI panel")
         .h_full()
-        .w(s.ai.width)
-        .child(grip(s))
+        .w(width)
+        .child(grip(s, width))
         .child(content)
 }
 
 /// The draggable leading edge: dragging left widens the panel, like the sidebar's mirror.
-fn grip(s: &State) -> El {
+fn grip(s: &State, width: f32) -> El {
     let t = &s.theme;
     row()
         .key("ai-grip")
@@ -46,8 +47,10 @@ fn grip(s: &State) -> El {
         .cursor(Cursor::ResizeColumn)
         .child(el().w(1.0).h_full().fill(t.border))
         .on_drag(
-            |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
-                Phase::Down => drag.data = s.ai.width,
+            move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
+                // Start from the width on screen, not the saved request, so a drag moves the
+                // panel at once even when the window had clamped it narrower.
+                Phase::Down => drag.data = width,
                 Phase::Move => {
                     tx.instant();
                     effects::dispatch(s, Action::AiWidth(drag.data - drag.dx), tx);
@@ -153,6 +156,8 @@ fn status_label(s: &State) -> String {
 
 fn transcript(s: &State) -> El {
     let t = &s.theme;
+    let secrets = s.environments.secret_values();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let rows: Vec<El> = if s.ai.messages.is_empty() {
         vec![
             text("Ask about your saved APIs, or ask me to send one.")
@@ -164,7 +169,7 @@ fn transcript(s: &State) -> El {
         s.ai.messages
             .iter()
             .enumerate()
-            .map(|(index, message)| message_view(t, index, message))
+            .map(|(index, message)| message_view(s, index, message, &secret_refs))
             .collect()
     };
     col()
@@ -178,7 +183,13 @@ fn transcript(s: &State) -> El {
         .children(rows)
 }
 
-fn message_view(t: &Theme, index: usize, message: &AiMessage) -> El {
+/// Text as it may be painted: credential-shaped values and environment secrets masked.
+fn masked(text: &str, secrets: &[&str]) -> String {
+    redact::redact_with(text, secrets).into_owned()
+}
+
+fn message_view(s: &State, index: usize, message: &AiMessage, secrets: &[&str]) -> El {
+    let t = &s.theme;
     let key = format!("ai-message-{index}");
     match message.role {
         Role::User => col()
@@ -190,7 +201,7 @@ fn message_view(t: &Theme, index: usize, message: &AiMessage) -> El {
             .radius(t.radii.medium)
             .fill(t.surface_raised)
             .child(
-                text(message.text.clone())
+                text(masked(&message.text, secrets))
                     .font(t.fonts.ui)
                     .color(t.text)
                     .w_full()
@@ -200,20 +211,54 @@ fn message_view(t: &Theme, index: usize, message: &AiMessage) -> El {
             .key(key.clone())
             .w_full()
             .gap(t.spacing.x_small)
-            .children(markdown_blocks(t, &key, &message.text)),
-        Role::Notice => text(message.text.clone())
+            .children(markdown_blocks(t, &key, &masked(&message.text, secrets))),
+        Role::Notice => text(masked(&message.text, secrets))
             .key(key)
             .w_full()
             .font(t.fonts.small)
             .color(t.text_muted),
         Role::Tool => match &message.tool {
-            Some(tool) => tool_card(t, index, tool),
+            Some(tool) => tool_card(s, index, tool, secrets),
             None => col().key(key),
         },
     }
 }
 
-fn tool_card(t: &Theme, index: usize, tool: &AiTool) -> El {
+fn tool_card(s: &State, index: usize, tool: &AiTool, secrets: &[&str]) -> El {
+    let t = &s.theme;
+    let open = s.ai.tool_open.as_deref() == Some(tool.id.as_str());
+    let result_json = tool
+        .result
+        .as_deref()
+        .and_then(|result| serde_json::from_str::<serde_json::Value>(result).ok());
+
+    let mut title = row()
+        .key(format!("ai-tool-{index}-title"))
+        .w_full()
+        .h(ai::TOOL_TITLE_HEIGHT)
+        .gap(t.spacing.small)
+        .center_y()
+        .child(
+            text(format!("Tool: {}", tool.name))
+                .font(t.fonts.small_medium)
+                .color(if tool.is_error { t.error } else { t.accent }),
+        );
+    if result_json.is_some() {
+        title = title.child(
+            text(if open { "▾" } else { "▸" })
+                .font(t.fonts.small)
+                .color(t.text_muted),
+        );
+    }
+    title = title.child(
+        text(masked(&tool.summary, secrets))
+            .font(t.fonts.small)
+            .color(t.text_muted)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+
     let mut card = col()
         .key(format!("ai-tool-{index}"))
         .w_full()
@@ -221,38 +266,54 @@ fn tool_card(t: &Theme, index: usize, tool: &AiTool) -> El {
         .padding(t.spacing.small)
         .radius(t.radii.medium)
         .fill(t.surface_raised)
-        .border(1.0, if tool.is_error { t.error } else { t.border })
-        .child(
-            row()
-                .w_full()
-                .gap(t.spacing.small)
-                .child(
-                    text(tool.name.clone())
-                        .font(t.fonts.small_medium)
-                        .color(t.accent),
-                )
-                .child(
-                    text(tool.summary.clone())
-                        .font(t.fonts.small)
-                        .color(t.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-    if tool.result.is_none() {
-        card = card.child(text("running…").font(t.fonts.small).color(t.text_faint));
+        .border(1.0, if tool.is_error { t.error } else { t.border });
+
+    if result_json.is_some() {
+        let id = tool.id.clone();
+        let label = format!("Tool: {}", tool.name);
+        title = title
+            .role("button")
+            .label(label)
+            .help("Show the raw JSON result")
+            .radius(t.radii.small)
+            .hover(t.hover)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, t.focus_ring)
+            .on_press_tx(move |s, tx| effects::dispatch(s, Action::AiToolToggle(id.clone()), tx));
     }
-    if let Some(result) = &tool.result {
-        card = card.child(
-            text(preview(t, result))
+    card = card.child(title);
+
+    match (&tool.result, &result_json) {
+        (None, _) => card.child(text("running…").font(t.fonts.small).color(t.text_faint)),
+        (Some(_), Some(value)) if open => {
+            let pretty = serde_json::to_string_pretty(&redact::redact_json(value, secrets))
+                .unwrap_or_default();
+            card.child(
+                col()
+                    .key(format!("ai-tool-{index}-json"))
+                    .w_full()
+                    .max_h(ai::TOOL_JSON_MAX_HEIGHT)
+                    .scroll(rune::ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        text(pretty)
+                            .font(t.fonts.mono)
+                            .color(t.text_muted)
+                            .w_full()
+                            .wrap_anywhere(),
+                    ),
+            )
+        }
+        (Some(result), None) => card.child(
+            text(preview(t, &masked(result, secrets)))
                 .font(t.fonts.mono)
                 .color(if tool.is_error { t.error } else { t.text_muted })
                 .w_full()
                 .wrap_anywhere(),
-        );
+        ),
+        (Some(_), Some(_)) => card,
     }
-    card
 }
 
 fn preview(t: &Theme, result: &str) -> String {

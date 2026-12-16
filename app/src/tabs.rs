@@ -10,6 +10,7 @@ use crate::history::History;
 use crate::request_editor::{Draft, Tab as RequestTab};
 use crate::sidebar::{self, OpenRequest};
 use crate::state::{Outcome, ResponseFind, State, Tab};
+use crate::transport::Reply;
 
 /// Everything one tab owns that is not shared across the app.
 pub struct OpenTab {
@@ -19,6 +20,7 @@ pub struct OpenTab {
     request_tab: RequestTab,
     tab: Tab,
     outcome: Option<Outcome>,
+    previous: Option<Reply>,
     find: ResponseFind,
     open: Option<OpenRequest>,
     history: History,
@@ -35,6 +37,7 @@ impl Default for OpenTab {
             request_tab: RequestTab::Headers,
             tab: Tab::Body,
             outcome: None,
+            previous: None,
             find: ResponseFind::default(),
             open: None,
             history: History::default(),
@@ -45,11 +48,12 @@ impl Default for OpenTab {
 }
 
 impl OpenTab {
-    /// The chip label of a parked tab.
-    pub fn title(&self) -> String {
-        match &self.open {
-            Some(open) => request_name(&open.rel),
-            None => url_title(&self.url.text),
+    /// What this parked tab shows in the strip: its URL and its saved request, if any.
+    pub fn identity(&self) -> TabIdentity<'_> {
+        TabIdentity {
+            method: &self.method,
+            url: &self.url.text,
+            saved_name: self.open.as_ref().map(shown_name),
         }
     }
 
@@ -58,11 +62,73 @@ impl OpenTab {
     }
 }
 
-/// The chip label of the active tab, read from the live session.
+/// The request's own name, as the sidebar shows it; its file path when it has none.
+fn shown_name(open: &OpenRequest) -> &str {
+    let name = open.saved.name.trim();
+    if name.is_empty() { &open.rel } else { name }
+}
+
+/// The identity of the active tab, read from the live session.
+pub fn active_identity(s: &State) -> TabIdentity<'_> {
+    TabIdentity {
+        method: &s.method,
+        url: &s.url.text,
+        saved_name: s.open.as_ref().map(shown_name),
+    }
+}
+
+/// A default name for an unsaved request being written to the workspace.
 pub fn active_title(s: &State) -> String {
     match &s.open {
         Some(open) => request_name(&open.rel),
         None => url_title(&s.url.text),
+    }
+}
+
+/// What one tab shows in the strip, before duplicates are told apart.
+pub struct TabIdentity<'a> {
+    pub method: &'a Method,
+    pub url: &'a str,
+    pub saved_name: Option<&'a str>,
+}
+
+impl TabIdentity<'_> {
+    /// The full title for accessibility: the method, then what the chip shows beside it.
+    pub fn label(&self, title: &str) -> String {
+        format!("{} {title}", self.method.as_str())
+    }
+}
+
+/// The visible title of every tab, in strip order. Two tabs that would read the same get
+/// their host appended, so a path alone never hides which server it points at.
+pub fn titles(tabs: &[TabIdentity<'_>]) -> Vec<String> {
+    let base: Vec<String> = tabs.iter().map(base_title).collect();
+    base.iter()
+        .enumerate()
+        .map(|(index, title)| {
+            // The chip shows the method beside the title, so only tabs that read the same with
+            // their method need the host to tell them apart.
+            let shared = base
+                .iter()
+                .zip(tabs)
+                .filter(|(other, tab)| *other == title && tab.method == tabs[index].method)
+                .count()
+                > 1;
+            match host(tabs[index].url) {
+                Some(host) if shared => format!("{title} · {host}"),
+                _ => title.clone(),
+            }
+        })
+        .collect()
+}
+
+fn base_title(tab: &TabIdentity<'_>) -> String {
+    if let Some(rel) = tab.saved_name {
+        return request_name(rel);
+    }
+    match url_parts(tab.url) {
+        Some(parts) => path_title(parts.path),
+        None => url_title(tab.url),
     }
 }
 
@@ -89,6 +155,60 @@ fn url_title(url: &str) -> String {
     short
 }
 
+struct UrlParts<'a> {
+    host: &'a str,
+    path: &'a str,
+}
+
+fn url_parts(url: &str) -> Option<UrlParts<'_>> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(index) => rest.split_at(index),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host.is_empty() {
+        return None;
+    }
+    Some(UrlParts { host, path })
+}
+
+fn host(url: &str) -> Option<&str> {
+    url_parts(url).map(|parts| parts.host)
+}
+
+/// The last two path segments, so a tab says `v1/users` rather than the whole URL.
+fn path_title(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let tail = match segments.as_slice() {
+        [] => "/".to_string(),
+        [only] => (*only).to_string(),
+        [.., parent, last] => format!("{parent}/{last}"),
+    };
+    shorten_middle(&tail, crate::theme::request_editor::TAB_TITLE_MAX_CHARS)
+}
+
+/// Shortens `text` to `max` characters, keeping both ends and eliding the middle.
+fn shorten_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 2 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let front = keep.div_ceil(2);
+    let back = keep - front;
+    let mut short: String = chars[..front].iter().collect();
+    short.push('…');
+    short.extend(chars[chars.len() - back..].iter());
+    short
+}
+
 /// A tab with nothing worth keeping can be reused when a request is opened over it.
 fn is_pristine(s: &State) -> bool {
     s.open.is_none() && s.url.text.is_empty() && s.outcome.is_none() && !s.is_sending()
@@ -102,6 +222,7 @@ fn save_active(s: &mut State) {
     tab.request_tab = s.request_tab;
     tab.tab = s.tab;
     tab.outcome = s.outcome.take();
+    tab.previous = s.previous.take();
     tab.find = std::mem::take(&mut s.find);
     tab.open = s.open.take();
     tab.history = std::mem::take(&mut s.history);
@@ -117,6 +238,8 @@ fn load_active(s: &mut State) {
     s.request_tab = tab.request_tab;
     s.tab = tab.tab;
     s.outcome = tab.outcome.take();
+    s.previous = tab.previous.take();
+    s.previous_open = false;
     s.find = std::mem::take(&mut tab.find);
     s.open = tab.open.take();
     s.history = std::mem::take(&mut tab.history);
@@ -131,6 +254,33 @@ pub fn new_tab(s: &mut State) {
     save_active(s);
     s.tabs.push(OpenTab::default());
     s.active_tab = s.tabs.len() - 1;
+    load_active(s);
+}
+
+/// Copies the active tab right after it. A saved tab is duplicated as its own saved copy;
+/// an unsaved one stays unsaved. The response is not copied.
+pub fn duplicate(s: &mut State) {
+    sidebar::flush_autosave(s);
+    let mut copy = OpenTab {
+        method: s.method.clone(),
+        url: s.url.clone(),
+        draft: s.draft.clone(),
+        request_tab: s.request_tab,
+        tab: s.tab,
+        outcome: None,
+        previous: None,
+        find: ResponseFind::default(),
+        open: None,
+        history: History::default(),
+        environments: s.environments.clone(),
+        environment_path: s.environment_path.clone(),
+    };
+    if s.open.is_some() {
+        copy.open = sidebar::duplicate_open(s);
+    }
+    save_active(s);
+    s.tabs.insert(s.active_tab + 1, copy);
+    s.active_tab += 1;
     load_active(s);
 }
 
@@ -199,5 +349,119 @@ pub fn ensure_tab_for_open(s: &mut State, id: &str) {
     }
     if !is_pristine(s) {
         new_tab(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn title(method: Method, url: &str, saved: Option<&str>) -> String {
+        titles(&[TabIdentity {
+            method: &method,
+            url,
+            saved_name: saved,
+        }])
+        .remove(0)
+    }
+
+    #[test]
+    fn a_tab_is_titled_by_its_method_and_last_path_segments() {
+        let cases: &[(Method, &str, Option<&str>, &str)] = &[
+            (
+                Method::Get,
+                "https://api.example.com/v1/users",
+                None,
+                "v1/users",
+            ),
+            (
+                Method::Post,
+                "https://api.example.com/graphql",
+                None,
+                "graphql",
+            ),
+            (Method::Get, "https://api.example.com/a/b/c/d", None, "c/d"),
+            (
+                Method::Get,
+                "https://api.example.com/v1/users?limit=2&expand=orgs",
+                None,
+                "v1/users",
+            ),
+            (Method::Get, "https://api.example.com/", None, "/"),
+            (Method::Get, "", None, "New request"),
+            (Method::Get, "not a url", None, "not a url"),
+            (
+                Method::Get,
+                "https://api.example.com/v1/users",
+                Some("Scratch/create-user.toml"),
+                "create-user",
+            ),
+        ];
+        for (method, url, saved, expected) in cases {
+            assert_eq!(
+                title(method.clone(), url, *saved),
+                *expected,
+                "{method} {url} saved={saved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_path_is_shortened_in_the_middle() {
+        let title = title(
+            Method::Get,
+            "https://api.example.com/a/very-long-segment-name-here/another-long-one",
+            None,
+        );
+        assert_eq!(title.chars().count(), 28);
+        assert_eq!(title, "very-long-segm…ther-long-one");
+    }
+
+    #[test]
+    fn tabs_that_read_the_same_get_their_host_appended() {
+        let method = Method::Get;
+        let tabs = [
+            TabIdentity {
+                method: &method,
+                url: "https://api.one.test/v1/users",
+                saved_name: None,
+            },
+            TabIdentity {
+                method: &method,
+                url: "https://api.two.test/v1/users",
+                saved_name: None,
+            },
+            TabIdentity {
+                method: &method,
+                url: "https://api.one.test/v1/orders",
+                saved_name: None,
+            },
+        ];
+        assert_eq!(
+            titles(&tabs),
+            vec![
+                "v1/users · api.one.test",
+                "v1/users · api.two.test",
+                "v1/orders",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_different_method_is_enough_to_tell_tabs_apart() {
+        let (get, post) = (Method::Get, Method::Post);
+        let tabs = [
+            TabIdentity {
+                method: &get,
+                url: "https://api.one.test/v1/users",
+                saved_name: None,
+            },
+            TabIdentity {
+                method: &post,
+                url: "https://api.two.test/v1/users",
+                saved_name: None,
+            },
+        ];
+        assert_eq!(titles(&tabs), ["v1/users", "v1/users"]);
     }
 }

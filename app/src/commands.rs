@@ -11,21 +11,27 @@ use crate::state::{Action, State};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandId {
     Send,
+    Retry,
+    PasteCurl,
     Cancel,
     FocusUrl,
     NextMethod,
     PrevMethod,
     CopyBody,
     CopyAsCurl,
+    SaveBody,
     ImportPostman,
     ExportPostman,
     ToggleWrap,
     Find,
     Palette,
+    /// The palette scoped to requests, for jumping straight to one.
+    PaletteRequests,
     CheatSheet,
     ToggleSidebar,
     NewTab,
     CloseTab,
+    DuplicateTab,
     SaveRequest,
     NextTab,
     PrevTab,
@@ -51,6 +57,10 @@ pub enum CommandId {
     ZoomReset,
     AiToggle,
     AiCancel,
+    ResetRequestEditorHeight,
+    FoldAll,
+    UnfoldAll,
+    FormatBody,
 }
 
 impl CommandId {
@@ -60,9 +70,44 @@ impl CommandId {
     }
 }
 
+/// What a command is about: the palette and the cheat sheet both group by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandGroup {
+    Request,
+    Response,
+    Tabs,
+    Navigation,
+    Edit,
+    Ai,
+}
+
+impl CommandGroup {
+    /// Every group, in the order the cheat sheet and the palette show them.
+    pub const ALL: [CommandGroup; 6] = [
+        CommandGroup::Request,
+        CommandGroup::Response,
+        CommandGroup::Tabs,
+        CommandGroup::Navigation,
+        CommandGroup::Edit,
+        CommandGroup::Ai,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            CommandGroup::Request => "Request",
+            CommandGroup::Response => "Response",
+            CommandGroup::Tabs => "Tabs",
+            CommandGroup::Navigation => "Navigation",
+            CommandGroup::Edit => "Edit",
+            CommandGroup::Ai => "AI",
+        }
+    }
+}
+
 pub struct Command {
     pub id: CommandId,
     pub title: &'static str,
+    pub group: CommandGroup,
     /// Alternatives separated by commas; the first one is the one shown first.
     pub keys: &'static str,
     pub enabled: fn(&State) -> bool,
@@ -89,7 +134,7 @@ fn is_sending(s: &State) -> bool {
 }
 
 fn has_workspace(s: &State) -> bool {
-    s.sidebar.loaded && s.sidebar.pane.is_open() && !s.sidebar.tree.is_empty()
+    s.sidebar.loaded && !s.sidebar.tree.is_empty()
 }
 
 fn has_selection(s: &State) -> bool {
@@ -124,6 +169,7 @@ fn multiple_tabs(s: &State) -> bool {
 pub const REGISTRY: &[Command] = &[
     Command {
         id: CommandId::Send,
+        group: CommandGroup::Request,
         title: "Send request",
         keys: "mod+enter",
         enabled: can_send,
@@ -131,7 +177,26 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::Retry,
+        group: CommandGroup::Request,
+        title: "Retry request",
+        keys: "mod+r",
+        enabled: can_send,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::PasteCurl,
+        group: CommandGroup::Request,
+        title: "Paste cURL",
+        keys: "mod+shift+v",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::Cancel,
+        group: CommandGroup::Request,
         title: "Cancel request",
         keys: "mod+., escape",
         enabled: is_sending,
@@ -140,6 +205,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::FocusUrl,
+        group: CommandGroup::Navigation,
         title: "Focus URL",
         keys: "mod+l, mod+2",
         enabled: always,
@@ -148,6 +214,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::NextMethod,
+        group: CommandGroup::Request,
         title: "Next method",
         keys: "mod+m",
         enabled: always,
@@ -156,6 +223,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::PrevMethod,
+        group: CommandGroup::Request,
         title: "Previous method",
         keys: "mod+shift+m",
         enabled: always,
@@ -164,6 +232,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::CopyBody,
+        group: CommandGroup::Response,
         title: "Copy response body",
         keys: "mod+shift+c",
         enabled: has_response,
@@ -172,14 +241,25 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::CopyAsCurl,
-        title: "Copy request as curl",
-        keys: "alt+c",
+        group: CommandGroup::Request,
+        title: "Copy request as cURL (redacted)",
+        keys: "alt+cmd+c",
         enabled: always,
         works_in_overlay: false,
         sidebar_only: false,
     },
     Command {
+        id: CommandId::SaveBody,
+        group: CommandGroup::Response,
+        title: "Save response body",
+        keys: "mod+shift+s",
+        enabled: has_response,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::ImportPostman,
+        group: CommandGroup::Edit,
         title: "Import Postman collection",
         keys: "mod+shift+i",
         enabled: has_workspace,
@@ -188,6 +268,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::ExportPostman,
+        group: CommandGroup::Edit,
         title: "Export Postman collection",
         keys: "mod+shift+e",
         enabled: has_selection,
@@ -196,14 +277,16 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::ToggleWrap,
+        group: CommandGroup::Response,
         title: "Toggle line wrap",
-        keys: "alt+z",
+        keys: "alt+cmd+z",
         enabled: has_response,
         works_in_overlay: false,
         sidebar_only: false,
     },
     Command {
         id: CommandId::Find,
+        group: CommandGroup::Response,
         title: "Find in response",
         keys: "mod+f",
         enabled: has_response,
@@ -212,6 +295,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::Palette,
+        group: CommandGroup::Navigation,
         title: "Command palette",
         keys: "mod+k",
         enabled: always,
@@ -219,7 +303,17 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::PaletteRequests,
+        group: CommandGroup::Navigation,
+        title: "Jump to request",
+        keys: "mod+p",
+        enabled: always,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::CheatSheet,
+        group: CommandGroup::Navigation,
         title: "Keyboard shortcuts",
         keys: "mod+/",
         enabled: always,
@@ -228,6 +322,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::ToggleSidebar,
+        group: CommandGroup::Navigation,
         title: "Toggle sidebar",
         keys: "mod+b",
         enabled: always,
@@ -236,6 +331,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::NewTab,
+        group: CommandGroup::Tabs,
         title: "New tab",
         keys: "mod+t",
         enabled: always,
@@ -244,6 +340,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::CloseTab,
+        group: CommandGroup::Tabs,
         title: "Close tab",
         keys: "mod+w",
         enabled: always,
@@ -251,7 +348,17 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::DuplicateTab,
+        group: CommandGroup::Tabs,
+        title: "Duplicate tab",
+        keys: "mod+d",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::SaveRequest,
+        group: CommandGroup::Request,
         title: "Save request",
         keys: "mod+s",
         enabled: can_save,
@@ -260,6 +367,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::NextTab,
+        group: CommandGroup::Tabs,
         title: "Next tab",
         keys: "ctrl+tab",
         enabled: multiple_tabs,
@@ -268,6 +376,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::PrevTab,
+        group: CommandGroup::Tabs,
         title: "Previous tab",
         keys: "ctrl+shift+tab",
         enabled: multiple_tabs,
@@ -276,6 +385,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::FocusSidebar,
+        group: CommandGroup::Navigation,
         title: "Focus sidebar",
         keys: "mod+1",
         enabled: always,
@@ -284,6 +394,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::NewRequest,
+        group: CommandGroup::Request,
         title: "New request",
         keys: "mod+n",
         enabled: has_workspace,
@@ -292,6 +403,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::NewFolder,
+        group: CommandGroup::Edit,
         title: "New folder",
         keys: "mod+shift+n",
         enabled: has_workspace,
@@ -300,6 +412,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::RenameItem,
+        group: CommandGroup::Edit,
         title: "Rename selected item",
         keys: "f2",
         enabled: has_selection,
@@ -308,6 +421,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::DeleteItem,
+        group: CommandGroup::Edit,
         title: "Delete selected item",
         keys: "mod+backspace",
         enabled: has_selection,
@@ -316,6 +430,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::CopyItem,
+        group: CommandGroup::Edit,
         title: "Copy selected item",
         keys: "mod+c",
         enabled: tree_selected,
@@ -324,6 +439,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::CutItem,
+        group: CommandGroup::Edit,
         title: "Cut selected item",
         keys: "mod+x",
         enabled: tree_selected,
@@ -332,6 +448,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::PasteItem,
+        group: CommandGroup::Edit,
         title: "Paste into selected folder",
         keys: "mod+v",
         enabled: can_paste,
@@ -340,14 +457,16 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::DuplicateItem,
+        group: CommandGroup::Edit,
         title: "Duplicate selected item",
-        keys: "mod+d",
+        keys: "mod+shift+d",
         enabled: has_selection,
         works_in_overlay: false,
         sidebar_only: true,
     },
     Command {
         id: CommandId::CollapseAll,
+        group: CommandGroup::Edit,
         title: "Collapse all folders",
         keys: "alt+left",
         enabled: has_workspace,
@@ -356,6 +475,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::CollapseChildren,
+        group: CommandGroup::Edit,
         title: "Collapse selected and its children",
         keys: "alt+shift+left",
         enabled: has_selection,
@@ -364,6 +484,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::HistoryPrev,
+        group: CommandGroup::Response,
         title: "Older response",
         keys: "mod+[",
         enabled: has_older,
@@ -372,6 +493,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::HistoryNext,
+        group: CommandGroup::Response,
         title: "Newer response",
         keys: "mod+]",
         enabled: has_newer,
@@ -380,6 +502,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::Environments,
+        group: CommandGroup::Navigation,
         title: "Environments",
         keys: "mod+e",
         enabled: always,
@@ -388,6 +511,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::OpenTrash,
+        group: CommandGroup::Navigation,
         title: "Open Trash",
         keys: "mod+shift+backspace",
         enabled: always,
@@ -396,6 +520,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::OpenRequestHistory,
+        group: CommandGroup::Navigation,
         title: "Request history",
         keys: "mod+shift+h",
         enabled: always,
@@ -404,6 +529,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::Preferences,
+        group: CommandGroup::Navigation,
         title: "Preferences",
         keys: "mod+comma",
         enabled: always,
@@ -412,6 +538,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::ZoomIn,
+        group: CommandGroup::Navigation,
         title: "Zoom in",
         keys: "mod+plus, mod+equal",
         enabled: always,
@@ -420,6 +547,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::ZoomOut,
+        group: CommandGroup::Navigation,
         title: "Zoom out",
         keys: "mod+minus",
         enabled: always,
@@ -428,6 +556,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::ZoomReset,
+        group: CommandGroup::Navigation,
         title: "Reset zoom",
         keys: "mod+0",
         enabled: always,
@@ -436,6 +565,7 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::AiToggle,
+        group: CommandGroup::Ai,
         title: "Toggle AI panel",
         keys: "mod+j",
         enabled: ai_enabled,
@@ -444,13 +574,61 @@ pub const REGISTRY: &[Command] = &[
     },
     Command {
         id: CommandId::AiCancel,
+        group: CommandGroup::Ai,
         title: "Stop AI turn",
         keys: "mod+shift+j",
         enabled: |s: &State| ai_thinking(s) && ai_enabled(s),
         works_in_overlay: true,
         sidebar_only: false,
     },
+    Command {
+        id: CommandId::ResetRequestEditorHeight,
+        group: CommandGroup::Request,
+        title: "Reset request pane height",
+        keys: "mod+shift+r",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::FoldAll,
+        group: CommandGroup::Response,
+        title: "Fold all blocks",
+        keys: "alt+shift+z",
+        enabled: has_response,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::UnfoldAll,
+        group: CommandGroup::Response,
+        title: "Unfold all blocks",
+        keys: "alt+shift+u",
+        enabled: has_response,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::FormatBody,
+        group: CommandGroup::Request,
+        title: "Format body",
+        keys: "mod+shift+f",
+        enabled: has_formattable_body,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
 ];
+
+/// The body tab has text the formatter can rewrite.
+fn has_formattable_body(s: &State) -> bool {
+    match s.draft.body.mode {
+        crate::request_editor::BodyMode::Raw => !s.draft.body.raw.text.trim().is_empty(),
+        crate::request_editor::BodyMode::Graphql => {
+            !s.draft.body.graphql_variables.text.trim().is_empty()
+        }
+        _ => false,
+    }
+}
 
 fn ai_thinking(s: &State) -> bool {
     s.ai.is_thinking()
@@ -570,40 +748,63 @@ fn route_to_sidebar(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn ranked(query: &str) -> Vec<&'static Command> {
     let mut scored: Vec<(i32, &'static Command)> = REGISTRY
         .iter()
-        .filter_map(|command| fuzzy_score(query, command.title).map(|score| (score, command)))
+        .filter_map(|command| match_score(query, command.title).map(|score| (score, command)))
         .collect();
+    // Stable: equal scores keep the registry order.
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     scored.into_iter().map(|(_, command)| command).collect()
 }
 
-fn fuzzy_score(query: &str, title: &str) -> Option<i32> {
-    let wanted: Vec<char> = query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    if wanted.is_empty() {
+/// How well `query` names `title`, or `None` when it does not.
+///
+/// Exact prefix beats a word-start match, which beats the initials of the title's words
+/// ("crq" for "Copy Request Query"). A loose subsequence is deliberately not a match:
+/// "send" must never match "Collapse selected and its children".
+pub fn match_score(query: &str, title: &str) -> Option<i32> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
         return Some(0);
     }
-    let title: Vec<char> = title.chars().flat_map(char::to_lowercase).collect();
-    let mut score = 0;
-    let mut next = 0;
-    let mut previous_hit: Option<usize> = None;
-    for &letter in &wanted {
-        let at = (next..title.len()).find(|&at| title[at] == letter)?;
-        let starts_word = at == 0 || title[at - 1] == ' ';
-        score += 10;
-        if starts_word {
-            score += 15;
-        }
-        if previous_hit.is_some_and(|prev| prev + 1 == at) {
-            score += 8;
-        }
-        score -= at as i32 / 4;
-        previous_hit = Some(at);
-        next = at + 1;
+    let title_lower = title.to_lowercase();
+    if title_lower.starts_with(&query) {
+        return Some(1_000);
     }
-    Some(score)
+    let words: Vec<&str> = title_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let query_words: Vec<&str> = query.split_whitespace().collect();
+    let first = query_words.first()?;
+    if let Some(start) = words.iter().position(|word| word.starts_with(first)) {
+        let mut at = start + 1;
+        let mut all = true;
+        for wanted in &query_words[1..] {
+            match words.get(at..).and_then(|rest| {
+                rest.iter()
+                    .position(|word| word.starts_with(wanted))
+                    .map(|offset| at + offset)
+            }) {
+                Some(found) => at = found + 1,
+                None => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            return Some(500 - start as i32);
+        }
+    }
+    let initials: String = words
+        .iter()
+        .filter_map(|word| word.chars().next())
+        .collect();
+    let mut remaining = initials.chars();
+    let is_initials = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|wanted| remaining.any(|have| have == wanted));
+    is_initials.then_some(100)
 }
 
 #[cfg(test)]
@@ -614,21 +815,26 @@ mod tests {
     fn every_command_id_is_registered_exactly_once() {
         let ids = [
             CommandId::Send,
+            CommandId::Retry,
+            CommandId::PasteCurl,
             CommandId::Cancel,
             CommandId::FocusUrl,
             CommandId::NextMethod,
             CommandId::PrevMethod,
             CommandId::CopyBody,
             CommandId::CopyAsCurl,
+            CommandId::SaveBody,
             CommandId::ImportPostman,
             CommandId::ExportPostman,
             CommandId::ToggleWrap,
             CommandId::Find,
             CommandId::Palette,
+            CommandId::PaletteRequests,
             CommandId::CheatSheet,
             CommandId::ToggleSidebar,
             CommandId::NewTab,
             CommandId::CloseTab,
+            CommandId::DuplicateTab,
             CommandId::SaveRequest,
             CommandId::NextTab,
             CommandId::PrevTab,
@@ -654,6 +860,10 @@ mod tests {
             CommandId::ZoomReset,
             CommandId::AiToggle,
             CommandId::AiCancel,
+            CommandId::ResetRequestEditorHeight,
+            CommandId::FoldAll,
+            CommandId::UnfoldAll,
+            CommandId::FormatBody,
         ];
         for id in ids {
             assert_eq!(
@@ -692,10 +902,29 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_matching_is_a_case_insensitive_subsequence() {
-        let ids: Vec<_> = ranked("CPB").iter().map(|command| command.id).collect();
-        assert_eq!(ids, vec![CommandId::CopyBody]);
+    fn matching_is_case_insensitive_but_never_a_loose_subsequence() {
+        // "crb" is the initials of "Copy response body"; "CPB" only fits if scattered
+        // letters count, which the stricter scorer no longer allows.
+        assert!(
+            ranked("crb")
+                .iter()
+                .any(|command| command.id == CommandId::CopyBody)
+        );
+        assert!(ranked("CPB").is_empty());
         assert!(ranked("zzz").is_empty());
+    }
+
+    #[test]
+    fn send_ranks_send_request_first() {
+        assert_eq!(ranked("send")[0].id, CommandId::Send);
+    }
+
+    #[test]
+    fn send_does_not_match_collapse_selected() {
+        let ids: Vec<_> = ranked("send").iter().map(|command| command.id).collect();
+        assert!(ids.contains(&CommandId::Send));
+        assert!(!ids.contains(&CommandId::CollapseAll));
+        assert!(!ids.contains(&CommandId::CollapseChildren));
     }
 
     #[test]
@@ -734,6 +963,7 @@ mod tests {
             CommandId::ZoomReset,
             CommandId::Preferences,
             CommandId::Palette,
+            CommandId::PaletteRequests,
             CommandId::CheatSheet,
         ] {
             assert!(is_enabled(&s, id), "{id:?}");

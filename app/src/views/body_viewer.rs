@@ -4,9 +4,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use apix_format::Document;
-use rune::{El, Span, TextHighlight, col, row, text};
+use rune::{Cursor, El, Span, TextHighlight, col, row, text};
 
-use crate::state::State;
+use crate::effects;
+use crate::fold;
+use crate::state::{Action, State};
 use crate::theme::Theme;
 
 pub const ROW_HEIGHT: f32 = 18.0;
@@ -17,10 +19,37 @@ const MAX_ROW_WIDTH: f32 = 60_000.0;
 const MAX_LINE_CHARS: usize = 20_000;
 /// Room for the "… N more" suffix past the cap, so the row's scroll extent shows it whole.
 const CAP_SUFFIX_CHARS: usize = 16;
+/// The fold chevron lane in front of the line numbers: a fixed column so every chevron
+/// lines up whatever the line number's digit count.
+const FOLD_LANE: f32 = 12.0;
 
-fn gutter_width(t: &Theme, count: usize) -> f32 {
-    let digits = count.max(1).to_string().len().max(3) as f32;
-    digits * t.fonts.mono.size * 0.6 + t.spacing.large
+fn gutter_width(t: &Theme, mono_size: f32, count: usize) -> f32 {
+    let digits = count.max(1).to_string().len() as f32;
+    FOLD_LANE + digits * mono_size * 0.6 + t.spacing.medium
+}
+
+/// The chevron that closes or reopens a block; an empty lane for lines that open nothing.
+fn fold_marker(t: &Theme, line: usize, foldable: bool, closed: bool) -> El {
+    let lane = row().w(FOLD_LANE).shrink().center().a11y_hidden();
+    if !foldable {
+        return lane;
+    }
+    lane.key(format!("fold-{line}"))
+        .role("button")
+        .label(if closed {
+            "Expand block"
+        } else {
+            "Collapse block"
+        })
+        .cursor(Cursor::Pointer)
+        .radius(t.radii.small)
+        .hover(t.hover)
+        .child(
+            text(if closed { "▸" } else { "▾" })
+                .font(t.fonts.small)
+                .color(t.text_faint),
+        )
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::ToggleFold(line), tx))
 }
 
 /// The row's text and, when it was cut, the byte length of the prefix it shows.
@@ -63,9 +92,10 @@ fn line_spans(theme: &Theme, document: &Document, index: usize, cap: Option<usiz
 pub fn view(s: &State, document: &Arc<Document>) -> El {
     let count = document.line_count();
     let t = &s.theme;
-    let gutter = gutter_width(t, count);
+    let mono = s.mono_font();
+    let gutter = gutter_width(t, mono.size, count);
     let wrap = s.wrap;
-    let longest = content_chars(document) as f32 * t.fonts.mono.size * 0.6;
+    let longest = content_chars(document) as f32 * mono.size * 0.6;
     let content_width = (gutter + longest + t.spacing.x_large).min(MAX_ROW_WIDTH);
     let shared = document.clone();
     let theme = s.theme;
@@ -77,36 +107,53 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
         };
     let selected = s.find.selected as u64;
     let find_generation = s.find.generation;
+    let collapsed = s.folds.collapsed_for(document).clone();
+    let visible = count - fold::hidden(&collapsed);
+    let fold_version = collapsed
+        .keys()
+        .fold(0u64, |hash, line| hash.wrapping_mul(31) ^ *line as u64);
 
     let rows = col()
         .key("body-rows")
         .w_full()
+        .selection_group(true)
         .virtual_rows(
-            count,
+            visible,
             ROW_HEIGHT,
             |_: &State, i: usize| Cow::Owned(format!("l{i}")),
             move |_: &State, i: usize| {
-                let (shown, cap) = shown_line(shared.line(i));
+                let line = fold::source_line(i, &collapsed);
+                let closed = collapsed.get(&line).copied();
+                let (shown, cap) = shown_line(shared.line(line));
+                let shown = match closed {
+                    Some(end) => format!("{shown} … {}", shared.line(end).trim()),
+                    None => shown.into_owned(),
+                };
+                let foldable = fold::is_foldable(shared.line(line));
                 let number = row()
                     .w(gutter)
                     .shrink()
-                    .justify_end()
                     .pr(theme.spacing.medium)
+                    .child(fold_marker(&theme, line, foldable, closed.is_some()))
                     .child(
-                        text((i + 1).to_string())
-                            .font(theme.fonts.mono)
-                            .color(theme.text_faint)
-                            .selectable(false),
+                        row().grow(1.0).justify_end().child(
+                            text((line + 1).to_string())
+                                .font(mono)
+                                .color(theme.text_faint)
+                                .selectable(false),
+                        ),
                     );
-                let mut body = text(shown.into_owned())
-                    .font(theme.fonts.mono)
+                let mut body = text(shown)
+                    .font(mono)
                     .color(theme.syntax.plain)
-                    .spans(line_spans(&theme, shared.as_ref(), i, cap))
+                    .selectable(true)
+                    .selection_color(theme.selection)
+                    .spans(line_spans(&theme, shared.as_ref(), line, cap))
                     .text_highlights({
-                        let start = matches.partition_point(|(line, _)| *line < i);
+                        let start = matches.partition_point(|(hit, _)| *hit < line);
                         matches[start..]
                             .iter()
-                            .take_while(|(line, _)| *line == i)
+                            .take_while(|(hit, _)| *hit == line)
                             .enumerate()
                             .filter_map(move |(offset, (_, range))| {
                                 let end = cap.map_or(range.end, |at| range.end.min(at));
@@ -141,7 +188,8 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
             s.next_request_id.wrapping_mul(2)
                 ^ u64::from(wrap)
                 ^ selected.rotate_left(11)
-                ^ find_generation.rotate_left(23),
+                ^ find_generation.rotate_left(23)
+                ^ fold_version.rotate_left(29),
         );
 
     let scroller = if wrap {

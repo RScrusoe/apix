@@ -12,20 +12,41 @@ pub mod layout {
     /// Launch size; the request/response split starts at half the space below the titlebar.
     pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
     pub const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
+    /// What the main column keeps when the AI panel is open: below this the panel gives way,
+    /// then the sidebar does.
+    pub const MAIN_MIN_WIDTH: f32 = 560.0;
+    /// Below this main-column width the Send button drops its keycap hint so the URL field
+    /// keeps room to show a host.
+    pub const COMPACT_URL_BAR_WIDTH: f32 = 720.0;
+}
+
+pub mod tabs {
+    /// The one height of a tab row: request editor and response use the same.
+    pub const HEIGHT: f32 = 32.0;
+    /// The active tab's underline.
+    pub const UNDERLINE: f32 = 2.0;
 }
 
 pub mod request_editor {
-    pub const HEIGHT: f32 = (super::layout::DEFAULT_WINDOW_HEIGHT - super::layout::TITLEBAR) / 2.0;
     pub const MIN_HEIGHT: f32 = 160.0;
     pub const MAX_HEIGHT: f32 = 520.0;
+    /// Content-sized height never takes more than this share of the window.
+    pub const AUTO_MAX_FRACTION: f32 = 0.40;
+    /// Content-sized floor: the tab bar plus one input row, so an empty tab hugs its "+ Add" row.
+    pub const AUTO_MIN_HEIGHT: f32 = 80.0;
     pub const RESIZE_GRIP_HEIGHT: f32 = 6.0;
-    pub const TAB_HEIGHT: f32 = 32.0;
-    pub const TAB_BAR_HEIGHT: f32 = 36.0;
+    /// A 1 px divider (under the tabs, or between the URL bar and the request pane).
+    pub const HAIRLINE_HEIGHT: f32 = 1.0;
+    /// One line of a section label or hint.
+    pub const TEXT_LINE_HEIGHT: f32 = 16.0;
+    pub const TAB_BAR_HEIGHT: f32 = super::tabs::HEIGHT;
     /// Open-request tab strip, above the request editor's own tabs.
     pub const TAB_STRIP_HEIGHT: f32 = 34.0;
     pub const TAB_CHIP_HEIGHT: f32 = 26.0;
     pub const TAB_CHIP_MAX_WIDTH: f32 = 240.0;
     pub const TAB_TITLE_MAX_WIDTH: f32 = 150.0;
+    /// Characters kept in a tab title before it is shortened in the middle.
+    pub const TAB_TITLE_MAX_CHARS: usize = 28;
     pub const TAB_CLOSE_SIZE: f32 = 18.0;
     pub const TAB_ADD_SIZE: f32 = 24.0;
     pub const ICON_BUTTON: f32 = 26.0;
@@ -33,35 +54,179 @@ pub mod request_editor {
     pub const INPUT_HEIGHT: f32 = 28.0;
     pub const ROW_HEIGHT: f32 = 32.0;
     pub const FIELD_NAME_WIDTH: f32 = 220.0;
-    pub const RESPONSE_HEADER_NAME_WIDTH: f32 = 220.0;
     pub const LABEL_WIDTH: f32 = 76.0;
     pub const MODE_SELECT_WIDTH: f32 = 92.0;
     pub const CONTENT_TYPE_SELECT_WIDTH: f32 = 240.0;
     pub const RAW_BODY_HEIGHT: f32 = 90.0;
     pub const RAW_BODY_LINE_HEIGHT: f32 = 18.0;
     pub const MAX_BODY_FORMAT_BYTES: usize = 1_048_576;
-    pub const GRAPHQL_QUERY_HEIGHT: f32 = 42.0;
-    pub const GRAPHQL_VARIABLES_HEIGHT: f32 = 42.0;
+    /// GraphQL editors grow with their text between these row counts.
+    pub const GRAPHQL_MIN_ROWS: usize = 3;
+    pub const GRAPHQL_MAX_ROWS: usize = 10;
+    /// The editors sit side by side (query 60%, variables 40%) once the body pane is this wide.
+    pub const GRAPHQL_SIDE_BY_SIDE_WIDTH: f32 = 720.0;
     pub const PART_NAME_WIDTH: f32 = 180.0;
     pub const CONTENT_TYPE_MENU_WIDTH: f32 = 320.0;
+    /// The eye glyph inside a secret field's reveal button.
+    pub const REVEAL_ICON: f32 = 14.0;
+    /// A row switched off (its checkbox unchecked) still reads, but clearly inactive.
+    pub const DISABLED_OPACITY: f32 = 0.5;
+}
+
+pub mod response {
+    /// The response pane always keeps this much height; the request pane shrinks first.
+    pub const MIN_HEIGHT: f32 = 200.0;
+    /// The last reply stays readable while a re-send is in flight, but clearly stale.
+    pub const STALE_OPACITY: f32 = 0.55;
+    /// Height of the "Sending…" chip row above the stale reply.
+    pub const STATUS_HEIGHT: f32 = 36.0;
+    /// Height of the "Previous response" disclosure row under an error.
+    pub const PREVIOUS_ROW_HEIGHT: f32 = 30.0;
+    /// A square action button in the response tab row (wrap, copy, save, cURL).
+    pub const ACTION_BUTTON: f32 = 24.0;
+    /// The glyph inside an action button.
+    pub const ACTION_ICON: f32 = 14.0;
+    /// Response tables (headers, cookies): the narrowest each column gets.
+    pub const TABLE_NAME_MIN: f32 = 140.0;
+    pub const TABLE_VALUE_MIN: f32 = 160.0;
+    pub const TABLE_DOMAIN_MIN: f32 = 120.0;
+    pub const TABLE_PATH_MIN: f32 = 80.0;
+    pub const TABLE_EXPIRES_MIN: f32 = 140.0;
+    /// The error card: its width, the danger icon and the action buttons.
+    pub const ERROR_CARD_WIDTH: f32 = 440.0;
+    pub const ERROR_ICON: f32 = 16.0;
+    pub const ERROR_BUTTON_HEIGHT: f32 = 28.0;
+}
+
+pub mod empty {
+    //! The "nothing sent yet" card and its action rows.
+
+    pub const CARD_WIDTH: f32 = 360.0;
+    pub const ACTION_HEIGHT: f32 = 32.0;
+}
+
+pub mod history {
+    //! The response history strip and the menu it opens.
+
+    pub const MENU_WIDTH: f32 = 320.0;
+}
+
+pub mod timing {
+    //! The inline timing bar in the response status row, and the breakdown it opens on hover.
+
+    /// The response status row: status, reason, total, size, timing bar and history chip.
+    pub const STATUS_ROW_HEIGHT: f32 = 32.0;
+    /// The inline waterfall bar.
+    pub const BAR_WIDTH: f32 = 120.0;
+    pub const BAR_HEIGHT: f32 = 6.0;
+    pub const BAR_GAP: f32 = 2.0;
+    /// The hover breakdown card.
+    pub const CARD_WIDTH: f32 = 280.0;
+    pub const CARD_LABEL_WIDTH: f32 = 64.0;
+    pub const CARD_BAR_WIDTH: f32 = 120.0;
+    pub const CARD_BAR_HEIGHT: f32 = 4.0;
+    pub const CARD_ROW_HEIGHT: f32 = 18.0;
+    /// The status pill in the row.
+    pub const PILL_HEIGHT: f32 = 22.0;
+}
+
+pub mod find {
+    //! The floating find bar over the response body.
+
+    pub const BAR_WIDTH: f32 = 320.0;
+    pub const HEIGHT: f32 = 36.0;
+    pub const INPUT_HEIGHT: f32 = 26.0;
+    pub const ICON: f32 = 14.0;
+    pub const BUTTON: f32 = 22.0;
 }
 
 pub mod ai {
     /// Width of the right-side chat panel.
     pub const PANEL_WIDTH: f32 = 360.0;
     pub const PANEL_MIN_WIDTH: f32 = 280.0;
-    pub const PANEL_MAX_WIDTH: f32 = 640.0;
+    /// The panel never gets wider than this, whatever the window.
+    pub const PANEL_MAX_WIDTH: f32 = 480.0;
+    /// Nor wider than this share of the window, so it stays a side panel on small screens.
+    pub const PANEL_MAX_FRACTION: f32 = 0.40;
     /// The draggable strip on the panel's leading edge.
     pub const HEADER_HEIGHT: f32 = 44.0;
+    /// Tallest the expanded raw-JSON block of a tool card grows before it scrolls.
+    pub const TOOL_JSON_MAX_HEIGHT: f32 = 220.0;
+    /// The tool card's title row: the disclosure's hit target, so at least 20 px.
+    pub const TOOL_TITLE_HEIGHT: f32 = 24.0;
 }
 
 pub mod environment {
-    pub const WIDTH: f32 = 560.0;
+    //! The environments dialog: an environment list beside an editable variable table.
+
+    /// Two panes need room: the list and the key/value table.
+    pub const WIDTH: f32 = 760.0;
     pub const MAX_HEIGHT: f32 = 600.0;
+    pub const HEADER_HEIGHT: f32 = 52.0;
+    pub const FOOTER_HEIGHT: f32 = 52.0;
     pub const ROW_HEIGHT: f32 = 30.0;
     pub const INPUT_HEIGHT: f32 = 30.0;
-    pub const VARIABLE_ROW_HEIGHT: f32 = 32.0;
-    pub const VARIABLE_INPUT_HEIGHT: f32 = 28.0;
+    pub const LIST_WIDTH: f32 = 220.0;
+    /// The two-pane working area: the variable table needs a bounded height to scroll in.
+    pub const PANES_HEIGHT: f32 = 380.0;
+    pub const VARIABLE_INPUT_HEIGHT: f32 = 24.0;
+    /// The enable and secret columns of the variable table.
+    pub const CHECK_COLUMN: f32 = 34.0;
+    pub const CHECKBOX: f32 = 20.0;
+    pub const ICON_BUTTON: f32 = 22.0;
+    pub const ICON: f32 = 13.0;
+    /// A switched-off variable still reads, but clearly inactive.
+    pub const DISABLED_OPACITY: f32 = 0.45;
+}
+
+pub mod palette {
+    //! The command palette: grouped rows under a search field.
+
+    pub const WIDTH: f32 = 560.0;
+    /// A group heading, shorter than a row so groups read as labels.
+    pub const GROUP_HEIGHT: f32 = 24.0;
+    pub const ROW_HEIGHT: f32 = 36.0;
+}
+
+pub mod cheat_sheet {
+    //! The keyboard-shortcut dialog: two columns of grouped rows under a search field.
+
+    /// Wide enough for two columns of "title … keycaps".
+    pub const WIDTH: f32 = 720.0;
+    pub const ROW_HEIGHT: f32 = 26.0;
+    /// The search field's row: the text line sits inside it, so this is the hit area.
+    pub const SEARCH_HEIGHT: f32 = 30.0;
+    /// The scrolling body never shrinks below this, even in a tiny window.
+    pub const MIN_BODY_HEIGHT: f32 = 160.0;
+    /// Padding, title, search field and their gaps: everything above the body.
+    pub const CHROME_HEIGHT: f32 = 132.0;
+}
+
+pub mod url_bar {
+    //! Method pill, URL field and the Send / Cancel button.
+
+    /// Height of every control in the bar: method pill, URL field and button.
+    pub const CONTROL_HEIGHT: f32 = 36.0;
+    /// Square size of the sidebar and AI toggle buttons.
+    pub const ICON_BUTTON: f32 = 32.0;
+    /// Glyph size inside a toggle button.
+    pub const ICON: f32 = 18.0;
+    /// The method pill's slot, wide enough for `OPTIONS` at the pill font.
+    pub const METHOD_WIDTH: f32 = 76.0;
+    /// Spinner size in the Cancel button while a request is in flight.
+    pub const SPINNER: f32 = 14.0;
+    /// The Send button when it shows its keycap hint.
+    pub const SEND_WIDTH: f32 = 132.0;
+    /// The Send button below `layout::COMPACT_URL_BAR_WIDTH`, without the keycap.
+    pub const COMPACT_SEND_WIDTH: f32 = 88.0;
+    /// The URL field takes the row's leftover width…
+    pub const FIELD_GROW: f32 = 1.0;
+    /// …but may clip to nothing, so a long URL never widens the bar.
+    pub const FIELD_MIN_WIDTH: f32 = 0.0;
+    /// Offset of a focus ring from its control's edge.
+    pub const FOCUS_RING_OFFSET: f32 = 1.0;
+    /// A focus ring drawn flush with the edge (inside the URL field).
+    pub const FOCUS_RING_FLUSH: f32 = 0.0;
 }
 
 #[derive(Clone, Copy)]
@@ -253,7 +418,7 @@ impl Default for Metrics {
             sidebar_row_height: 28.0,
             sidebar_indent: 14.0,
             sidebar_chevron_lane: 16.0,
-            sidebar_tag_width: 38.0,
+            sidebar_tag_width: 48.0,
             sidebar_grip_width: 6.0,
             method_menu_width: 180.0,
             toast_max_width: 520.0,

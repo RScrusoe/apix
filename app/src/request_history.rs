@@ -92,6 +92,36 @@ impl RequestHistory {
     }
 }
 
+/// The entries a search leaves visible, newest first, each with its real index: the query is
+/// matched case-insensitively against the method, the request name and the URL.
+pub fn matches<'a>(history: &'a RequestHistory, query: &str) -> Vec<(usize, &'a Entry)> {
+    let needle = query.trim().to_lowercase();
+    history
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            needle.is_empty()
+                || entry
+                    .request
+                    .method
+                    .as_str()
+                    .to_lowercase()
+                    .contains(&needle)
+                || entry.request.name.to_lowercase().contains(&needle)
+                || entry.request.url.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// The highlighted row among `visible`: the selected one when it is still shown, else the
+/// first. `None` when nothing matches.
+pub fn cursor(visible: &[usize], selected: Option<usize>) -> Option<usize> {
+    selected
+        .filter(|at| visible.contains(at))
+        .or_else(|| visible.first().copied())
+}
+
 /// A missing or damaged file is an empty history: losing old entries must never block
 /// the app from starting.
 pub fn load(path: &Path) -> RequestHistory {
@@ -252,6 +282,42 @@ mod tests {
         assert_eq!(request.url, "https://example.test/1");
         assert_eq!(request.auth, entry(1, "").request.auth);
         assert_eq!(request.body, entry(1, "").request.body);
+    }
+
+    #[test]
+    fn a_search_keeps_newest_first_order_and_real_indices() {
+        let mut history = RequestHistory::default();
+        for at in 1..=3 {
+            history.push(entry(at, "{}"), 5);
+        }
+        let all = matches(&history, "");
+        assert_eq!(
+            all.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "entries are already newest first"
+        );
+        let post = matches(&history, "  POST ");
+        assert_eq!(post.len(), 3, "method matches case-insensitively");
+        let url = matches(&history, "example.test/1");
+        assert_eq!(url.len(), 1);
+        assert_eq!(
+            url[0].0, 2,
+            "the index is the entry's, not the filtered one"
+        );
+        assert!(matches(&history, "nothing-like-this").is_empty());
+    }
+
+    #[test]
+    fn the_cursor_falls_back_to_the_first_visible_row() {
+        let visible = [4, 2, 0];
+        assert_eq!(cursor(&visible, Some(2)), Some(2));
+        assert_eq!(
+            cursor(&visible, Some(9)),
+            Some(4),
+            "a filtered-out row falls back"
+        );
+        assert_eq!(cursor(&visible, None), Some(4));
+        assert_eq!(cursor(&[], Some(2)), None);
     }
 
     #[test]

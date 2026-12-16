@@ -37,9 +37,9 @@ impl AuthKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "No auth",
-            Self::Bearer => "Bearer token",
-            Self::Basic => "Basic auth",
+            Self::None => "None",
+            Self::Bearer => "Bearer",
+            Self::Basic => "Basic",
             Self::ApiKey => "API key",
             Self::Jwt => "JWT",
             Self::Cookie => "Cookie",
@@ -81,6 +81,7 @@ impl BodyMode {
     }
 }
 
+#[derive(Clone)]
 pub struct Field {
     pub name: TextEdit,
     pub value: TextEdit,
@@ -97,6 +98,7 @@ impl Field {
     }
 }
 
+#[derive(Clone)]
 pub struct PartField {
     pub name: TextEdit,
     pub value: TextEdit,
@@ -104,6 +106,7 @@ pub struct PartField {
     pub enabled: bool,
 }
 
+#[derive(Clone)]
 pub struct ParamField {
     pub name: TextEdit,
     pub value: TextEdit,
@@ -162,6 +165,7 @@ impl PartField {
     }
 }
 
+#[derive(Clone)]
 pub struct AuthDraft {
     pub kind: AuthKind,
     pub token: TextEdit,
@@ -175,6 +179,9 @@ pub struct AuthDraft {
     pub jwt_header: TextEdit,
     pub jwt_payload: TextEdit,
     pub cookie: TextEdit,
+    /// Whether the masked secret of the active kind is shown in the clear. Per tab, and
+    /// reset whenever the kind changes so a revealed secret never follows into another field.
+    pub revealed: bool,
 }
 
 impl Default for AuthDraft {
@@ -192,10 +199,12 @@ impl Default for AuthDraft {
             jwt_header: TextEdit::new(r#"{"alg":"HS256","typ":"JWT"}"#),
             jwt_payload: TextEdit::new("{}"),
             cookie: TextEdit::new(""),
+            revealed: false,
         }
     }
 }
 
+#[derive(Clone)]
 pub struct BodyDraft {
     pub mode: BodyMode,
     pub raw: TextEdit,
@@ -228,7 +237,7 @@ impl Default for BodyDraft {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Draft {
     pub headers: Vec<Field>,
     pub params: Vec<ParamField>,
@@ -294,7 +303,7 @@ impl Draft {
         match &request.body {
             Body::None => {}
             Body::Raw { text, content_type } => {
-                let formatted = format_request_body(text, content_type);
+                let formatted = crate::fmt::format_body(text, content_type);
                 if content_type.eq_ignore_ascii_case("application/json")
                     && let Some((query, variables)) = parse_graphql_payload(&formatted)
                 {
@@ -355,6 +364,22 @@ impl Draft {
             auth,
             body,
         }
+    }
+
+    /// The header rows a send would include: enabled and named.
+    pub fn header_count(&self) -> usize {
+        self.headers
+            .iter()
+            .filter(|field| field.enabled && !field.name.text.trim().is_empty())
+            .count()
+    }
+
+    /// The query parameter rows a send would include: enabled and named.
+    pub fn param_count(&self) -> usize {
+        self.params
+            .iter()
+            .filter(|field| field.enabled && !field.name.text.is_empty())
+            .count()
     }
 
     pub fn to_request(&self, base: &Request) -> Request {
@@ -491,23 +516,29 @@ fn parse_graphql_payload(raw: &str) -> Option<(String, String)> {
     Some((query, variables))
 }
 
+impl Draft {
+    /// Pretty-print the body being edited (⌘⇧F): the raw text by its content type, or the
+    /// GraphQL variables as JSON. A no-op when the formatter leaves the text unchanged.
+    pub fn format_body(&mut self) {
+        let (text, content_type) = match self.body.mode {
+            BodyMode::Raw => (&mut self.body.raw, self.body.content_type.text.clone()),
+            BodyMode::Graphql => (&mut self.body.graphql_variables, "application/json".into()),
+            _ => return,
+        };
+        let formatted = crate::fmt::format_body(&text.text, &content_type);
+        if formatted != text.text {
+            *text = TextEdit::new(&formatted);
+            self.body.raw_original = None;
+            self.body.raw_formatted = None;
+        }
+    }
+}
+
 pub fn sync_params_for_url(draft: &mut Draft, url: &str) {
     if draft.params_source_url != url {
         draft.params = query_fields(url);
         draft.path_params = path_fields(url);
         draft.params_source_url = url.to_string();
-    }
-}
-
-fn format_request_body(text: &str, content_type: &str) -> String {
-    if text.len() > crate::theme::request_editor::MAX_BODY_FORMAT_BYTES {
-        return text.to_owned();
-    }
-    let document = apix_format::Document::prepare(Some(content_type), text.as_bytes());
-    if document.kind() == apix_format::Kind::Json && document.text() != text {
-        document.text().to_owned()
-    } else {
-        text.to_owned()
     }
 }
 
@@ -831,6 +862,28 @@ mod tests {
         draft.headers.push(Field::new("X", "kept"));
         let request = draft.to_request(&Request::default());
         assert_eq!(request.headers, vec![KeyValue::new("X", "kept")]);
+    }
+
+    #[test]
+    fn tab_counts_count_only_the_rows_a_send_would_include() {
+        let mut draft = Draft::default();
+        draft.headers.push(Field::new("Accept", "application/json"));
+        draft.headers.push(Field::new("", "ignored"));
+        draft.headers.push(Field {
+            enabled: false,
+            ..Field::new("X-Off", "1")
+        });
+        assert_eq!(draft.header_count(), 1);
+
+        draft.params.push(ParamField::new("page", "2"));
+        draft.params.push(ParamField::new("", "ignored"));
+        draft.params.push(ParamField {
+            enabled: false,
+            ..ParamField::parsed("off", "x")
+        });
+        assert_eq!(draft.param_count(), 1);
+        assert_eq!(Draft::default().header_count(), 0);
+        assert_eq!(Draft::default().param_count(), 0);
     }
 
     #[test]

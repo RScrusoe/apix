@@ -19,10 +19,31 @@ pub struct Reply {
 pub type Done = Box<dyn FnOnce(Result<Reply, SendError>) + Send>;
 pub type Cancel = Box<dyn Fn() + Send>;
 
+/// The user's network settings, passed to every send.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SendConfig {
+    /// Caps the response body kept in memory.
+    pub max_body_bytes: u64,
+    pub timeout: Option<std::time::Duration>,
+    pub follow_redirects: bool,
+    /// Skip certificate checks (Preferences' "Verify TLS" switched off).
+    pub insecure: bool,
+}
+
+impl Default for SendConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: 256 * 1024 * 1024,
+            timeout: Some(std::time::Duration::from_secs(60)),
+            follow_redirects: true,
+            insecure: false,
+        }
+    }
+}
+
 pub trait Transport: Send + Sync {
     /// Starts the request off the calling thread; `done` runs once from any thread.
-    /// `max_body_bytes` caps the response body kept in memory.
-    fn send(&self, request: Request, max_body_bytes: u64, done: Done) -> Cancel;
+    fn send(&self, request: Request, config: SendConfig, done: Done) -> Cancel;
 }
 
 #[derive(Default)]
@@ -31,15 +52,17 @@ pub struct HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    fn send(&self, request: Request, max_body_bytes: u64, done: Done) -> Cancel {
+    fn send(&self, request: Request, config: SendConfig, done: Done) -> Cancel {
         let secure = request
             .url
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("https:");
         let options = SendOptions {
-            max_body_bytes,
-            ..SendOptions::default()
+            max_body_bytes: config.max_body_bytes,
+            timeout: config.timeout,
+            follow_redirects: config.follow_redirects,
+            insecure: config.insecure,
         };
         let in_flight = self.engine.send(request, options, move |result| {
             done(result.map(|response| prepare_reply(response, secure)));

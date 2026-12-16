@@ -44,7 +44,8 @@ impl TrashEntry {
     }
 }
 
-/// Moves one request or folder (with its history) into Trash.
+/// Moves one request or folder (with its history) into Trash and returns what was trashed,
+/// so the caller can offer Undo.
 pub fn trash(
     paths: &Paths,
     collection: &str,
@@ -52,12 +53,12 @@ pub fn trash(
     name: &str,
     is_request: bool,
     now: u64,
-) -> io::Result<()> {
+) -> io::Result<TrashEntry> {
     let item = paths.collection_dir(collection).join(rel);
-    let entry = new_entry_dir(&paths.trash_root(), now)?;
-    let moved = move_path(&item, &entry.join(ITEM));
+    let entry_dir = new_entry_dir(&paths.trash_root(), now)?;
+    let moved = move_path(&item, &entry_dir.join(ITEM));
     if let Err(error) = moved {
-        let _ = fs::remove_dir_all(&entry);
+        let _ = fs::remove_dir_all(&entry_dir);
         return Err(error);
     }
     let history = if is_request {
@@ -66,7 +67,7 @@ pub fn trash(
         paths.history_dir(collection, rel)
     };
     if history.exists() {
-        let _ = move_path(&history, &entry.join(HISTORY));
+        let _ = move_path(&history, &entry_dir.join(HISTORY));
     }
     let meta = Meta {
         collection: collection.to_string(),
@@ -76,7 +77,18 @@ pub fn trash(
         deleted_at: now,
     };
     let text = toml::to_string(&meta).map_err(io::Error::other)?;
-    fs::write(entry.join(META), text)
+    fs::write(entry_dir.join(META), text)?;
+    Ok(TrashEntry {
+        id: entry_dir
+            .file_name()
+            .map(|id| id.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        collection: meta.collection,
+        rel: meta.rel,
+        name: meta.name,
+        is_request,
+        deleted_at: now,
+    })
 }
 
 /// Every trashed item, newest first. Unreadable entries are skipped.

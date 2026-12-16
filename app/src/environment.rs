@@ -26,6 +26,27 @@ pub struct Environment {
 pub struct Variable {
     pub name: String,
     pub value: String,
+    /// A switched-off variable keeps its row but is not expanded into requests.
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    /// A secret is masked in the editor until revealed, and never shown in snapshots.
+    #[serde(default)]
+    pub secret: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+impl Default for Variable {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            value: String::new(),
+            enabled: true,
+            secret: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +59,10 @@ pub struct ExpandedRequest {
 pub struct VariableEdit {
     pub name: TextEdit,
     pub value: TextEdit,
+    pub enabled: bool,
+    pub secret: bool,
+    /// UI only: a secret shown in the clear while toggled. Never persisted.
+    pub revealed: bool,
 }
 
 impl VariableEdit {
@@ -45,6 +70,9 @@ impl VariableEdit {
         Self {
             name: TextEdit::new(&variable.name),
             value: TextEdit::new(&variable.value),
+            enabled: variable.enabled,
+            secret: variable.secret,
+            revealed: false,
         }
     }
 
@@ -52,6 +80,8 @@ impl VariableEdit {
         Variable {
             name: self.name.text.clone(),
             value: self.value.text.clone(),
+            enabled: self.enabled,
+            secret: self.secret,
         }
     }
 }
@@ -83,7 +113,26 @@ impl EnvironmentSet {
                 environment
                     .variables
                     .iter()
+                    .filter(|variable| variable.enabled)
                     .map(|variable| (variable.name.clone(), variable.value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Values of the active environment's enabled secret variables, for redaction.
+    pub fn secret_values(&self) -> Vec<String> {
+        self.active
+            .as_deref()
+            .and_then(|active| self.environments.iter().find(|env| env.name == active))
+            .map(|environment| {
+                environment
+                    .variables
+                    .iter()
+                    .filter(|variable| {
+                        variable.enabled && variable.secret && !variable.value.is_empty()
+                    })
+                    .map(|variable| variable.value.clone())
                     .collect()
             })
             .unwrap_or_default()
@@ -256,12 +305,55 @@ mod tests {
                 variables: vec![Variable {
                     name: "baseUrl".into(),
                     value: "http://127.0.0.1:8080".into(),
+                    ..Variable::default()
                 }],
             }],
         };
         set.save(&path).unwrap();
         assert_eq!(EnvironmentSet::load(&path).unwrap(), set);
         assert_eq!(set.active_variables()["baseUrl"], "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn secret_values_come_only_from_enabled_secret_variables_of_the_active_environment() {
+        let set = EnvironmentSet {
+            active: Some("Local".into()),
+            environments: vec![
+                Environment {
+                    name: "Local".into(),
+                    variables: vec![
+                        Variable {
+                            name: "apiKey".into(),
+                            value: "secret-token-123".into(),
+                            secret: true,
+                            enabled: true,
+                        },
+                        Variable {
+                            name: "off".into(),
+                            value: "disabled-secret".into(),
+                            secret: true,
+                            enabled: false,
+                        },
+                        Variable {
+                            name: "base".into(),
+                            value: "http://127.0.0.1".into(),
+                            secret: false,
+                            enabled: true,
+                        },
+                    ],
+                },
+                Environment {
+                    name: "Other".into(),
+                    variables: vec![Variable {
+                        name: "other".into(),
+                        value: "other-secret".into(),
+                        secret: true,
+                        enabled: true,
+                    }],
+                },
+            ],
+        };
+        assert_eq!(set.secret_values(), vec!["secret-token-123".to_string()]);
     }
 
     #[test]
@@ -459,10 +551,12 @@ mod tests {
                     Variable {
                         name: "host".into(),
                         value: "first".into(),
+                        ..Variable::default()
                     },
                     Variable {
                         name: "host".into(),
                         value: "second".into(),
+                        ..Variable::default()
                     },
                 ],
             }],
@@ -479,6 +573,7 @@ mod tests {
                 variables: vec![Variable {
                     name: "x".into(),
                     value: "1".into(),
+                    ..Variable::default()
                 }],
             }],
         };
@@ -502,6 +597,7 @@ mod tests {
         let variable = Variable {
             name: "base".into(),
             value: "https://x.test".into(),
+            ..Variable::default()
         };
         let edit = VariableEdit::from_variable(&variable);
         assert_eq!(edit.to_variable(), variable);

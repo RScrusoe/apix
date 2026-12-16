@@ -13,7 +13,7 @@ use crate::environment::EnvironmentSet;
 use crate::history;
 use crate::prefs::DEFAULT_SIDEBAR_WIDTH;
 use crate::request_editor;
-use crate::state::{Effect, Outcome, State};
+use crate::state::{Effect, Outcome, State, Toast};
 use crate::workspace::{self, Kind, Node, node_id};
 
 pub const AUTOSAVE_DELAY: Duration = Duration::from_millis(600);
@@ -32,8 +32,6 @@ pub struct Sidebar {
     /// Id of the row being renamed in place.
     pub rename: Option<String>,
     pub rename_edit: TextEdit,
-    /// Rows waiting for the delete confirmation.
-    pub confirm_delete: Vec<String>,
     /// Rows marked with Shift+arrows; empty means only the cursor row is selected.
     pub marked: Vec<String>,
     pub clipboard: Option<Clipboard>,
@@ -41,11 +39,16 @@ pub struct Sidebar {
     pub context_point: Option<PointerPress>,
     pub drag_source: Option<String>,
     pub drag_target: Option<String>,
+    /// The visible row under the pointer and where the request would land relative to it.
+    pub drag_row: Option<usize>,
+    pub drag_side: DropSide,
     /// The pointer during a drag, in window points, so the dragged row can follow it.
     pub drag_point: Option<[f32; 2]>,
     /// The sidebar took keyboard focus by chord, which rune cannot hand to a tree directly:
     /// window-level arrows drive the tree while nothing else holds focus.
     pub keys: bool,
+    /// Narrows the tree by name; empty shows everything.
+    pub filter: TextEdit,
 }
 
 impl Sidebar {
@@ -58,15 +61,17 @@ impl Sidebar {
             armed: false,
             rename: None,
             rename_edit: TextEdit::new(""),
-            confirm_delete: Vec::new(),
             marked: Vec::new(),
             clipboard: None,
             context_target: None,
             context_point: None,
             drag_source: None,
             drag_target: None,
+            drag_row: None,
+            drag_side: DropSide::default(),
             drag_point: None,
             keys: false,
+            filter: TextEdit::new(""),
         }
     }
 
@@ -140,7 +145,7 @@ pub fn load_workspace(s: &mut State) {
                 s.sidebar.tree.select(&first);
             }
         }
-        Err(error) => s.notice = Some(format!("Could not open the workspace: {error}")),
+        Err(error) => s.notice = Some(format!("Could not open the workspace: {error}").into()),
     }
     s.sidebar.loaded = true;
 }
@@ -226,6 +231,7 @@ fn open_request(s: &mut State, node: &Node, request: &Request) -> Vec<Effect> {
 }
 
 pub fn new_request(s: &mut State) {
+    s.sidebar.pane.set_open(true);
     let draft = Request {
         name: NEW_REQUEST_NAME.into(),
         ..Request::default()
@@ -233,6 +239,36 @@ pub fn new_request(s: &mut State) {
     create(s, |paths_dir, container| {
         apix_store::create_request(paths_dir, Path::new(container), &draft)
     });
+}
+
+/// Duplicates the request behind the active tab and returns the new binding, so a duplicated
+/// saved tab is saved too, as its own copy rather than a second editor on one file.
+pub fn duplicate_open(s: &mut State) -> Option<OpenRequest> {
+    let paths = s.paths.clone()?;
+    let open = s.open.as_ref()?;
+    let (collection, rel, saved) = (
+        open.collection.clone(),
+        open.rel.clone(),
+        open.saved.clone(),
+    );
+    let dir = paths.collection_dir(&collection);
+    match apix_store::duplicate_request(&dir, Path::new(&rel)) {
+        Ok(new_rel) => {
+            let new_rel = new_rel.to_string_lossy().into_owned();
+            let id = node_id(&collection, &new_rel);
+            reload_tree(s, Some(&id));
+            s.sidebar.tree.expand_to(&id);
+            Some(OpenRequest {
+                collection,
+                rel: new_rel,
+                saved,
+            })
+        }
+        Err(error) => {
+            s.notice = Some(format!("Could not duplicate: {error}").into());
+            None
+        }
+    }
 }
 
 /// Writes the active unsaved tab into the workspace as a new request and binds the tab to it,
@@ -267,14 +303,35 @@ pub fn save_as_new(s: &mut State) {
             s.autosave = None;
             s.notice = Some("Saved as a new request".into());
         }
-        Err(error) => s.notice = Some(format!("Could not save: {error}")),
+        Err(error) => s.notice = Some(format!("Could not save: {error}").into()),
     }
 }
 
 pub fn new_folder(s: &mut State) {
+    s.sidebar.pane.set_open(true);
     create(s, |dir, container| {
         apix_store::create_folder(dir, Path::new(container), NEW_FOLDER_NAME)
     });
+}
+
+/// Re-applies the filter box's text to the tree. An empty query shows everything.
+pub fn apply_filter(s: &mut State) {
+    let query = s.sidebar.filter.text.trim().to_lowercase();
+    if query.is_empty() {
+        s.sidebar.tree.clear_filter();
+        return;
+    }
+    s.sidebar.tree.filter(|node| node_matches(node, &query));
+}
+
+fn node_matches(node: &Node, query: &str) -> bool {
+    node.name.to_lowercase().contains(query)
+        || node
+            .method()
+            .is_some_and(|method| method.as_str().to_lowercase().contains(query))
+        || node
+            .request()
+            .is_some_and(|request| request.url.to_lowercase().contains(query))
 }
 
 fn create(
@@ -287,6 +344,9 @@ fn create(
     };
     let Some(paths) = s.paths.clone() else { return };
     flush_autosave(s);
+    // A new row must be visible even when a filter is narrowing the tree.
+    s.sidebar.filter = TextEdit::new("");
+    s.sidebar.tree.clear_filter();
     match make(&paths.collection_dir(&target.collection), &target.container) {
         Ok(rel) => {
             let id = node_id(&target.collection, &rel.to_string_lossy());
@@ -295,7 +355,7 @@ fn create(
             open_node(s, &id);
             begin_rename(s);
         }
-        Err(error) => s.notice = Some(format!("Could not create: {error}")),
+        Err(error) => s.notice = Some(format!("Could not create: {error}").into()),
     }
 }
 
@@ -362,7 +422,7 @@ pub fn commit_rename(s: &mut State) {
                 .is_some_and(|sibling| sibling.name.eq_ignore_ascii_case(&new_name))
     });
     if taken {
-        s.notice = Some(format!("A \"{new_name}\" already exists here"));
+        s.notice = Some(format!("A \"{new_name}\" already exists here").into());
         return;
     }
     s.sidebar.rename = None;
@@ -376,7 +436,7 @@ pub fn commit_rename(s: &mut State) {
             follow_open_request(s, &node, &new_rel, &new_name);
             reload_tree(s, Some(&node_id(&node.collection, &new_rel)));
         }
-        Err(error) => s.notice = Some(format!("Could not rename: {error}")),
+        Err(error) => s.notice = Some(format!("Could not rename: {error}").into()),
     }
 }
 
@@ -427,7 +487,7 @@ pub fn begin_delete(s: &mut State) {
         }
         return;
     }
-    s.sidebar.confirm_delete = deletable;
+    delete(s, deletable);
 }
 
 pub fn open_context_menu(s: &mut State, id: &str, point: PointerPress) {
@@ -483,7 +543,7 @@ pub fn duplicate_context_item(s: &mut State) {
                 first_new.get_or_insert(duplicate_id);
                 request_reload(s, first_new.as_deref());
             }
-            Err(error) => s.notice = Some(format!("Could not duplicate: {error}")),
+            Err(error) => s.notice = Some(format!("Could not duplicate: {error}").into()),
         }
     }
     s.sidebar.marked.clear();
@@ -599,7 +659,7 @@ pub fn paste_selection(s: &mut State) {
                 request_reload(s, first_new.as_deref());
                 pasted += 1;
             }
-            Err(error) => s.notice = Some(format!("Could not paste: {error}")),
+            Err(error) => s.notice = Some(format!("Could not paste: {error}").into()),
         }
     }
     if matches!(clipboard, Clipboard::Cut(_)) && pasted > 0 {
@@ -640,10 +700,22 @@ pub fn collapse_children(s: &mut State) {
     }
 }
 
+/// Where a dragged request would land relative to the row under the pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DropSide {
+    Before,
+    #[default]
+    After,
+    /// Dropped onto a folder: it becomes a child.
+    Into,
+}
+
 pub fn request_drag_start(s: &mut State, id: &str) {
     if s.sidebar.tree.get(id).is_some_and(Node::is_request) {
         s.sidebar.drag_source = Some(id.to_string());
         s.sidebar.drag_target = Some(id.to_string());
+        s.sidebar.drag_row = None;
+        s.sidebar.drag_side = DropSide::default();
     }
 }
 
@@ -651,20 +723,30 @@ pub fn request_drag_point(s: &mut State, point: [f32; 2]) {
     s.sidebar.drag_point = Some(point);
 }
 
-pub fn request_drag_target(s: &mut State, target: Option<&str>) {
+pub fn request_drag_target(
+    s: &mut State,
+    target: Option<&str>,
+    row: Option<usize>,
+    side: DropSide,
+) {
     s.sidebar.drag_target = target.map(str::to_string);
+    s.sidebar.drag_row = row;
+    s.sidebar.drag_side = side;
 }
 
 pub fn request_drag_end(s: &mut State, cancelled: bool) {
     let source_id = s.sidebar.drag_source.take();
     let target_id = s.sidebar.drag_target.take();
+    let side = s.sidebar.drag_side;
     s.sidebar.drag_point = None;
+    s.sidebar.drag_row = None;
+    s.sidebar.drag_side = DropSide::default();
     if !cancelled && let (Some(source), Some(target)) = (source_id, target_id) {
-        drop_request(s, &source, &target);
+        drop_request(s, &source, &target, side);
     }
 }
 
-fn drop_request(s: &mut State, source_id: &str, target_id: &str) {
+fn drop_request(s: &mut State, source_id: &str, target_id: &str, side: DropSide) {
     let (Some(source), Some(target), Some(paths)) = (
         s.sidebar.tree.get(source_id).cloned(),
         s.sidebar.tree.get(target_id).cloned(),
@@ -684,7 +766,7 @@ fn drop_request(s: &mut State, source_id: &str, target_id: &str) {
     let moved = match apix_store::move_item(&dir, Path::new(&source.rel), Path::new(&destination)) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(error) => {
-            s.notice = Some(format!("Could not move request: {error}"));
+            s.notice = Some(format!("Could not move request: {error}").into());
             return;
         }
     };
@@ -712,9 +794,13 @@ fn drop_request(s: &mut State, source_id: &str, target_id: &str) {
             .iter()
             .position(|slug| slug == &target_slug)
             .unwrap_or(order.len());
-        order.insert(at, new_slug);
+        let at = match side {
+            DropSide::After => at + 1,
+            _ => at,
+        };
+        order.insert(at.min(order.len()), new_slug);
         if let Err(error) = apix_store::reorder(&dir, Path::new(&destination), order) {
-            s.notice = Some(format!("Could not reorder requests: {error}"));
+            s.notice = Some(format!("Could not reorder requests: {error}").into());
             return;
         }
     }
@@ -737,11 +823,8 @@ fn item_slug(node: &Node) -> String {
     .unwrap_or_default()
 }
 
-pub fn confirm_delete(s: &mut State) {
-    let ids = std::mem::take(&mut s.sidebar.confirm_delete);
-    if ids.is_empty() {
-        return;
-    }
+/// Moves the rows to Trash at once and offers Undo in the toast; only "Empty trash" asks first.
+fn delete(s: &mut State, ids: Vec<String>) {
     let Some(paths) = s.paths.clone() else {
         return;
     };
@@ -752,6 +835,7 @@ pub fn confirm_delete(s: &mut State) {
         .and_then(|id| s.sidebar.tree.visible_row(id))
         .unwrap_or(0);
     let mut deleted = 0;
+    let mut trashed = Vec::new();
     for id in &ids {
         let Some(node) = s.sidebar.tree.get(id).cloned() else {
             continue;
@@ -764,12 +848,13 @@ pub fn confirm_delete(s: &mut State) {
             node.is_request(),
             now,
         ) {
-            Ok(()) => {
+            Ok(entry) => {
                 deleted += 1;
+                trashed.push(entry);
                 request_reload(s, None);
             }
             Err(error) => {
-                s.notice = Some(format!("Could not move {} to Trash: {error}", node.name));
+                s.notice = Some(format!("Could not move {} to Trash: {error}", node.name).into());
                 continue;
             }
         }
@@ -786,11 +871,18 @@ pub fn confirm_delete(s: &mut State) {
         return;
     }
     s.sidebar.marked.clear();
-    s.notice = Some(if deleted == 1 {
-        "Moved to Trash · kept 14 days".into()
-    } else {
-        format!("{deleted} items moved to Trash · kept 14 days")
-    });
+    let name = trashed
+        .first()
+        .map(|entry| entry.name.clone())
+        .unwrap_or_default();
+    s.notice = Some(
+        if deleted == 1 {
+            Toast::danger(format!("Deleted “{name}”"))
+        } else {
+            Toast::danger(format!("Deleted {deleted} items"))
+        }
+        .with_action("Undo", crate::state::Action::UndoDelete(trashed)),
+    );
     flush_reload(s);
     let last = s.sidebar.tree.visible_len().saturating_sub(1);
     let neighbor = s
@@ -856,7 +948,7 @@ fn reload_now(s: &mut State, select: Option<&str>) {
             }
             s.sidebar.tree = tree;
         }
-        Err(error) => s.notice = Some(format!("Could not reload the workspace: {error}")),
+        Err(error) => s.notice = Some(format!("Could not reload the workspace: {error}").into()),
     }
 }
 
@@ -893,7 +985,7 @@ fn save_open(s: &mut State, request: Request) {
                 open.saved = request;
             }
         }
-        Err(error) => s.notice = Some(format!("Could not save: {error}")),
+        Err(error) => s.notice = Some(format!("Could not save: {error}").into()),
     }
 }
 
@@ -1140,7 +1232,7 @@ mod tests {
     fn dragging_a_request_over_a_folder_moves_it_and_preserves_nested_navigation() {
         let (dir, mut s) = loaded();
         request_drag_start(&mut s, "Scratch/ping.toml");
-        request_drag_target(&mut s, Some("Scratch/users"));
+        request_drag_target(&mut s, Some("Scratch/users"), None, DropSide::Into);
         request_drag_end(&mut s, false);
         assert!(!dir.path().join("collections/Scratch/ping.toml").exists());
         assert!(
@@ -1163,7 +1255,7 @@ mod tests {
         .unwrap();
         load_workspace(&mut s);
         request_drag_start(&mut s, "Scratch/zulu.toml");
-        request_drag_target(&mut s, Some("Scratch/ping.toml"));
+        request_drag_target(&mut s, Some("Scratch/ping.toml"), None, DropSide::Before);
         request_drag_end(&mut s, false);
         let loaded = apix_store::load_collection(&root).unwrap();
         let ordered: Vec<_> = loaded
@@ -1303,8 +1395,6 @@ mod tests {
         s.sidebar.tree.set_expanded("Scratch", true);
         s.sidebar.marked = vec!["Scratch/ping.toml".into(), "Scratch/users".into()];
         begin_delete(&mut s);
-        assert_eq!(s.sidebar.confirm_delete.len(), 2);
-        confirm_delete(&mut s);
         assert!(!paths.collection_dir("Scratch").join("ping.toml").exists());
         assert!(!paths.collection_dir("Scratch").join("users").exists());
         assert_eq!(crate::trash::list(&paths).len(), 2);
@@ -1351,11 +1441,12 @@ mod tests {
         assert!(s.sidebar.rename.is_none() && s.notice.is_some());
         s.notice = None;
         begin_delete(&mut s);
-        assert!(s.sidebar.confirm_delete.is_empty() && s.notice.is_some());
+        assert!(s.notice.is_some());
+        assert!(s.sidebar.tree.contains("Scratch"), "the collection stays");
     }
 
     #[test]
-    fn delete_asks_first_then_removes_file_history_and_selects_a_neighbor() {
+    fn delete_moves_file_and_history_to_trash_at_once_and_offers_undo() {
         let (dir, mut s) = loaded();
         let paths = Paths::under(dir.path());
         s.sidebar.tree.set_expanded("Scratch", true);
@@ -1371,20 +1462,22 @@ mod tests {
         crate::history::save(&paths.history_file("Scratch", "ping.toml"), &s.history).unwrap();
 
         begin_delete(&mut s);
-        assert_eq!(s.sidebar.confirm_delete, ["Scratch/ping.toml"]);
-        assert!(paths.collection_dir("Scratch").join("ping.toml").exists());
-
-        confirm_delete(&mut s);
         assert!(!paths.collection_dir("Scratch").join("ping.toml").exists());
         assert!(!paths.history_file("Scratch", "ping.toml").exists());
         assert!(s.open.is_none());
-        assert!(s.sidebar.confirm_delete.is_empty());
         assert_eq!(
             crate::trash::list(&paths).len(),
             1,
             "the item waits in Trash"
         );
         assert!(s.sidebar.tree.cursor().is_some());
+        assert!(
+            matches!(
+                s.notice.as_ref().and_then(|toast| toast.action.as_ref()),
+                Some(action) if matches!(action.action, Action::UndoDelete(_))
+            ),
+            "the toast offers Undo"
+        );
     }
 
     #[test]
@@ -1477,7 +1570,7 @@ mod tests {
 
     #[test]
     fn context_rename_and_delete_act_on_the_target_row() {
-        let (_dir, mut s) = loaded();
+        let (dir, mut s) = loaded();
         open_context_menu(
             &mut s,
             "Scratch/ping.toml",
@@ -1493,7 +1586,7 @@ mod tests {
             PointerPress { x: 10.0, y: 20.0 },
         );
         delete_context_request(&mut s);
-        assert_eq!(s.sidebar.confirm_delete, ["Scratch/ping.toml"]);
+        assert!(!dir.path().join("collections/Scratch/ping.toml").exists());
     }
 
     #[test]
@@ -1513,15 +1606,25 @@ mod tests {
     }
 
     #[test]
-    fn dismiss_cancels_a_pending_delete() {
+    fn the_undo_action_restores_a_deleted_row() {
         let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
         s.sidebar.tree.set_expanded("Scratch", true);
         s.sidebar.tree.select("Scratch/ping.toml");
         begin_delete(&mut s);
-        assert!(s.overlay_open());
-        apply(&mut s, Action::Dismiss);
-        assert!(s.sidebar.confirm_delete.is_empty());
-        assert!(dir.path().join("collections/Scratch/ping.toml").exists());
+        assert!(!paths.collection_dir("Scratch").join("ping.toml").exists());
+
+        let undo = s
+            .notice
+            .as_ref()
+            .and_then(|toast| toast.action.as_ref())
+            .map(|action| action.action.clone())
+            .expect("the toast offers an action");
+        let Action::UndoDelete(entries) = undo else {
+            panic!("the toast action is Undo");
+        };
+        apply(&mut s, Action::UndoDelete(entries));
+        assert!(paths.collection_dir("Scratch").join("ping.toml").exists());
     }
 
     #[test]

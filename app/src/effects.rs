@@ -38,10 +38,16 @@ pub fn run(s: &mut State, effects: Vec<Effect>, tx: &mut Tx) {
                 }
             }
             Effect::Copy(text) => tx.copy(text),
+            Effect::PasteCurl => tx.read_clipboard(|s: &mut State, content, tx| {
+                let text = content.text().to_string();
+                dispatch(s, Action::PasteCurl(text), tx);
+            }),
+            Effect::SaveBody { text, file_name } => save_body(s, tx, text, file_name),
             Effect::WakeAfter(delay) => tx.wake_after(delay),
             Effect::OpenPostman => open_postman(s, tx),
             Effect::ExportPostman { json, file_name } => export_postman(s, tx, json, file_name),
             Effect::ChooseBinaryFile => choose_binary_file(s, tx),
+            Effect::ChoosePartFile(index) => choose_part_file(s, index, tx),
             Effect::FindResponse {
                 query,
                 generation,
@@ -136,7 +142,7 @@ fn load_themes(s: &mut State) {
 fn delete_theme_file(s: &mut State, path: std::path::PathBuf) {
     match std::fs::remove_file(&path) {
         Ok(()) => s.notice = Some("Theme deleted".into()),
-        Err(error) => s.notice = Some(format!("Could not delete the theme: {error}")),
+        Err(error) => s.notice = Some(format!("Could not delete the theme: {error}").into()),
     }
     load_themes(s);
 }
@@ -171,11 +177,23 @@ fn choose_binary_file(_: &mut State, tx: &mut Tx) {
         let path = match result {
             Ok(path) => path,
             Err(error) => {
-                s.notice = Some(format!("Could not choose file: {error}"));
+                s.notice = Some(format!("Could not choose file: {error}").into());
                 return;
             }
         };
         dispatch(s, Action::BinaryFile(path), tx);
+    });
+}
+
+fn choose_part_file(_: &mut State, index: usize, tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Choose multipart file".into(),
+        ..Default::default()
+    };
+    tx.open_file(options, move |s: &mut State, result, tx| match result {
+        Ok(Some(path)) => dispatch(s, Action::PartFile { index, path }, tx),
+        Ok(None) => {}
+        Err(error) => s.notice = Some(format!("Could not choose file: {error}").into()),
     });
 }
 
@@ -184,9 +202,15 @@ fn start_send(s: &mut State, id: u64, request: apix_core::Request, max_body_byte
         return;
     };
     let deliver = runner.deliver.clone();
+    let config = crate::transport::SendConfig {
+        max_body_bytes,
+        timeout: Some(std::time::Duration::from_secs(s.prefs.request_timeout_s)),
+        follow_redirects: s.prefs.follow_redirects,
+        insecure: !s.prefs.verify_tls,
+    };
     let cancel = runner.transport.send(
         request,
-        max_body_bytes,
+        config,
         Box::new(move |result| {
             deliver(Box::new(move |s, tx| {
                 dispatch(s, Action::Completed { id, result }, tx)
@@ -224,6 +248,41 @@ fn open_postman(s: &mut State, tx: &mut Tx) {
         deliver(Box::new(move |s, tx| {
             dispatch(s, Action::PostmanFile(content), tx);
         }));
+    });
+}
+
+fn save_body(s: &mut State, tx: &mut Tx, text: String, file_name: String) {
+    let Some(runner) = s.runner.clone() else {
+        s.notice = Some("Saving is unavailable".into());
+        return;
+    };
+    let deliver = runner.deliver;
+    let options = rune::FileDialogOptions {
+        title: "Save response body".into(),
+        file_name: Some(file_name),
+        ..Default::default()
+    }
+    .filter("Response body", &["txt", "json", "xml", "html"]);
+    tx.save_file(options, move |_: &mut State, result, _| {
+        let path = match result {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(error) => {
+                deliver(Box::new(move |s, tx| {
+                    dispatch(s, Action::BodySaved(Err(error.to_string())), tx);
+                }));
+                return;
+            }
+        };
+        let worker = deliver.clone();
+        std::thread::spawn(move || {
+            let saved = std::fs::write(&path, text)
+                .map(|()| path.display().to_string())
+                .map_err(|error| error.to_string());
+            worker(Box::new(move |s, tx| {
+                dispatch(s, Action::BodySaved(saved), tx);
+            }));
+        });
     });
 }
 

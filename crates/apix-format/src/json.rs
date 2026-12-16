@@ -521,6 +521,17 @@ mod tests {
     }
 
     #[test]
+    fn quoted_digits_are_one_string_token() {
+        let (spans, _) = lex(r#"{"id":"1042","list":["7","8"]}"#, LineState::Normal);
+        let strings: Vec<&str> = spans
+            .iter()
+            .filter(|(_, token)| *token == Token::String)
+            .map(|(text, _)| text.as_str())
+            .collect();
+        assert_eq!(strings, ["\"1042\"", "\"7\"", "\"8\""], "{spans:?}");
+    }
+
+    #[test]
     fn unknown_text_is_error_token() {
         let (spans, _) = lex("hello é!", LineState::Normal);
         assert_eq!(spans[0], ("hello".to_string(), Token::Error));

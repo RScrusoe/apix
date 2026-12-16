@@ -1,13 +1,14 @@
-//! Waterfall of where a request spent its time.
+//! Waterfall of where a request spent its time: an inline bar in the status row, and the
+//! per-phase breakdown it opens on hover.
 
 use std::time::Duration;
 
 use apix_core::Timing;
-use rune::{Color, El, col, el, row, text};
+use rune::{Align, Color, El, Side, Tx, col, el, row, text};
 
 use crate::fmt;
 use crate::state::State;
-use crate::theme::Theme;
+use crate::theme::{Theme, timing as timing_theme};
 
 #[derive(Debug, PartialEq)]
 pub struct Segment {
@@ -55,11 +56,35 @@ fn color_of(t: &Theme, label: &str) -> Color {
     }
 }
 
-pub fn view(s: &State, timing: &Timing, secure: bool) -> El {
+/// The label the breakdown shows: the wire names phase, the reader's name for it.
+fn display_label(label: &str) -> &'static str {
+    match label {
+        "dns" => "DNS",
+        "connect" => "TCP",
+        "tls" => "TLS",
+        "ttfb" => "TTFB",
+        _ => "Download",
+    }
+}
+
+/// The 120 x 6 px waterfall that sits in the response status row. Hovering it opens the
+/// breakdown; the state flag is read by `breakdown_layer`.
+pub fn inline_bar(s: &State, timing: &Timing, secure: bool) -> El {
     let t = &s.theme;
-    let parts = segments(timing, secure);
-    let mut bar = row().key("timing-bar").w_full().h(6.0).gap(2.0).radius(3.0);
-    for part in parts.iter().filter(|p| p.duration.is_some()) {
+    let mut bar = row()
+        .key("timing-bar")
+        .w(timing_theme::BAR_WIDTH)
+        .h(timing_theme::BAR_HEIGHT)
+        .gap(timing_theme::BAR_GAP)
+        .shrink()
+        .radius(t.radii.small)
+        .on_hover_change(|s: &mut State, inside, _: &mut Tx| {
+            s.timing_hover = inside;
+        });
+    for part in segments(timing, secure)
+        .iter()
+        .filter(|part| part.duration.is_some())
+    {
         let micros = part.duration.map_or(0, |d| d.as_micros()).max(1) as f32;
         bar = bar.child(
             el().key(format!("timing-{}", part.label))
@@ -69,33 +94,73 @@ pub fn view(s: &State, timing: &Timing, secure: bool) -> El {
                 .fill(color_of(t, part.label)),
         );
     }
-    let legend = row().gap(t.spacing.large).children(
-        parts
-            .iter()
-            .map(|part| {
-                let value = part
-                    .duration
-                    .map_or_else(|| "reused".to_string(), fmt::duration);
-                row()
-                    .key(format!("timing-legend-{}", part.label))
-                    .gap(t.spacing.x_small)
-                    .center_y()
-                    .child(
-                        el().size(8.0, 8.0)
-                            .radius(2.0)
-                            .fill(color_of(t, part.label)),
-                    )
-                    .child(text(part.label).font(t.fonts.small).color(t.text_muted))
-                    .child(text(value).font(t.fonts.numeric).color(t.text))
-            })
-            .collect::<Vec<_>>(),
-    );
-    col()
-        .key("timing")
-        .w_full()
-        .gap(t.spacing.small)
-        .child(bar)
-        .child(legend)
+    bar
+}
+
+/// The hover breakdown, as a layer anchored under the inline bar.
+pub fn breakdown_layer(s: &State, layers: &mut Vec<El>) {
+    if !s.timing_hover {
+        return;
+    }
+    let Some(reply) = s.reply() else {
+        return;
+    };
+    let t = &s.theme;
+    let parts = segments(&reply.response.timing, reply.secure);
+    let total = parts
+        .iter()
+        .filter_map(|part| part.duration)
+        .map(|duration| duration.as_micros())
+        .sum::<u128>()
+        .max(1);
+    let rows = parts
+        .iter()
+        .map(|part| {
+            let micros = part.duration.map_or(0, |duration| duration.as_micros());
+            let value = part
+                .duration
+                .map_or_else(|| "reused".to_string(), fmt::duration);
+            row()
+                .key(format!("timing-phase-{}", part.label))
+                .h(timing_theme::CARD_ROW_HEIGHT)
+                .gap(t.spacing.small)
+                .center_y()
+                .child(
+                    text(display_label(part.label))
+                        .w(timing_theme::CARD_LABEL_WIDTH)
+                        .font(t.fonts.small)
+                        .color(t.text_muted),
+                )
+                .child(text(value).font(t.fonts.numeric).color(t.text))
+                .child(
+                    row()
+                        .w(timing_theme::CARD_BAR_WIDTH)
+                        .h(timing_theme::CARD_BAR_HEIGHT)
+                        .shrink()
+                        .child(
+                            el().grow(micros.max(1) as f32)
+                                .h_full()
+                                .radius(t.radii.small)
+                                .fill(color_of(t, part.label)),
+                        )
+                        .child(
+                            el().grow(total.saturating_sub(micros).max(1) as f32)
+                                .h_full(),
+                        ),
+                )
+        })
+        .collect::<Vec<_>>();
+    let card = col()
+        .key("timing-breakdown")
+        .w(timing_theme::CARD_WIDTH)
+        .gap(t.spacing.x_small)
+        .px(t.spacing.medium)
+        .py(t.spacing.small)
+        .radius(t.radii.medium)
+        .fill(t.surface_raised)
+        .border(t.metrics.hairline_border_width, t.border)
+        .children(rows);
+    layers.push(card.anchored("timing-bar", Side::Bottom, Align::End, t.spacing.small));
 }
 
 #[cfg(test)]
@@ -118,6 +183,8 @@ mod tests {
         };
         let labels: Vec<_> = segments(&timing, true).iter().map(|p| p.label).collect();
         assert_eq!(labels, ["dns", "connect", "tls", "ttfb", "download"]);
+        let shown: Vec<_> = labels.iter().map(|label| display_label(label)).collect();
+        assert_eq!(shown, ["DNS", "TCP", "TLS", "TTFB", "Download"]);
     }
 
     #[test]

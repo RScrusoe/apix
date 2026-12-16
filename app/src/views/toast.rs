@@ -1,10 +1,11 @@
-//! A short-lived, non-modal notice. Kept outside the response so errors and import notes are
-//! visible in every state, including the empty editor.
+//! A short-lived, non-modal notice with a tone and an optional action. Kept outside the
+//! response so errors, import notes and Undo are visible in every state.
 
-use rune::{El, col, el, row, text};
+use rune::{Color, El, Tx, col, el, row, text};
 
 use super::headers::{MAX_CELL_CHARS, capped};
-use crate::state::State;
+use crate::effects;
+use crate::state::{Action, State, ToastTone};
 use crate::theme::layout;
 
 /// The notice as shown: a pathological message (an import error quoting a whole file) is
@@ -13,27 +14,77 @@ fn notice_text(notice: &str) -> String {
     capped(notice, MAX_CELL_CHARS).into_owned()
 }
 
+pub fn tone_color(tone: ToastTone, s: &State) -> Color {
+    let t = &s.theme;
+    match tone {
+        ToastTone::Info => t.info,
+        ToastTone::Success => t.success,
+        ToastTone::Warning => t.warn,
+        ToastTone::Danger => t.error,
+    }
+}
+
 pub fn view(s: &State) -> El {
     let t = &s.theme;
-    let Some(notice) = &s.notice else {
+    let Some(toast) = &s.notice else {
         return el();
     };
-    let panel = row()
+    let tone = tone_color(toast.tone, s);
+    let mut panel = row()
         .key("notice-panel")
         .role("status")
         .max_w(t.metrics.toast_max_width)
+        .gap(t.spacing.medium)
+        .center_y()
         .px(t.spacing.medium)
         .py(t.spacing.small)
         .radius(t.radii.medium)
         .fill(t.surface_raised)
-        .border(t.metrics.hairline_border_width, t.border)
+        .border(t.metrics.hairline_border_width, tone.alpha(0.5))
+        .on_hover_change(|s: &mut State, hovered: bool, tx: &mut Tx| {
+            effects::dispatch(s, Action::ToastHover(hovered), tx)
+        })
         .child(
-            text(notice_text(notice))
+            el().w(t.metrics.focus_ring_width)
+                .h_full()
+                .radius(t.radii.small)
+                .fill(tone),
+        )
+        .child(
+            text(notice_text(&toast.text))
                 .key("notice")
                 .font(t.fonts.small)
-                .color(t.info)
+                .color(tone)
                 .wrap(),
         );
+    if let Some(action) = &toast.action {
+        let label = action.label.clone();
+        panel = panel.child(
+            row()
+                .key("notice-action")
+                .role("button")
+                .label(label.clone())
+                .px(t.spacing.small)
+                .py(t.spacing.x_small)
+                .center()
+                .radius(t.radii.small)
+                .fill(tone.alpha(0.16))
+                .hover(tone.alpha(0.28))
+                .focusable(true)
+                .focus_ring(2.0, 0.0, t.focus_ring)
+                .child(text(label).font(t.fonts.small_medium).color(tone))
+                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    let action = s
+                        .notice
+                        .as_ref()
+                        .and_then(|toast| toast.action.as_ref())
+                        .map(|action| action.action.clone());
+                    if let Some(action) = action {
+                        effects::dispatch(s, action, tx);
+                    }
+                }),
+        );
+    }
     col()
         .key("notice-layer")
         .absolute(0.0, 0.0)
@@ -41,8 +92,8 @@ pub fn view(s: &State) -> El {
         .h_full()
         .pt(layout::TITLEBAR + t.spacing.medium)
         .pr(t.spacing.large)
-        .justify_end()
-        .items_start()
+        .justify_start()
+        .items_end()
         .a11y_hidden()
         .child(panel)
 }
@@ -63,5 +114,22 @@ mod tests {
             notice_text(&long),
             format!("{}… 3 more", "x".repeat(MAX_CELL_CHARS))
         );
+    }
+
+    #[test]
+    fn each_tone_reads_as_its_own_colour() {
+        let s = State::default();
+        let tones = [
+            ToastTone::Info,
+            ToastTone::Success,
+            ToastTone::Warning,
+            ToastTone::Danger,
+        ];
+        let colors: Vec<Color> = tones.iter().map(|tone| tone_color(*tone, &s)).collect();
+        for (i, a) in colors.iter().enumerate() {
+            for b in &colors[i + 1..] {
+                assert_ne!(a, b, "{tones:?} share a colour");
+            }
+        }
     }
 }

@@ -3,18 +3,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apix_core::{Body, KeyValue, Method, Request, Response, Size, Timing};
+use apix_core::{Auth, Body, KeyValue, Method, Request, Response, Size, Timing};
 use apix_format::{Document, Kind};
 use apix_http::SendError;
 use rune::{PointerPress, TextEdit};
 use rune_kit::PaneState;
 
+use crate::commands::CommandId;
 use crate::environment::{Environment, EnvironmentSet, Variable, VariableEdit};
 use crate::history::Entry;
 use crate::prefs::DEFAULT_SIDEBAR_WIDTH;
 use crate::request_editor::{self, Tab as RequestTab};
 use crate::sidebar::OpenRequest;
-use crate::state::{Outcome, State};
+use crate::state::{Flight, Outcome, State};
 use crate::transport::Reply;
 use crate::trash::TrashEntry;
 use crate::workspace::{self, Kind as NodeKind, Node};
@@ -104,21 +105,61 @@ pub fn success(s: &mut State) {
     s.outcome = Some(Outcome::Done(Box::new(sample_reply())));
 }
 
+/// The timing breakdown open under the status row's inline waterfall.
+pub fn timing_hover(s: &mut State) {
+    success(s);
+    s.timing_hover = true;
+}
+
+/// A finished reply with a re-send in flight: the old response stays, dimmed, under the
+/// "Sending…" chip.
+pub fn sending_with_previous(s: &mut State) {
+    success(s);
+    s.previous = match s.outcome.take() {
+        Some(Outcome::Done(reply)) => Some(*reply),
+        _ => None,
+    };
+    s.next_request_id = 2;
+    s.flight = Flight::Sending {
+        id: 2,
+        clock_start: None,
+        elapsed: 0.8,
+        request: Box::new(Request::default()),
+    };
+}
+
 pub fn response_cookies(s: &mut State) {
     success(s);
     if let Some(Outcome::Done(reply)) = &mut s.outcome {
         reply.response.headers.extend([
             (
                 "set-cookie".into(),
-                "session=abc123; Path=/; HttpOnly; SameSite=Lax".into(),
+                "session=abc123; Domain=api.example.com; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; SameSite=Lax".into(),
             ),
             (
                 "set-cookie".into(),
-                "theme=dark; Path=/; Secure; Max-Age=86400".into(),
+                "theme=dark; Domain=.example.com; Path=/app; Expires=Fri, 01 Jan 2027 00:00:00 GMT; Secure; Max-Age=86400".into(),
             ),
         ]);
     }
     s.tab = crate::state::Tab::Cookies;
+}
+
+/// The response Headers tab: the header table with its Name and Value columns.
+pub fn response_headers(s: &mut State) {
+    success(s);
+    s.tab = crate::state::Tab::Headers;
+}
+
+/// The cookies table with its row context menu open.
+pub fn response_cookies_menu(s: &mut State) {
+    response_cookies(s);
+    s.response_table_menu = Some(crate::state::ResponseTableMenu {
+        kind: crate::state::ResponseTableKind::Cookies,
+        row: 0,
+        column: 2,
+        point: rune::PointerPress { x: 360.0, y: 300.0 },
+    });
 }
 
 pub fn response_find(s: &mut State) {
@@ -148,8 +189,24 @@ pub fn request_headers(s: &mut State) {
         headers: vec![
             KeyValue::new("Accept", "application/json"),
             KeyValue::new("Content-Type", "application/json"),
-            KeyValue::new("X-Api-Key", "demo-key"),
+            KeyValue {
+                enabled: false,
+                ..KeyValue::new("X-Api-Key", "demo-key")
+            },
         ],
+        ..Request::default()
+    });
+}
+
+/// A bearer token set: the auth tab masks it, so it never shows in the rendered tree.
+pub fn request_auth(s: &mut State) {
+    empty(s);
+    s.url = TextEdit::new("https://api.example.com/v1/users");
+    s.request_tab = RequestTab::Auth;
+    s.draft = request_editor::Draft::from_request(&Request {
+        auth: Auth::Bearer {
+            token: "fake-token".into(),
+        },
         ..Request::default()
     });
 }
@@ -352,6 +409,14 @@ pub fn sidebar_collapsed(s: &mut State) {
     s.sidebar.pane = PaneState::new(DEFAULT_SIDEBAR_WIDTH).collapsed();
 }
 
+/// The sidebar with its filter narrowing the tree to the matching requests.
+pub fn sidebar_filtered(s: &mut State) {
+    open_sample_request(s);
+    sample_history(s);
+    s.sidebar.filter = TextEdit::new("user");
+    crate::sidebar::apply_filter(s);
+}
+
 pub fn sidebar_empty(s: &mut State) {
     s.sidebar.loaded = true;
     let mut tree = workspace::new_tree();
@@ -371,6 +436,44 @@ pub fn history_menu(s: &mut State) {
     s.history_menu = true;
 }
 
+pub fn sidebar_drag(s: &mut State) {
+    open_sample_request(s);
+    sample_history(s);
+    let target = "Scratch/users/list-users.toml";
+    let row = (0..s.sidebar.tree.visible_len())
+        .find(|index| s.sidebar.tree.visible_id(*index) == Some(target));
+    s.sidebar.drag_source = Some("Scratch/ping.toml".to_string());
+    s.sidebar.drag_target = Some(target.to_string());
+    s.sidebar.drag_row = row;
+    s.sidebar.drag_side = crate::sidebar::DropSide::After;
+    s.sidebar.drag_point = Some([260.0, 210.0]);
+}
+
+pub fn body_folded(s: &mut State) {
+    success(s);
+    let lines = match &s.outcome {
+        Some(Outcome::Done(reply)) => Some(reply.lines.clone()),
+        _ => None,
+    };
+    if let Some(lines) = lines {
+        s.folds.toggle(&lines, 1);
+    }
+}
+
+/// A 164-line JSON body: enough lines to exercise the gutter and folding at scale.
+pub fn body_long(s: &mut State) {
+    success(s);
+    let mut body = String::from("{\n  \"items\": [\n");
+    for index in 0..40 {
+        body.push_str(&format!(
+            "    {{\n      \"id\": {index},\n      \"name\": \"item {index}\"\n    }}{}\n",
+            if index < 39 { "," } else { "" }
+        ));
+    }
+    body.push_str("  ]\n}");
+    s.outcome = Some(Outcome::Done(Box::new(reply_with_body(&body))));
+}
+
 pub fn request_tabs(s: &mut State) {
     success(s);
     s.url = TextEdit::new("https://api.example.com/v1/users");
@@ -388,9 +491,36 @@ pub fn request_tabs_light(s: &mut State) {
     use_light(s);
 }
 
+/// Five tabs: two share a path on different hosts, one is a saved request by name.
+pub fn tabs_many(s: &mut State) {
+    success(s);
+    s.url = TextEdit::new("https://api.one.test/v1/users");
+    crate::tabs::new_tab(s);
+    s.url = TextEdit::new("https://api.two.test/v1/users");
+    crate::tabs::new_tab(s);
+    s.method = Method::Post;
+    s.url = TextEdit::new("https://api.example.com/v1/orders?limit=5");
+    crate::tabs::new_tab(s);
+    s.url = TextEdit::new("https://api.example.com/v1/users/42");
+    s.open = Some(OpenRequest {
+        collection: "Scratch".into(),
+        rel: "Scratch/create-user.toml".into(),
+        saved: Request {
+            name: "Create user".into(),
+            ..Request::default()
+        },
+    });
+    crate::tabs::new_tab(s);
+    s.method = Method::Delete;
+    s.url = TextEdit::new("https://api.example.com/graphql");
+    crate::tabs::select(s, 0);
+}
+
 pub fn ai_panel(s: &mut State) {
     open_sample_request(s);
     s.ai.open = true;
+    // A deterministic width: the panel's own clamp does the rest at each window size.
+    s.ai.width = crate::theme::ai::PANEL_WIDTH;
     s.ai.input = TextEdit::new("Add ?limit=5");
     s.ai.push_user("search and find all 25-40 product ids and give the names");
     s.ai.apply_event(apix_ai::Event::AssistantText {
@@ -404,7 +534,7 @@ pub fn ai_panel(s: &mut State) {
     s.ai.apply_event(apix_ai::Event::ToolResult {
         tool_use_id: "t1".into(),
         is_error: false,
-        text: "1. [GET] List users  https://api.example.com/v1/users?limit=2&expand=organizations,members,permissions,audit_log&include_deleted=true&page_cursor=dXNlcjoxMDQzMDAwMDAwMDAwMDAwMDAwMA==\n   path: Scratch/users/list-users.toml\n   headers: authorization=Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0".into(),
+        text: "1. [GET] List users  https://api.example.com/v1/users?limit=2&expand=organizations,members,permissions,audit_log&include_deleted=true&page_cursor=dXNlcjoxMDQzMDAwMDAwMDAwMDAwMDAwMA==&access_token=secret-token-123\n   path: Scratch/users/list-users.toml\n   headers: authorization=Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0".into(),
     });
     s.ai.apply_event(apix_ai::Event::AssistantText {
         text: "Found it. Here is what I will send:\n\n```http\nGET https://api.example.com/v1/users?limit=2\n```\n\n| Field | Value |\n|---|---|\n| Limit | 2 |\n| Cursor | none |\n\nSending **now** with `limit=5`…".into(),
@@ -415,6 +545,16 @@ pub fn ai_panel(s: &mut State) {
         input: serde_json::json!({
             "request": { "method": "GET", "url": "https://dummyjson.com/products?limit=100&skip=0" }
         }),
+    });
+    s.ai.apply_event(apix_ai::Event::ToolUse {
+        id: "t3".into(),
+        name: "get_request".into(),
+        input: serde_json::json!({ "name": "List users" }),
+    });
+    s.ai.apply_event(apix_ai::Event::ToolResult {
+        tool_use_id: "t3".into(),
+        is_error: false,
+        text: "{\"method\":\"GET\",\"url\":\"https://api.example.com/v1/users?limit=2\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer secret-token-123\"},{\"name\":\"Cookie\",\"value\":\"session=secret-token-123\"}]}".into(),
     });
     s.ai.model = Some("claude-sonnet-4-5".into());
     s.ai.status = Some(crate::ai::AiStatus::Thinking);
@@ -428,6 +568,12 @@ pub fn ai_panel(s: &mut State) {
 pub fn ai_model_menu(s: &mut State) {
     ai_panel(s);
     s.ai.model_menu = true;
+}
+
+/// The raw-JSON disclosure of a tool card, expanded.
+pub fn ai_tool_open(s: &mut State) {
+    ai_panel(s);
+    s.ai.tool_open = Some("t3".into());
 }
 
 /// The picker's rows without touching disk: the two defaults and one custom theme.
@@ -477,16 +623,35 @@ pub fn preferences(s: &mut State) {
     sidebar(s);
     crate::sidebar::close_context_menu(s);
     s.kept_edit = TextEdit::new(s.prefs.responses_kept.to_string());
+    s.max_edit = TextEdit::new(s.prefs.max_response_mb.to_string());
+    s.timeout_edit = TextEdit::new(s.prefs.request_timeout_s.to_string());
     s.themes = sample_themes();
     s.themes_loaded = true;
     s.preferences = true;
 }
 
 pub fn confirm_delete(s: &mut State) {
+    trash(s);
+    s.empty_trash_confirm = true;
+}
+
+/// The undo toast after deleting a request.
+pub fn toast_undo(s: &mut State) {
     sidebar(s);
     crate::sidebar::close_context_menu(s);
-    s.sidebar.tree.select("Scratch/users/delete-user.toml");
-    s.sidebar.confirm_delete = vec!["Scratch/users/delete-user.toml".into()];
+    s.notice = Some(
+        crate::state::Toast::danger("Deleted “Delete user”").with_action(
+            "Undo",
+            crate::state::Action::UndoDelete(vec![TrashEntry {
+                id: "1800000000-0".into(),
+                collection: "Scratch".into(),
+                rel: "users/delete-user.toml".into(),
+                name: "Delete user".into(),
+                is_request: true,
+                deleted_at: SCENE_NOW,
+            }]),
+        ),
+    );
 }
 
 pub fn request_history(s: &mut State) {
@@ -517,6 +682,9 @@ pub fn request_history(s: &mut State) {
     s.request_history = history;
     s.request_history_loaded = true;
     s.request_history_open = true;
+    s.request_history_query = rune::TextEdit::new("");
+    s.request_history_query.focused = true;
+    s.request_history_selected = Some(0);
 }
 
 pub fn trash(s: &mut State) {
@@ -545,8 +713,37 @@ pub fn trash(s: &mut State) {
 
 pub fn palette(s: &mut State) {
     success(s);
-    s.palette = Some(crate::state::Palette { selected: 0 });
+    s.palette = Some(crate::state::Palette {
+        selected: 0,
+        scope: crate::state::PaletteScope::All,
+    });
     s.palette_query = TextEdit::new("send");
+    s.palette_query.focused = true;
+    s.recent = vec![
+        CommandId::Send,
+        CommandId::NewTab,
+        CommandId::ToggleSidebar,
+        CommandId::Find,
+        CommandId::Preferences,
+    ];
+}
+
+/// The palette on an empty query: the Recent group first, then every command group.
+pub fn palette_recent(s: &mut State) {
+    palette(s);
+    s.palette_query = TextEdit::new("");
+}
+
+/// The palette scoped to the workspace's requests, as ⌘P opens it.
+pub fn palette_requests(s: &mut State) {
+    sidebar(s);
+    crate::sidebar::close_context_menu(s);
+    s.palette = Some(crate::state::Palette {
+        selected: 0,
+        scope: crate::state::PaletteScope::Requests,
+    });
+    s.palette_query = TextEdit::new("user");
+    s.palette_query.focused = true;
 }
 
 pub fn cheat_sheet(s: &mut State) {
@@ -554,24 +751,69 @@ pub fn cheat_sheet(s: &mut State) {
     s.cheat_sheet = true;
 }
 
+/// The cheat sheet narrowed by a search.
+pub fn cheat_sheet_search(s: &mut State) {
+    cheat_sheet(s);
+    s.cheat_query = TextEdit::new("tab");
+    s.cheat_query.focused = true;
+}
+
+/// The environment dropdown open under the request tabs.
+pub fn environment_menu(s: &mut State) {
+    success(s);
+    s.environments = EnvironmentSet {
+        active: Some("Local".into()),
+        environments: vec![
+            Environment {
+                name: "Local".into(),
+                variables: Vec::new(),
+            },
+            Environment {
+                name: "Staging".into(),
+                variables: Vec::new(),
+            },
+        ],
+    };
+    s.environment_menu = true;
+}
+
 pub fn environments(s: &mut State) {
     sidebar(s);
     crate::sidebar::close_context_menu(s);
     s.environments = EnvironmentSet {
         active: Some("Local".into()),
-        environments: vec![Environment {
-            name: "Local".into(),
-            variables: vec![
-                Variable {
+        environments: vec![
+            Environment {
+                name: "Local".into(),
+                variables: vec![
+                    Variable {
+                        name: "baseUrl".into(),
+                        value: "https://api.example.test".into(),
+                        ..Variable::default()
+                    },
+                    Variable {
+                        name: "token".into(),
+                        value: "sk-test-REDACTED".into(),
+                        secret: true,
+                        ..Variable::default()
+                    },
+                    Variable {
+                        name: "debug".into(),
+                        value: "true".into(),
+                        enabled: false,
+                        ..Variable::default()
+                    },
+                ],
+            },
+            Environment {
+                name: "Staging".into(),
+                variables: vec![Variable {
                     name: "baseUrl".into(),
-                    value: "https://api.example.test".into(),
-                },
-                Variable {
-                    name: "token".into(),
-                    value: "secret".into(),
-                },
-            ],
-        }],
+                    value: "https://staging.example.test".into(),
+                    ..Variable::default()
+                }],
+            },
+        ],
     };
     s.environment_rows = s.environments.environments[0]
         .variables

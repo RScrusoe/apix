@@ -1,29 +1,24 @@
 //! Request editor: tabs for headers, auth and body. Every field is a real text input and the
 //! draft is the source of truth for both sending and autosave.
 
-use rune::{El, KeyEvent, Span, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
-use rune_kit::TextArea;
+use rune::{El, KeyEvent, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune_kit::{SegmentedControl, Select, TextArea, glyphs};
 
-use crate::commands::{self, CommandId};
+use crate::commands;
 use crate::effects;
 use crate::request_editor::{AuthKind, BodyMode, Field, Tab};
 use crate::state::{Action, State};
 use crate::text_nav;
 use crate::theme::{Theme, request_editor as size};
 
-use super::hairline;
+use super::{hairline, tab_row};
 
-pub fn view(s: &State, window_height: f32) -> El {
+pub fn view(s: &State, window_height: f32, pane_width: f32) -> El {
     let t = &s.theme;
-    // Never let the editor squeeze the response pane away: at the minimum window height the
-    // saved height would otherwise leave nothing below the divider.
-    let response_reserve = 160.0;
-    let height = s.request_editor_height.min(
-        (window_height - 60.0 - 1.0 - size::TAB_STRIP_HEIGHT - 6.0 - response_reserve).max(160.0),
-    );
+    let pane_height = height(s, window_height, pane_width);
     col()
         .key("request-editor")
-        .h(height)
+        .h(pane_height)
         .shrink()
         .w_full()
         .min_h(0.0)
@@ -33,82 +28,174 @@ pub fn view(s: &State, window_height: f32) -> El {
             Tab::Params => params(s),
             Tab::Headers => headers(s),
             Tab::Auth => auth(s),
-            Tab::Body => body(s),
+            Tab::Body => body(s, pane_height, pane_width),
         })
+}
+
+/// The pane's height this frame: content-sized, never past the user's dragged maximum or 40% of
+/// the window, and never squeezing the response below its minimum.
+pub fn height(s: &State, window_height: f32, pane_width: f32) -> f32 {
+    let available = (window_height
+        - size::TAB_STRIP_HEIGHT
+        - crate::theme::layout::TITLEBAR
+        - size::HAIRLINE_HEIGHT
+        - size::RESIZE_GRIP_HEIGHT
+        - crate::theme::response::MIN_HEIGHT)
+        .max(0.0);
+    let content = size::TAB_BAR_HEIGHT + size::HAIRLINE_HEIGHT + content_height(s, pane_width);
+    let desired = match s.request_editor_height {
+        Some(maximum) => content.min(maximum),
+        None => content,
+    };
+    let ceiling = (window_height * size::AUTO_MAX_FRACTION).max(size::MIN_HEIGHT);
+    desired.clamp(size::AUTO_MIN_HEIGHT, ceiling).min(available)
+}
+
+/// How tall the active request tab's rows are, so auto mode hugs them.
+fn content_height(s: &State, pane_width: f32) -> f32 {
+    let t = &s.theme;
+    let padding = t.spacing.small * 2.0;
+    let gap = t.spacing.x_small;
+    if s.request_tab == Tab::Body {
+        return body_content_height(s, padding, gap, pane_width);
+    }
+    let mut blocks: Vec<f32> = Vec::new();
+    match s.request_tab {
+        Tab::Headers => {
+            blocks.extend(std::iter::repeat_n(size::ROW_HEIGHT, s.draft.headers.len()));
+            blocks.push(size::INPUT_HEIGHT);
+        }
+        Tab::Params => {
+            blocks.push(size::TEXT_LINE_HEIGHT);
+            blocks.extend(std::iter::repeat_n(
+                size::ROW_HEIGHT,
+                s.draft.path_params.len(),
+            ));
+            if s.draft.path_params.is_empty() {
+                blocks.push(size::TEXT_LINE_HEIGHT);
+            }
+            blocks.push(size::TEXT_LINE_HEIGHT);
+            blocks.extend(std::iter::repeat_n(size::ROW_HEIGHT, s.draft.params.len()));
+            blocks.push(size::INPUT_HEIGHT);
+        }
+        Tab::Auth => {
+            blocks.push(size::INPUT_HEIGHT);
+            let draft = &s.draft.auth;
+            match draft.kind {
+                AuthKind::None => blocks.push(size::TEXT_LINE_HEIGHT),
+                AuthKind::Bearer => blocks.push(size::ROW_HEIGHT),
+                AuthKind::Basic | AuthKind::Digest => {
+                    blocks.extend([size::ROW_HEIGHT; 2]);
+                    if draft.kind == AuthKind::Digest {
+                        blocks.push(size::TEXT_LINE_HEIGHT);
+                    }
+                }
+                AuthKind::Jwt => {
+                    blocks.extend([size::ROW_HEIGHT; 4]);
+                    if !draft
+                        .jwt_algorithm
+                        .text
+                        .trim()
+                        .eq_ignore_ascii_case("HS256")
+                    {
+                        blocks.push(size::TEXT_LINE_HEIGHT);
+                    }
+                }
+                AuthKind::Cookie => {
+                    blocks.push(size::ROW_HEIGHT);
+                    blocks.push(size::TEXT_LINE_HEIGHT);
+                }
+                AuthKind::ApiKey => {
+                    blocks.extend([size::ROW_HEIGHT; 2]);
+                    blocks.push(size::INPUT_HEIGHT);
+                }
+            }
+        }
+        Tab::Body => unreachable!("handled above"),
+    }
+    let gaps = gap * blocks.len().saturating_sub(1) as f32;
+    padding + blocks.iter().sum::<f32>() + gaps
+}
+
+fn body_content_height(s: &State, padding: f32, gap: f32, pane_width: f32) -> f32 {
+    let t = &s.theme;
+    let mut blocks = vec![size::INPUT_HEIGHT];
+    match s.draft.body.mode {
+        BodyMode::None => blocks.push(size::TEXT_LINE_HEIGHT),
+        BodyMode::Raw => {
+            let lines = s.draft.body.raw.text.lines().count().max(1) as f32;
+            blocks.push(t.spacing.medium * 2.0 + lines * size::RAW_BODY_LINE_HEIGHT);
+        }
+        BodyMode::Graphql => {
+            let editor = graphql_editor_height(s);
+            blocks.push(size::TEXT_LINE_HEIGHT + editor);
+            if !graphql_side_by_side(t, pane_width) {
+                blocks.push(size::TEXT_LINE_HEIGHT + editor);
+            }
+        }
+        BodyMode::Form => {
+            blocks.extend(std::iter::repeat_n(
+                size::ROW_HEIGHT,
+                s.draft.body.form.len(),
+            ));
+            blocks.push(size::INPUT_HEIGHT);
+        }
+        BodyMode::Multipart => {
+            blocks.extend(std::iter::repeat_n(
+                size::ROW_HEIGHT,
+                s.draft.body.parts.len(),
+            ));
+            blocks.push(size::INPUT_HEIGHT);
+        }
+        BodyMode::Binary => {
+            blocks.extend([size::INPUT_HEIGHT; 2]);
+        }
+    }
+    let gaps = gap * blocks.len().saturating_sub(1) as f32;
+    padding + blocks.iter().sum::<f32>() + gaps
 }
 
 fn tabs(s: &State) -> El {
     let t = &s.theme;
-    let tab = |key: &'static str, label: &'static str, which: Tab| {
-        let active = s.request_tab == which;
-        row()
-            .key(key)
-            .role("tab")
-            .label(label)
-            .h(size::TAB_HEIGHT)
-            .px(t.spacing.medium)
-            .center()
-            .radius(t.radii.small)
-            .hover(t.hover)
-            .focusable(true)
-            .focus_ring(
-                t.metrics.focus_ring_width,
-                t.metrics.focus_ring_gap,
-                t.focus_ring,
-            )
-            .child(text(label).font(t.fonts.ui_medium).color(if active {
-                t.text
-            } else {
-                t.text_muted
-            }))
-            .on_press_tx(move |s, tx| effects::dispatch(s, Action::SelectRequestTab(which), tx))
+    let spec = |key: &str, label: &str, count: usize, which: Tab| tab_row::TabSpec {
+        key: key.to_string(),
+        label: label.to_string(),
+        count,
+        active: s.request_tab == which,
+        action: Action::SelectRequestTab(which),
     };
-    row()
-        .key("request-tabs")
-        .w_full()
-        .h(size::TAB_BAR_HEIGHT)
-        .gap(t.spacing.x_small)
-        .px(t.spacing.medium)
-        .center_y()
-        .child(tab("req-tab-headers", "Headers", Tab::Headers))
-        .child(tab("req-tab-params", "Params", Tab::Params))
-        .child(tab("req-tab-auth", "Auth", Tab::Auth))
-        .child(tab("req-tab-body", "Body", Tab::Body))
-        .child(el().grow(1.0))
-        .child(environment_chip(s))
-        .child(
-            text("Request")
-                .key("request-editor-label")
-                .font(t.fonts.small)
-                .color(t.text_faint),
-        )
+    tab_row::bar(
+        t,
+        "request-tabs",
+        vec![
+            spec(
+                "req-tab-headers",
+                "Headers",
+                s.draft.header_count(),
+                Tab::Headers,
+            ),
+            spec(
+                "req-tab-params",
+                "Params",
+                s.draft.param_count(),
+                Tab::Params,
+            ),
+            spec("req-tab-auth", "Auth", 0, Tab::Auth),
+            spec("req-tab-body", "Body", 0, Tab::Body),
+        ],
+        Some(environment_chip(s)),
+    )
 }
 
 fn environment_chip(s: &State) -> El {
-    let t = &s.theme;
     let label = s.environments.active.as_deref().unwrap_or("No environment");
-    row()
-        .key("environment-chip")
-        .role("button")
-        .label("Environments")
-        .h(24.0)
-        .px(t.spacing.small)
-        .gap(t.spacing.x_small)
-        .center_y()
-        .radius(t.radii.small)
-        .hover(t.hover)
-        .focusable(true)
-        .focus_ring(
-            t.metrics.focus_ring_width,
-            t.metrics.focus_ring_gap,
-            t.focus_ring,
-        )
-        .child(
-            text(format!("Env: {label}"))
-                .font(t.fonts.small)
-                .color(t.text_muted),
-        )
-        .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::Environments), tx))
+    Select::new("environment-select", &[] as &[&str])
+        .current(Some(label))
+        .label("Environment")
+        .on_toggle(|s: &mut State| {
+            let _ = crate::state::apply(s, Action::EnvironmentMenuToggle);
+        })
+        .trigger(&s.kit)
 }
 
 fn params(s: &State) -> El {
@@ -126,6 +213,12 @@ fn params(s: &State) -> El {
             .h(size::ROW_HEIGHT)
             .gap(t.spacing.x_small)
             .center_y()
+            .hover_group()
+            .opacity(if param.enabled {
+                1.0
+            } else {
+                size::DISABLED_OPACITY
+            })
             .child(toggle(
                 t,
                 format!("path-param-enabled-{i}"),
@@ -133,10 +226,18 @@ fn params(s: &State) -> El {
                 move |s, tx| effects::dispatch(s, Action::TogglePathParam(i), tx),
             ))
             .child(
-                text(param.name.text.clone())
-                    .font(t.fonts.mono)
-                    .color(t.text_muted)
-                    .w(size::FIELD_NAME_WIDTH),
+                // A fixed-height lane centres the label on the value field's text baseline.
+                row()
+                    .h(size::INPUT_HEIGHT)
+                    .w(size::FIELD_NAME_WIDTH)
+                    .center_y()
+                    .child(
+                        text(param.name.text.clone())
+                            .font(t.fonts.mono)
+                            .color(t.text_muted)
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
             )
             .child(
                 field_input(
@@ -149,13 +250,16 @@ fn params(s: &State) -> El {
                 )
                 .grow(1.0),
             )
-            .child(button(
-                t,
-                format!("remove-path-param-{i}"),
-                "Remove path parameter",
-                "×",
-                Action::RemovePathParam(i),
-            ))
+            .child(
+                button(
+                    t,
+                    format!("remove-path-param-{i}"),
+                    "Remove path parameter",
+                    "×",
+                    Action::RemovePathParam(i),
+                )
+                .group_opacity(0.0, 1.0),
+            )
     }));
     if s.draft.path_params.is_empty() {
         rows.push(
@@ -176,6 +280,12 @@ fn params(s: &State) -> El {
             .h(size::ROW_HEIGHT)
             .gap(t.spacing.x_small)
             .center_y()
+            .hover_group()
+            .opacity(if param.enabled {
+                1.0
+            } else {
+                size::DISABLED_OPACITY
+            })
             .child(toggle(
                 t,
                 format!("param-enabled-{i}"),
@@ -205,13 +315,16 @@ fn params(s: &State) -> El {
                 )
                 .grow(1.0),
             )
-            .child(button(
-                t,
-                format!("remove-param-{i}"),
-                "Remove parameter",
-                "×",
-                Action::RemoveParam(i),
-            ))
+            .child(
+                button(
+                    t,
+                    format!("remove-param-{i}"),
+                    "Remove parameter",
+                    "×",
+                    Action::RemoveParam(i),
+                )
+                .group_opacity(0.0, 1.0),
+            )
     }));
     rows.push(add_row(t, "add-param", "Add parameter", Action::AddParam));
     col()
@@ -263,6 +376,8 @@ fn field_input(
 ) -> El {
     row()
         .h(size::INPUT_HEIGHT)
+        // A long value must clip inside the field instead of widening its row.
+        .min_w(0.0)
         .px(t.spacing.small)
         .center_y()
         .radius(t.radii.small)
@@ -281,6 +396,7 @@ fn field_input(
                 .label(placeholder)
                 .single_line()
                 .grow(1.0)
+                .min_w(0.0)
                 .placeholder(placeholder, t.text_faint)
                 .on_edit(accessor)
                 .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
@@ -327,12 +443,19 @@ fn headers(s: &State) -> El {
         .iter()
         .enumerate()
         .map(|(i, header)| {
-            let mut row = row()
+            let suggests_content_type = header.name.text.eq_ignore_ascii_case("content-type");
+            let row = row()
                 .key(format!("header-row-{i}"))
                 .w_full()
                 .h(size::ROW_HEIGHT)
                 .gap(t.spacing.x_small)
                 .center_y()
+                .hover_group()
+                .opacity(if header.enabled {
+                    1.0
+                } else {
+                    size::DISABLED_OPACITY
+                })
                 .child(toggle(
                     t,
                     format!("header-enabled-{i}"),
@@ -350,20 +473,21 @@ fn headers(s: &State) -> El {
                     )
                     .w(size::FIELD_NAME_WIDTH)
                     .shrink(),
-                )
-                .child(
-                    field_input(
-                        t,
-                        format!("header-value-{i}"),
-                        &header.value,
-                        "Value",
-                        t.fonts.mono,
-                        move |s: &mut State| &mut s.draft.headers[i].value,
-                    )
-                    .grow(1.0),
                 );
-            if header.name.text.eq_ignore_ascii_case("content-type") {
-                row = row.child(button(
+            // The adornment lane is reserved on every row, so a suggestion never changes the
+            // value field's x or width.
+            let mut value = field_input(
+                t,
+                format!("header-value-{i}"),
+                &header.value,
+                "Value",
+                t.fonts.mono,
+                move |s: &mut State| &mut s.draft.headers[i].value,
+            )
+            .grow(1.0)
+            .gap(t.spacing.x_small);
+            value = value.child(if suggests_content_type {
+                button(
                     t,
                     format!("header-content-type-suggest-{i}"),
                     "Suggest Content-Type",
@@ -373,15 +497,21 @@ fn headers(s: &State) -> El {
                     } else {
                         Some(i)
                     }),
-                ));
-            }
-            row.child(button(
-                t,
-                format!("remove-header-{i}"),
-                "Remove header",
-                "×",
-                Action::RemoveHeader(i),
-            ))
+                )
+            } else {
+                el().size(size::ICON_BUTTON, size::ICON_BUTTON)
+            });
+            row.child(value).child(
+                button(
+                    t,
+                    format!("remove-header-{i}"),
+                    "Remove header",
+                    "×",
+                    Action::RemoveHeader(i),
+                )
+                // Paint-hidden until the row is hovered; the slot keeps its width.
+                .group_opacity(0.0, 1.0),
+            )
         })
         .collect();
     rows.push(add_row(t, "add-header", "Add header", Action::AddHeader));
@@ -401,42 +531,22 @@ fn headers(s: &State) -> El {
 
 fn auth(s: &State) -> El {
     let t = &s.theme;
-    let kind = |which: AuthKind| {
-        let active = s.draft.auth.kind == which;
-        row()
-            .key(format!("auth-kind-{which:?}"))
-            .role("radio")
-            .label(which.label())
-            .h(size::INPUT_HEIGHT)
-            .px(t.spacing.small)
-            .center()
-            .radius(t.radii.small)
-            .border(
-                t.metrics.hairline_border_width,
-                if active { t.accent } else { t.border },
-            )
-            .fill(if active { t.selection } else { t.bg.alpha(0.0) })
-            .hover(t.hover)
-            .focusable(true)
-            .focus_ring(
-                t.metrics.focus_ring_width,
-                t.metrics.focus_ring_gap,
-                t.focus_ring,
-            )
-            .child(
-                text(which.label())
-                    .font(t.fonts.small_medium)
-                    .color(if active { t.text } else { t.text_muted }),
-            )
-            .on_press_tx(move |s, tx| effects::dispatch(s, Action::SetAuthKind(which), tx))
-    };
     let draft = &s.draft.auth;
+    let selected = AuthKind::ALL
+        .iter()
+        .position(|kind| *kind == draft.kind)
+        .unwrap_or(0);
+    let labels: Vec<&str> = AuthKind::ALL.iter().map(|kind| kind.label()).collect();
     let mut rows = vec![
-        row()
-            .key("auth-kinds")
-            .w_full()
-            .gap(t.spacing.x_small)
-            .children(AuthKind::ALL.into_iter().map(kind).collect::<Vec<_>>()),
+        row().key("auth-kinds").w_full().child(
+            SegmentedControl::new(&labels, Some(selected))
+                .label("Auth kind")
+                .fit()
+                .on_pick(|s: &mut State, picked, tx| {
+                    effects::dispatch(s, Action::SetAuthKind(AuthKind::ALL[picked]), tx)
+                })
+                .build(&s.kit),
+        ),
     ];
 
     match draft.kind {
@@ -446,12 +556,12 @@ fn auth(s: &State) -> El {
                 .font(t.fonts.small)
                 .color(t.text_faint),
         ),
-        AuthKind::Bearer => rows.push(labeled(
+        AuthKind::Bearer => rows.push(labeled_secret(
             t,
             "Token",
             "auth-token",
             &draft.token,
-            t.fonts.mono,
+            draft.revealed,
             |s: &mut State| &mut s.draft.auth.token,
         )),
         AuthKind::Basic => {
@@ -463,12 +573,12 @@ fn auth(s: &State) -> El {
                 t.fonts.mono,
                 |s: &mut State| &mut s.draft.auth.username,
             ));
-            rows.push(labeled(
+            rows.push(labeled_secret(
                 t,
                 "Password",
                 "auth-password",
                 &draft.password,
-                t.fonts.mono,
+                draft.revealed,
                 |s: &mut State| &mut s.draft.auth.password,
             ));
         }
@@ -481,12 +591,12 @@ fn auth(s: &State) -> El {
                 t.fonts.mono,
                 |s: &mut State| &mut s.draft.auth.jwt_algorithm,
             ));
-            rows.push(labeled(
+            rows.push(labeled_secret(
                 t,
                 "Secret",
                 "auth-jwt-secret",
                 &draft.jwt_secret,
-                t.fonts.mono,
+                draft.revealed,
                 |s: &mut State| &mut s.draft.auth.jwt_secret,
             ));
             rows.push(labeled(
@@ -544,12 +654,12 @@ fn auth(s: &State) -> El {
                 t.fonts.mono,
                 |s: &mut State| &mut s.draft.auth.username,
             ));
-            rows.push(labeled(
+            rows.push(labeled_secret(
                 t,
                 "Password",
                 "auth-digest-password",
                 &draft.password,
-                t.fonts.mono,
+                draft.revealed,
                 |s: &mut State| &mut s.draft.auth.password,
             ));
             rows.push(
@@ -568,12 +678,12 @@ fn auth(s: &State) -> El {
                 t.fonts.mono,
                 |s: &mut State| &mut s.draft.auth.key,
             ));
-            rows.push(labeled(
+            rows.push(labeled_secret(
                 t,
                 "Value",
                 "auth-value",
                 &draft.value,
-                t.fonts.mono,
+                draft.revealed,
                 |s: &mut State| &mut s.draft.auth.value,
             ));
             rows.push(
@@ -637,7 +747,107 @@ fn labeled(
         .child(field_input(t, key, edit, "", style, accessor).grow(1.0))
 }
 
-fn body(s: &State) -> El {
+/// A labeled row whose field is masked until its eye button reveals it.
+fn labeled_secret(
+    t: &Theme,
+    label: &'static str,
+    key: &'static str,
+    edit: &TextEdit,
+    revealed: bool,
+    accessor: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + Copy + 'static,
+) -> El {
+    row()
+        .w_full()
+        .h(size::ROW_HEIGHT)
+        .gap(t.spacing.small)
+        .center_y()
+        .child(
+            text(label)
+                .font(t.fonts.small)
+                .color(t.text_muted)
+                .w(size::LABEL_WIDTH)
+                .shrink(),
+        )
+        .child(secret_input(t, label, key, edit, revealed, accessor).grow(1.0))
+}
+
+/// The masked field itself: a secure `TextInput` plus the eye that toggles the reveal. Rune's
+/// secure input keeps its text out of the element tree whether it is revealed or not, so the
+/// clear value is only ever painted, never exposed to accessibility or snapshots.
+fn secret_input(
+    t: &Theme,
+    label: &'static str,
+    key: &'static str,
+    edit: &TextEdit,
+    revealed: bool,
+    accessor: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + Copy + 'static,
+) -> El {
+    row()
+        .h(size::INPUT_HEIGHT)
+        .min_w(0.0)
+        .px(t.spacing.small)
+        .gap(t.spacing.x_small)
+        .center_y()
+        .radius(t.radii.small)
+        .fill(t.surface)
+        .border(t.metrics.hairline_border_width, t.border)
+        .focus_within_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
+        .child(
+            text_input(edit, t.fonts.mono)
+                .color(t.text)
+                .caret(t.text, t.selection)
+                .key(key)
+                .label(label)
+                .single_line()
+                .secure()
+                .revealed(revealed)
+                .grow(1.0)
+                .min_w(0.0)
+                .placeholder(label, t.text_faint)
+                .on_edit(accessor)
+                .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                    text_nav::handle(accessor(s), ev) || commands::dispatch(s, ev, tx)
+                }),
+        )
+        .child(
+            row()
+                .key(format!("{key}-reveal"))
+                .role("button")
+                .label(format!(
+                    "{} {}",
+                    if revealed { "Hide" } else { "Show" },
+                    label.to_lowercase()
+                ))
+                .size(size::ICON_BUTTON, size::ICON_BUTTON)
+                .center()
+                .radius(t.radii.small)
+                .hover(t.hover)
+                .focusable(true)
+                .focus_ring(
+                    t.metrics.focus_ring_width,
+                    t.metrics.focus_ring_gap,
+                    t.focus_ring,
+                )
+                .child(
+                    icon(
+                        if revealed {
+                            &glyphs::EYE_OFF
+                        } else {
+                            &glyphs::EYE
+                        },
+                        size::REVEAL_ICON,
+                    )
+                    .color(t.text_muted),
+                )
+                .on_press_tx(|s, tx| effects::dispatch(s, Action::ToggleAuthReveal, tx)),
+        )
+}
+
+fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
     let t = &s.theme;
     let mut toolbar = row()
         .key("body-toolbar")
@@ -676,10 +886,12 @@ fn body(s: &State) -> El {
                 .color(t.text_faint),
         ),
         BodyMode::Raw => {
-            let field_height = (s.request_editor_height
+            let field_height = (editor_height
                 - size::TAB_BAR_HEIGHT
+                - size::HAIRLINE_HEIGHT
+                - t.spacing.small * 2.0
                 - size::INPUT_HEIGHT
-                - t.spacing.medium * 3.0)
+                - t.spacing.x_small)
                 .max(size::RAW_BODY_HEIGHT);
             rows.push(
                 row()
@@ -698,10 +910,14 @@ fn body(s: &State) -> El {
                         TextArea::new(&s.draft.body.raw)
                             .label("Request body")
                             .width(None)
-                            .rows(
-                                ((field_height - t.spacing.medium * 2.0)
+                            // Grows with the text up to the pane's cap, then scrolls. A
+                            // multiline TextArea already inserts a newline on Return.
+                            .auto_grow(
+                                3,
+                                (((field_height - t.spacing.medium * 2.0)
                                     / size::RAW_BODY_LINE_HEIGHT)
-                                    .max(3.0) as usize,
+                                    .floor() as usize)
+                                    .max(3),
                             )
                             .max_height(field_height)
                             .spans(request_body_spans(s))
@@ -716,28 +932,39 @@ fn body(s: &State) -> El {
             );
         }
         BodyMode::Graphql => {
-            rows.push(graphql_editor(
+            let query = graphql_editor(
                 s,
                 GraphqlField {
                     label: "GraphQL query",
                     key: "graphql-query-field",
                 },
                 &s.draft.body.graphql_query,
-                size::GRAPHQL_QUERY_HEIGHT,
                 |s: &mut State| &mut s.draft.body.graphql_query,
                 None,
-            ));
-            rows.push(graphql_editor(
+            );
+            let variables = graphql_editor(
                 s,
                 GraphqlField {
                     label: "Variables (JSON)",
                     key: "graphql-variables-field",
                 },
                 &s.draft.body.graphql_variables,
-                size::GRAPHQL_VARIABLES_HEIGHT,
                 |s: &mut State| &mut s.draft.body.graphql_variables,
                 Some(&s.draft.body.graphql_variables.text),
-            ));
+            );
+            if graphql_side_by_side(t, pane_width) {
+                rows.push(
+                    row()
+                        .key("graphql-editors")
+                        .w_full()
+                        .gap(t.spacing.small)
+                        .child(query.grow(6.0))
+                        .child(variables.grow(4.0)),
+                );
+            } else {
+                rows.push(query);
+                rows.push(variables);
+            }
         }
         BodyMode::Form => {
             for (i, field) in s.draft.body.form.iter().enumerate() {
@@ -789,24 +1016,26 @@ fn body(s: &State) -> El {
                             .w(size::PART_NAME_WIDTH)
                             .shrink(),
                         )
-                        .child(
+                        .child(part_kind(t, i, part.file))
+                        .child(if part.file {
+                            select_button(
+                                t,
+                                format!("part-file-{i}"),
+                                &part_file_name(&part.value),
+                                Action::ChoosePartFile(i),
+                            )
+                            .grow(1.0)
+                        } else {
                             field_input(
                                 t,
                                 format!("part-value-{i}"),
                                 &part.value,
-                                if part.file { "Choose file" } else { "Value" },
+                                "Value",
                                 t.fonts.mono,
                                 move |s: &mut State| &mut s.draft.body.parts[i].value,
                             )
-                            .grow(1.0),
-                        )
-                        .child(button(
-                            t,
-                            format!("part-file-{i}"),
-                            "Toggle file part",
-                            "F",
-                            Action::TogglePartFile(i),
-                        ))
+                            .grow(1.0)
+                        })
                         .child(button(
                             t,
                             format!("remove-part-{i}"),
@@ -890,7 +1119,6 @@ fn graphql_editor(
     s: &State,
     field: GraphqlField,
     edit: &TextEdit,
-    height: f32,
     accessor: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + Copy + 'static,
     highlighted_json: Option<&str>,
 ) -> El {
@@ -898,14 +1126,16 @@ fn graphql_editor(
     let spans = highlighted_json.map(|source| request_text_spans(s, source, "application/json"));
     col()
         .key(format!("{}-container", field.key))
-        .w_full()
+        .min_w(0.0)
         .gap(t.spacing.x_small)
         .child(text(field.label).font(t.fonts.small).color(t.text_muted))
         .child(
             row()
                 .key(field.key)
                 .w_full()
-                .h(height)
+                .min_w(0.0)
+                .px(t.spacing.small)
+                .py(t.spacing.x_small)
                 .radius(t.radii.small)
                 .fill(t.surface)
                 .border(t.metrics.hairline_border_width, t.border)
@@ -914,23 +1144,45 @@ fn graphql_editor(
                     t.metrics.focus_ring_gap,
                     t.focus_ring,
                 )
-                .child(
-                    TextArea::new(edit)
-                        .width(None)
-                        .rows(1)
-                        .max_height(height)
+                .child(rune::auto_grow(
+                    text_input(edit, t.fonts.mono)
+                        .key("input")
+                        .color(t.text)
+                        .caret(t.text, t.selection)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .spans(spans.unwrap_or_default())
-                        .placeholder(field.label)
+                        .placeholder(field.label, t.text_faint)
                         .on_edit(accessor)
                         .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                             text_nav::handle(accessor(s), ev) || commands::dispatch(s, ev, tx)
-                        })
-                        .build(&s.kit),
-                ),
+                        }),
+                    size::GRAPHQL_MIN_ROWS,
+                    size::GRAPHQL_MAX_ROWS,
+                )),
         )
 }
 
-fn select_button(t: &Theme, key: &'static str, value: &str, action: Action) -> El {
+/// How tall one GraphQL editor is: at least the minimum rows, growing with the longer text.
+fn graphql_editor_height(s: &State) -> f32 {
+    let rows = s
+        .draft
+        .body
+        .graphql_query
+        .text
+        .lines()
+        .count()
+        .max(s.draft.body.graphql_variables.text.lines().count())
+        .clamp(size::GRAPHQL_MIN_ROWS, size::GRAPHQL_MAX_ROWS);
+    s.theme.spacing.medium * 2.0 + rows as f32 * size::RAW_BODY_LINE_HEIGHT
+}
+
+/// Whether the body pane leaves each GraphQL editor room to sit side by side.
+fn graphql_side_by_side(t: &Theme, pane_width: f32) -> bool {
+    pane_width - 2.0 * t.spacing.large >= size::GRAPHQL_SIDE_BY_SIDE_WIDTH
+}
+
+fn select_button(t: &Theme, key: impl Into<String>, value: &str, action: Action) -> El {
     row()
         .key(key)
         .role("button")
@@ -992,6 +1244,52 @@ fn request_text_spans(s: &State, source: &str, content_type: &str) -> Vec<Span> 
         offset += document.line(line).len() + 1;
     }
     spans
+}
+
+/// The text/file choice of one multipart row. Rune's SegmentedControl hard-codes its segment
+/// keys, so two rows would share keys; these keyed chips keep each row addressable.
+fn part_kind(t: &Theme, index: usize, file: bool) -> El {
+    let option = |key: String, label: &'static str, active: bool, file: bool| {
+        row()
+            .key(key)
+            .role("radio")
+            .label(label)
+            .h(size::INPUT_HEIGHT)
+            .px(t.spacing.small)
+            .center()
+            .radius(t.radii.small)
+            .border(
+                t.metrics.hairline_border_width,
+                if active { t.accent } else { t.border },
+            )
+            .fill(if active { t.selection } else { t.bg.alpha(0.0) })
+            .hover(t.hover)
+            .focusable(true)
+            .focus_ring(
+                t.metrics.focus_ring_width,
+                t.metrics.focus_ring_gap,
+                t.focus_ring,
+            )
+            .child(text(label).font(t.fonts.small_medium).color(if active {
+                t.text
+            } else {
+                t.text_muted
+            }))
+            .on_press_tx(move |s, tx| effects::dispatch(s, Action::SetPartFile { index, file }, tx))
+    };
+    row().gap(t.spacing.x_small).children([
+        option(format!("part-kind-text-{index}"), "Text", !file, false),
+        option(format!("part-kind-file-{index}"), "File", file, true),
+    ])
+}
+
+/// The file part shows its chosen file's name, not the whole path.
+fn part_file_name(value: &TextEdit) -> String {
+    std::path::Path::new(&value.text)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Choose file…".into())
 }
 
 fn field_row(
