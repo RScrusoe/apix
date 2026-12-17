@@ -38,6 +38,20 @@ impl Node {
         matches!(self.kind, Kind::Request(_))
     }
 
+    pub fn is_folder(&self) -> bool {
+        matches!(self.kind, Kind::Folder)
+    }
+
+    /// Rows a person can drag to move: requests and folders, not whole collections.
+    pub fn is_draggable(&self) -> bool {
+        self.is_request() || self.is_folder()
+    }
+
+    /// Rows a drag can land inside: folders and collections.
+    pub fn is_container(&self) -> bool {
+        matches!(self.kind, Kind::Folder | Kind::Collection)
+    }
+
     pub fn request(&self) -> Option<&Request> {
         match &self.kind {
             Kind::Request(request) => Some(request),

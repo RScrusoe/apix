@@ -12,8 +12,8 @@ pub use error::{LoadWarning, StoreError};
 pub use load::{LoadedCollection, PathNode, load_collection};
 pub use ops::{
     create_folder, create_request, delete, duplicate_collection, duplicate_folder,
-    duplicate_request, move_item, rename, rename_collection, reorder, save_collection,
-    save_request,
+    duplicate_request, move_item, move_item_between, rename, rename_collection, reorder,
+    save_collection, save_request,
 };
 pub use slug::{slugify, unique_slug};
 

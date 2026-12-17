@@ -576,12 +576,16 @@ impl ExistsIn for PathBuf {
 fn read_order(dir: &Path) -> Vec<String> {
     let text = fs::read_to_string(dir.join("_folder.toml")).unwrap();
     let value: toml::Value = toml::from_str(&text).unwrap();
-    value["order"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect()
+    value
+        .get("order")
+        .and_then(|order| order.as_array())
+        .map(|order| {
+            order
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]
@@ -608,6 +612,42 @@ fn move_folder_moves_children_along() {
     let moved = move_item(dir.path(), &a, &b).unwrap();
     assert_eq!(moved, Path::new("b/a"));
     assert!(dir.path().join("b/a/r.toml").exists());
+}
+
+#[test]
+fn move_folder_between_collections_moves_its_files_and_updates_both_orders() {
+    let source = TempDir::new().unwrap();
+    let dest = TempDir::new().unwrap();
+    let a = create_folder(source.path(), Path::new(""), "A").unwrap();
+    create_request(source.path(), &a, &request("r")).unwrap();
+    let target = create_folder(dest.path(), Path::new(""), "Target").unwrap();
+    create_request(dest.path(), &target, &request("keep")).unwrap();
+    reorder(dest.path(), &target, vec!["keep".into()]).unwrap();
+    reorder(source.path(), Path::new(""), vec!["a".into()]).unwrap();
+    reorder(dest.path(), Path::new(""), vec!["target".into()]).unwrap();
+
+    let moved = move_item_between(source.path(), &a, dest.path(), &target).unwrap();
+
+    assert_eq!(moved, Path::new("target/a"));
+    assert!(!source.path().join("a").exists());
+    assert!(dest.path().join("target/a/r.toml").exists());
+    assert!(read_order(source.path()).is_empty());
+    assert_eq!(read_order(&dest.path().join("target")), ["keep", "a"]);
+}
+
+#[test]
+fn moving_a_folder_to_a_sibling_with_the_same_slug_gets_a_counter() {
+    let dir = TempDir::new().unwrap();
+    let left = create_folder(dir.path(), Path::new(""), "Left").unwrap();
+    let right = create_folder(dir.path(), Path::new(""), "Right").unwrap();
+    let inside_left = create_folder(dir.path(), &left, "Shared").unwrap();
+    create_folder(dir.path(), &right, "Shared").unwrap();
+
+    let moved = move_item(dir.path(), &inside_left, &right).unwrap();
+
+    assert_eq!(moved, Path::new("right/shared-2"));
+    assert!(dir.path().join("right/shared").is_dir());
+    assert!(dir.path().join("right/shared-2").is_dir());
 }
 
 #[test]

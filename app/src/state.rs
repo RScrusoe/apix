@@ -639,14 +639,14 @@ pub enum Action {
     CopyItem,
     CutItem,
     PasteItem,
-    RequestDragStart(String),
-    RequestDragTarget {
+    ItemDragStart(String),
+    ItemDragTarget {
         id: Option<String>,
         row: Option<usize>,
         side: crate::sidebar::DropSide,
     },
-    RequestDragPoint([f32; 2]),
-    RequestDragEnd(bool),
+    ItemDragPoint([f32; 2]),
+    ItemDragEnd(bool),
     SidebarWidth(f32),
     SidebarWidthSettled,
     SidebarWidthReset,
@@ -1544,20 +1544,20 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             sidebar::paste_selection(s);
             Vec::new()
         }
-        Action::RequestDragStart(id) => {
-            sidebar::request_drag_start(s, &id);
+        Action::ItemDragStart(id) => {
+            sidebar::item_drag_start(s, &id);
             Vec::new()
         }
-        Action::RequestDragTarget { id, row, side } => {
-            sidebar::request_drag_target(s, id.as_deref(), row, side);
+        Action::ItemDragTarget { id, row, side } => {
+            sidebar::item_drag_target(s, id.as_deref(), row, side);
             Vec::new()
         }
-        Action::RequestDragPoint(point) => {
-            sidebar::request_drag_point(s, point);
+        Action::ItemDragPoint(point) => {
+            sidebar::item_drag_point(s, point);
             Vec::new()
         }
-        Action::RequestDragEnd(cancelled) => {
-            sidebar::request_drag_end(s, cancelled);
+        Action::ItemDragEnd(cancelled) => {
+            sidebar::item_drag_end(s, cancelled);
             Vec::new()
         }
         Action::SidebarWidth(width) => {

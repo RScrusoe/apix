@@ -3066,6 +3066,136 @@ fn dragging_a_request_onto_a_sibling_reorders_the_sidebar_and_store() {
 }
 
 #[test]
+fn dragging_a_folder_onto_another_folder_nests_it_and_moves_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    apix_store::create_folder(&collection, std::path::Path::new(""), "archive").unwrap();
+    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
+    h.settle();
+    drag_row(&mut h, "Scratch/users", "Scratch/archive");
+    h.settle();
+
+    assert!(!collection.join("users").exists());
+    assert!(collection.join("archive/users/list.toml").exists());
+}
+
+#[test]
+fn dragging_a_folder_into_another_collection_moves_it_across() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    std::fs::create_dir_all(dir.path().join("collections/Other")).unwrap();
+    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
+    h.settle();
+    drag_row(&mut h, "Scratch/users", "Other");
+    h.settle();
+
+    assert!(!dir.path().join("collections/Scratch/users").exists());
+    assert!(
+        dir.path()
+            .join("collections/Other/users/list.toml")
+            .exists()
+    );
+    assert!(h.rt.state.sidebar.tree.contains("Other/users/list.toml"));
+}
+
+#[test]
+fn dragging_a_folder_between_siblings_reorders_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    apix_store::create_folder(&collection, std::path::Path::new(""), "zebra").unwrap();
+    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
+    h.settle();
+    drag_row(&mut h, "Scratch/zebra", "Scratch/ping.toml");
+    h.settle();
+
+    let loaded = apix_store::load_collection(&collection).unwrap();
+    let ordered: Vec<_> = loaded
+        .paths
+        .iter()
+        .map(|path| path.rel_path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        ordered.first().map(String::as_str),
+        Some("zebra"),
+        "{ordered:?}"
+    );
+}
+
+#[test]
+fn dropping_a_folder_onto_its_own_descendant_is_ignored_and_shows_no_indicator() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.click("Scratch/users");
+    assert!(h.rt.state.sidebar.tree.is_expanded("Scratch/users"));
+
+    let row_height = h.rt.state.theme.metrics.sidebar_row_height;
+    let (x, y) = h.rt.find("Scratch/users").unwrap();
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, y + row_height);
+    h.settle();
+    assert!(
+        !h.has("sidebar-drop-indicator"),
+        "a folder may not be dropped inside itself"
+    );
+    h.rt.pointer_up(x, y + row_height);
+    h.settle();
+
+    let collection = dir.path().join("collections/Scratch");
+    assert!(collection.join("users/list.toml").exists());
+    assert!(!collection.join("users/users").exists());
+}
+
+#[test]
+fn moving_a_folder_keeps_an_open_request_saving_to_the_new_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    apix_store::create_folder(&collection, std::path::Path::new(""), "archive").unwrap();
+    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
+    h.settle();
+    h.click("Scratch/users");
+    h.click("Scratch/users/list.toml");
+    assert_eq!(
+        h.rt.state.open.as_ref().map(|open| open.rel.as_str()),
+        Some("users/list.toml")
+    );
+
+    drag_row(&mut h, "Scratch/users", "Scratch/archive");
+    h.settle();
+    assert_eq!(
+        h.rt.state.open.as_ref().map(|open| open.rel.as_str()),
+        Some("archive/users/list.toml"),
+        "the open tab follows the moved folder"
+    );
+
+    h.click("url-field");
+    h.type_text("-edited");
+    h.chord('s');
+    let saved = std::fs::read_to_string(collection.join("archive/users/list.toml")).unwrap();
+    assert!(saved.contains("-edited"), "{saved}");
+    assert!(!collection.join("users").exists());
+}
+
+/// Drags a sidebar row onto another row, moving one row at a time like a person would.
+fn drag_row(h: &mut Harness, source: &str, target: &str) {
+    let index_of = |h: &Harness, id: &str| {
+        (0..h.rt.state.sidebar.tree.visible_len())
+            .find(|index| h.rt.state.sidebar.tree.visible_id(*index) == Some(id))
+            .unwrap_or_else(|| panic!("{id} is not visible"))
+    };
+    let row_height = h.rt.state.theme.metrics.sidebar_row_height;
+    let (from, to) = (index_of(h, source), index_of(h, target));
+    let (x, y) = h.rt.find(source).unwrap();
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, y + (to as f32 - from as f32) * row_height);
+    h.rt.pointer_up(x, y + (to as f32 - from as f32) * row_height);
+}
+
+#[test]
 fn undo_toast_restores_deleted_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());

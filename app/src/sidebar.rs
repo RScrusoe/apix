@@ -451,33 +451,40 @@ pub fn commit_rename(s: &mut State) {
     match apix_store::rename(&dir, Path::new(&node.rel), &new_name) {
         Ok(new_rel) => {
             let new_rel = new_rel.to_string_lossy().replace('\\', "/");
-            relocate_history(s, &node, &new_rel);
-            follow_open_request(s, &node, &new_rel, &new_name);
+            relocate_history(s, &node, &node.collection, &new_rel);
+            follow_open_request(s, &node, &node.collection, &new_rel, &new_name);
             reload_tree(s, Some(&node_id(&node.collection, &new_rel)));
         }
         Err(error) => s.notice = Some(format!("Could not rename: {error}").into()),
     }
 }
 
-fn relocate_history(s: &State, node: &Node, new_rel: &str) {
+fn relocate_history(s: &State, node: &Node, to_collection: &str, new_rel: &str) {
     let Some(paths) = &s.paths else { return };
     let (from, to) = if node.is_request() {
         (
             paths.history_file(&node.collection, &node.rel),
-            paths.history_file(&node.collection, new_rel),
+            paths.history_file(to_collection, new_rel),
         )
     } else {
         (
             paths.history_dir(&node.collection, &node.rel),
-            paths.history_dir(&node.collection, new_rel),
+            paths.history_dir(to_collection, new_rel),
         )
     };
     let _ = history::relocate(&from, &to);
 }
 
-/// Every open request keeps its place when it, or a folder above it, is renamed.
-fn follow_open_request(s: &mut State, node: &Node, new_rel: &str, new_name: &str) {
+/// Every open request keeps its place when it, or a folder above it, is moved or renamed.
+fn follow_open_request(
+    s: &mut State,
+    node: &Node,
+    to_collection: &str,
+    new_rel: &str,
+    new_name: &str,
+) {
     let collection = node.collection.clone();
+    let destination = to_collection.to_string();
     let (old_rel, is_request) = (node.rel.clone(), node.is_request());
     let prefix = format!("{}/", node.rel);
     crate::tabs::for_each_open(s, |open| {
@@ -485,11 +492,13 @@ fn follow_open_request(s: &mut State, node: &Node, new_rel: &str, new_name: &str
             return;
         }
         if open.rel == old_rel {
+            open.collection = destination.clone();
             open.rel = new_rel.to_string();
             if is_request {
                 open.saved.name = new_name.to_string();
             }
         } else if let Some(rest) = open.rel.strip_prefix(&prefix) {
+            open.collection = destination.clone();
             open.rel = format!("{new_rel}/{rest}");
         }
     });
@@ -668,25 +677,32 @@ pub fn paste_selection(s: &mut State) {
         let Some(node) = s.sidebar.tree.get(id).cloned() else {
             continue;
         };
-        if node.collection != target.collection || node.kind == Kind::Collection {
+        if node.kind == Kind::Collection {
             continue;
         }
-        let dir = paths.collection_dir(&node.collection);
+        let source_dir = paths.collection_dir(&node.collection);
+        let destination_dir = paths.collection_dir(&target.collection);
         let source = Path::new(&node.rel);
         let result = match &clipboard {
-            Clipboard::Cut(_) => apix_store::move_item(&dir, source, Path::new(&destination)),
+            Clipboard::Cut(_) => apix_store::move_item_between(
+                &source_dir,
+                source,
+                &destination_dir,
+                Path::new(&destination),
+            ),
             Clipboard::Copy(_) => {
                 let duplicate = if node.is_request() {
-                    apix_store::duplicate_request(&dir, source)
+                    apix_store::duplicate_request(&source_dir, source)
                 } else {
-                    apix_store::duplicate_folder(&dir, source)
+                    apix_store::duplicate_folder(&source_dir, source)
                 };
                 duplicate.and_then(|copy| {
-                    if copy.parent() == Some(Path::new(&destination)) {
-                        Ok(copy)
-                    } else {
-                        apix_store::move_item(&dir, &copy, Path::new(&destination))
-                    }
+                    apix_store::move_item_between(
+                        &source_dir,
+                        &copy,
+                        &destination_dir,
+                        Path::new(&destination),
+                    )
                 })
             }
         };
@@ -694,8 +710,8 @@ pub fn paste_selection(s: &mut State) {
             Ok(new_rel) => {
                 let new_rel = new_rel.to_string_lossy().replace('\\', "/");
                 if matches!(clipboard, Clipboard::Cut(_)) {
-                    relocate_history(s, &node, &new_rel);
-                    follow_open_request(s, &node, &new_rel, &node.name);
+                    relocate_history(s, &node, &target.collection, &new_rel);
+                    follow_open_request(s, &node, &target.collection, &new_rel, &node.name);
                 }
                 first_new.get_or_insert_with(|| node_id(&node.collection, &new_rel));
                 request_reload(s, first_new.as_deref());
@@ -742,7 +758,7 @@ pub fn collapse_children(s: &mut State) {
     }
 }
 
-/// Where a dragged request would land relative to the row under the pointer.
+/// Where a dragged row would land relative to the row under the pointer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DropSide {
     Before,
@@ -752,8 +768,54 @@ pub enum DropSide {
     Into,
 }
 
-pub fn request_drag_start(s: &mut State, id: &str) {
-    if s.sidebar.tree.get(id).is_some_and(Node::is_request) {
+/// The container a drop lands in, and its collection.
+fn drop_destination(target: &Node, side: DropSide) -> (String, String) {
+    let rel = match side {
+        DropSide::Into => target.container_rel(),
+        _ => match target.kind {
+            Kind::Collection => String::new(),
+            _ => target
+                .rel
+                .rsplit_once('/')
+                .map_or(String::new(), |(parent, _)| parent.to_string()),
+        },
+    };
+    (target.collection.clone(), rel)
+}
+
+/// Whether `target`/`side` is a legal landing place for `source`: not itself, not inside
+/// its own subtree, and a request stays in its collection.
+pub fn drop_is_valid(
+    tree: &TreeModel<Node>,
+    source_id: &str,
+    target_id: &str,
+    side: DropSide,
+) -> bool {
+    let (Some(source), Some(target)) = (tree.get(source_id), tree.get(target_id)) else {
+        return false;
+    };
+    if source_id == target_id || source.kind == Kind::Collection {
+        return false;
+    }
+    let (collection, rel) = drop_destination(target, side);
+    if source.is_request() && collection != source.collection {
+        return false;
+    }
+    if source.kind == Kind::Folder
+        && collection == source.collection
+        && (rel == source.rel || rel.starts_with(&format!("{}/", source.rel)))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn item_drag_start(s: &mut State, id: &str) {
+    if s.sidebar
+        .tree
+        .get(id)
+        .is_some_and(|node| node.is_request() || node.kind == Kind::Folder)
+    {
         s.sidebar.drag_source = Some(id.to_string());
         s.sidebar.drag_target = Some(id.to_string());
         s.sidebar.drag_row = None;
@@ -761,22 +823,17 @@ pub fn request_drag_start(s: &mut State, id: &str) {
     }
 }
 
-pub fn request_drag_point(s: &mut State, point: [f32; 2]) {
+pub fn item_drag_point(s: &mut State, point: [f32; 2]) {
     s.sidebar.drag_point = Some(point);
 }
 
-pub fn request_drag_target(
-    s: &mut State,
-    target: Option<&str>,
-    row: Option<usize>,
-    side: DropSide,
-) {
+pub fn item_drag_target(s: &mut State, target: Option<&str>, row: Option<usize>, side: DropSide) {
     s.sidebar.drag_target = target.map(str::to_string);
     s.sidebar.drag_row = row;
     s.sidebar.drag_side = side;
 }
 
-pub fn request_drag_end(s: &mut State, cancelled: bool) {
+pub fn item_drag_end(s: &mut State, cancelled: bool) {
     let source_id = s.sidebar.drag_source.take();
     let target_id = s.sidebar.drag_target.take();
     let side = s.sidebar.drag_side;
@@ -784,11 +841,14 @@ pub fn request_drag_end(s: &mut State, cancelled: bool) {
     s.sidebar.drag_row = None;
     s.sidebar.drag_side = DropSide::default();
     if !cancelled && let (Some(source), Some(target)) = (source_id, target_id) {
-        drop_request(s, &source, &target, side);
+        drop_item(s, &source, &target, side);
     }
 }
 
-fn drop_request(s: &mut State, source_id: &str, target_id: &str, side: DropSide) {
+fn drop_item(s: &mut State, source_id: &str, target_id: &str, side: DropSide) {
+    if !drop_is_valid(&s.sidebar.tree, source_id, target_id, side) {
+        return;
+    }
     let (Some(source), Some(target), Some(paths)) = (
         s.sidebar.tree.get(source_id).cloned(),
         s.sidebar.tree.get(target_id).cloned(),
@@ -796,29 +856,31 @@ fn drop_request(s: &mut State, source_id: &str, target_id: &str, side: DropSide)
     ) else {
         return;
     };
-    if !source.is_request() || source_id == target_id || source.collection != target.collection {
-        return;
-    }
-
+    let (destination_collection, destination) = drop_destination(&target, side);
     let source_parent = source.container_rel();
     let target_is_request = target.is_request();
-    let destination = target.container_rel();
     flush_autosave(s);
-    let dir = paths.collection_dir(&source.collection);
-    let moved = match apix_store::move_item(&dir, Path::new(&source.rel), Path::new(&destination)) {
+    let source_dir = paths.collection_dir(&source.collection);
+    let destination_dir = paths.collection_dir(&destination_collection);
+    let moved = match apix_store::move_item_between(
+        &source_dir,
+        Path::new(&source.rel),
+        &destination_dir,
+        Path::new(&destination),
+    ) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(error) => {
-            s.notice = Some(format!("Could not move request: {error}").into());
+            s.notice = Some(format!("Could not move {}: {error}", source.name).into());
             return;
         }
     };
-    if source_parent != destination {
-        relocate_history(s, &source, &moved);
-        follow_open_request(s, &source, &moved, &source.name);
+    if source_parent != destination || source.collection != destination_collection {
+        relocate_history(s, &source, &destination_collection, &moved);
+        follow_open_request(s, &source, &destination_collection, &moved, &source.name);
     }
 
     if target_is_request {
-        let parent_id = node_id(&target.collection, &destination);
+        let parent_id = node_id(&destination_collection, &destination);
         let mut order: Vec<String> = s
             .sidebar
             .tree
@@ -841,17 +903,23 @@ fn drop_request(s: &mut State, source_id: &str, target_id: &str, side: DropSide)
             _ => at,
         };
         order.insert(at.min(order.len()), new_slug);
-        if let Err(error) = apix_store::reorder(&dir, Path::new(&destination), order) {
-            s.notice = Some(format!("Could not reorder requests: {error}").into());
+        if let Err(error) = apix_store::reorder(&destination_dir, Path::new(&destination), order) {
+            s.notice = Some(format!("Could not reorder: {error}").into());
             return;
         }
     }
 
-    let moved_id = node_id(&source.collection, &moved);
-    reload_tree(s, Some(&moved_id));
-    if s.open.as_ref().is_some_and(|open| open.id() == moved_id) {
-        s.sidebar.tree.select(&moved_id);
-    }
+    let moved_id = node_id(&destination_collection, &moved);
+    let select = match &s.open {
+        Some(open)
+            if open.collection == destination_collection
+                && (open.rel == moved || open.rel.starts_with(&format!("{moved}/"))) =>
+        {
+            open.id()
+        }
+        _ => moved_id,
+    };
+    reload_tree(s, Some(&select));
 }
 
 fn item_slug(node: &Node) -> String {
@@ -1285,9 +1353,9 @@ mod tests {
     #[test]
     fn dragging_a_request_over_a_folder_moves_it_and_preserves_nested_navigation() {
         let (dir, mut s) = loaded();
-        request_drag_start(&mut s, "Scratch/ping.toml");
-        request_drag_target(&mut s, Some("Scratch/users"), None, DropSide::Into);
-        request_drag_end(&mut s, false);
+        item_drag_start(&mut s, "Scratch/ping.toml");
+        item_drag_target(&mut s, Some("Scratch/users"), None, DropSide::Into);
+        item_drag_end(&mut s, false);
         assert!(!dir.path().join("collections/Scratch/ping.toml").exists());
         assert!(
             dir.path()
@@ -1308,9 +1376,9 @@ mod tests {
         )
         .unwrap();
         load_workspace(&mut s);
-        request_drag_start(&mut s, "Scratch/zulu.toml");
-        request_drag_target(&mut s, Some("Scratch/ping.toml"), None, DropSide::Before);
-        request_drag_end(&mut s, false);
+        item_drag_start(&mut s, "Scratch/zulu.toml");
+        item_drag_target(&mut s, Some("Scratch/ping.toml"), None, DropSide::Before);
+        item_drag_end(&mut s, false);
         let loaded = apix_store::load_collection(&root).unwrap();
         let ordered: Vec<_> = loaded
             .paths
@@ -1319,6 +1387,121 @@ mod tests {
             .collect();
         assert_eq!(ordered.first().map(String::as_str), Some("zulu.toml"));
         assert!(s.sidebar.tree.contains("Scratch/zulu.toml"));
+    }
+
+    #[test]
+    fn dragging_a_folder_onto_a_folder_moves_it_and_its_contents() {
+        let (dir, mut s) = loaded();
+        let scratch = Paths::under(dir.path()).collection_dir("Scratch");
+        apix_store::create_folder(&scratch, Path::new(""), "archive").unwrap();
+        load_workspace(&mut s);
+
+        item_drag_start(&mut s, "Scratch/users");
+        item_drag_target(&mut s, Some("Scratch/archive"), None, DropSide::Into);
+        item_drag_end(&mut s, false);
+
+        assert!(!dir.path().join("collections/Scratch/users").exists());
+        assert!(
+            dir.path()
+                .join("collections/Scratch/archive/users/list.toml")
+                .exists()
+        );
+        assert!(s.sidebar.tree.contains("Scratch/archive/users"));
+    }
+
+    #[test]
+    fn dragging_a_folder_into_another_collection_moves_it_across() {
+        let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.workspace().join("Other")).unwrap();
+        load_workspace(&mut s);
+
+        item_drag_start(&mut s, "Scratch/users");
+        item_drag_target(&mut s, Some("Other"), None, DropSide::Into);
+        item_drag_end(&mut s, false);
+
+        assert!(!dir.path().join("collections/Scratch/users").exists());
+        assert!(
+            dir.path()
+                .join("collections/Other/users/list.toml")
+                .exists()
+        );
+        assert!(s.sidebar.tree.contains("Other/users"));
+    }
+
+    #[test]
+    fn dragging_a_folder_between_siblings_reorders_the_folder_order() {
+        let (dir, mut s) = loaded();
+        let scratch = Paths::under(dir.path()).collection_dir("Scratch");
+        apix_store::create_folder(&scratch, Path::new(""), "zebra").unwrap();
+        load_workspace(&mut s);
+
+        item_drag_start(&mut s, "Scratch/zebra");
+        item_drag_target(&mut s, Some("Scratch/ping.toml"), None, DropSide::Before);
+        item_drag_end(&mut s, false);
+
+        let loaded = apix_store::load_collection(&scratch).unwrap();
+        let ordered: Vec<_> = loaded
+            .paths
+            .iter()
+            .map(|path| path.rel_path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(ordered.first().map(String::as_str), Some("zebra"));
+    }
+
+    #[test]
+    fn a_folder_cannot_be_dropped_into_its_own_descendant() {
+        let (dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch/users", true);
+
+        assert!(!drop_is_valid(
+            &s.sidebar.tree,
+            "Scratch/users",
+            "Scratch/users/list.toml",
+            DropSide::After
+        ));
+        item_drag_start(&mut s, "Scratch/users");
+        item_drag_target(
+            &mut s,
+            Some("Scratch/users/list.toml"),
+            None,
+            DropSide::After,
+        );
+        item_drag_end(&mut s, false);
+
+        assert!(
+            dir.path()
+                .join("collections/Scratch/users/list.toml")
+                .exists()
+        );
+        assert!(!dir.path().join("collections/Scratch/users/users").exists());
+    }
+
+    #[test]
+    fn moving_a_folder_keeps_an_open_request_and_its_history_on_the_new_path() {
+        let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
+        let scratch = paths.collection_dir("Scratch");
+        apix_store::create_folder(&scratch, Path::new(""), "archive").unwrap();
+        load_workspace(&mut s);
+        s.sidebar.tree.set_expanded("Scratch/users", true);
+        open_node(&mut s, "Scratch/users/list.toml");
+        std::fs::create_dir_all(paths.history_dir("Scratch", "users")).unwrap();
+        std::fs::write(paths.history_file("Scratch", "users/list.toml"), "[]").unwrap();
+
+        item_drag_start(&mut s, "Scratch/users");
+        item_drag_target(&mut s, Some("Scratch/archive"), None, DropSide::Into);
+        item_drag_end(&mut s, false);
+
+        let open = s.open.as_ref().unwrap();
+        assert_eq!(open.rel, "archive/users/list.toml");
+        assert!(scratch.join("archive/users/list.toml").exists());
+        assert!(
+            paths
+                .history_file("Scratch", "archive/users/list.toml")
+                .exists()
+        );
+        assert!(!paths.history_file("Scratch", "users/list.toml").exists());
     }
 
     #[test]
@@ -1424,6 +1607,27 @@ mod tests {
         assert!(
             dir.path()
                 .join("collections/Scratch/users/ping.toml")
+                .exists()
+        );
+        assert!(s.sidebar.clipboard.is_none());
+    }
+
+    #[test]
+    fn cut_paste_moves_a_folder_into_another_collection() {
+        let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.workspace().join("Other")).unwrap();
+        load_workspace(&mut s);
+        s.sidebar.tree.set_expanded("Scratch", true);
+        s.sidebar.tree.select("Scratch/users");
+        copy_selection(&mut s, true);
+        s.sidebar.tree.select("Other");
+        paste_selection(&mut s);
+
+        assert!(!dir.path().join("collections/Scratch/users").exists());
+        assert!(
+            dir.path()
+                .join("collections/Other/users/list.toml")
                 .exists()
         );
         assert!(s.sidebar.clipboard.is_none());

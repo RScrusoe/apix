@@ -416,7 +416,10 @@ fn build_row(s: &State, i: usize) -> El {
     let renaming = s.sidebar.rename.as_deref() == Some(r.id);
     let active = s.open.as_ref().is_some_and(|open| open.id() == id);
     let drag_target = s.sidebar.drag_target.as_deref() == Some(id.as_str())
-        && s.sidebar.drag_source.as_deref() != Some(id.as_str());
+        && s.sidebar.drag_source.as_deref() != Some(id.as_str())
+        && s.sidebar.drag_source.as_deref().is_some_and(|source| {
+            crate::sidebar::drop_is_valid(&s.sidebar.tree, source, &id, s.sidebar.drag_side)
+        });
     let marked = s.sidebar.marked.iter().any(|marked| marked == &id);
     let fill = if active {
         t.selection
@@ -476,7 +479,7 @@ fn build_row(s: &State, i: usize) -> El {
             tx,
         )
     });
-    if node.is_request() {
+    if node.is_draggable() {
         let drag_id = id;
         let row_height = t.metrics.sidebar_row_height;
         let dragging = s.sidebar.drag_source.as_deref() == Some(drag_id.as_str());
@@ -486,11 +489,11 @@ fn build_row(s: &State, i: usize) -> El {
             .on_drag(
                 move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
                     Phase::Down => {
-                        effects::dispatch(s, Action::RequestDragStart(drag_id.clone()), tx);
-                        effects::dispatch(s, Action::RequestDragPoint(drag.window_point()), tx);
+                        effects::dispatch(s, Action::ItemDragStart(drag_id.clone()), tx);
+                        effects::dispatch(s, Action::ItemDragPoint(drag.window_point()), tx);
                     }
                     Phase::Move => {
-                        effects::dispatch(s, Action::RequestDragPoint(drag.window_point()), tx);
+                        effects::dispatch(s, Action::ItemDragPoint(drag.window_point()), tx);
                         let delta = (drag.dy / row_height).round() as isize;
                         let target_row = (i as isize + delta)
                             .clamp(0, s.sidebar.tree.visible_len().saturating_sub(1) as isize)
@@ -499,7 +502,7 @@ fn build_row(s: &State, i: usize) -> El {
                         let into_folder = target
                             .as_deref()
                             .and_then(|id| s.sidebar.tree.get(id))
-                            .is_some_and(|node| !node.is_request());
+                            .is_some_and(Node::is_container);
                         let side = if into_folder {
                             DropSide::Into
                         } else if delta > 0 {
@@ -509,7 +512,7 @@ fn build_row(s: &State, i: usize) -> El {
                         };
                         effects::dispatch(
                             s,
-                            Action::RequestDragTarget {
+                            Action::ItemDragTarget {
                                 id: target,
                                 row: Some(target_row),
                                 side,
@@ -517,7 +520,7 @@ fn build_row(s: &State, i: usize) -> El {
                             tx,
                         );
                     }
-                    Phase::Up => effects::dispatch(s, Action::RequestDragEnd(drag.cancelled()), tx),
+                    Phase::Up => effects::dispatch(s, Action::ItemDragEnd(drag.cancelled()), tx),
                 },
             );
     }
@@ -530,7 +533,10 @@ fn drop_indicator(s: &State, t: &crate::theme::Theme) -> Option<El> {
     let row = s.sidebar.drag_row?;
     let source = s.sidebar.drag_source.as_deref()?;
     let target = s.sidebar.drag_target.as_deref()?;
-    if source == target || s.sidebar.drag_side == DropSide::Into {
+    if source == target
+        || s.sidebar.drag_side == DropSide::Into
+        || !crate::sidebar::drop_is_valid(&s.sidebar.tree, source, target, s.sidebar.drag_side)
+    {
         return None;
     }
     let y = t.spacing.small

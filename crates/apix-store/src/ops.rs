@@ -263,9 +263,21 @@ pub fn move_item(
     rel_path: &Path,
     new_parent_rel: &Path,
 ) -> Result<PathBuf, StoreError> {
-    let path = existing_item(root, rel_path)?;
-    let new_parent = existing_dir(root, new_parent_rel)?;
-    let old_parent = path.parent().unwrap_or(root).to_path_buf();
+    move_item_between(root, rel_path, root, new_parent_rel)
+}
+
+/// Moves an item from one collection tree into a folder of another (or the same) one,
+/// appending it to the destination's order when one exists. Returns the new relative path
+/// inside `dest_root`.
+pub fn move_item_between(
+    source_root: &Path,
+    rel_path: &Path,
+    dest_root: &Path,
+    new_parent_rel: &Path,
+) -> Result<PathBuf, StoreError> {
+    let path = existing_item(source_root, rel_path)?;
+    let new_parent = existing_dir(dest_root, new_parent_rel)?;
+    let old_parent = path.parent().unwrap_or(source_root).to_path_buf();
     if path.is_dir() && new_parent.starts_with(&path) {
         return Err(StoreError::MoveIntoSelf(rel_path.to_path_buf()));
     }
