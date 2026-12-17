@@ -171,6 +171,40 @@ pub fn duplicate_folder(root: &Path, rel_path: &Path) -> Result<PathBuf, StoreEr
     Ok(new_rel)
 }
 
+/// Renames a top-level collection directory and its stored display name.
+/// Returns the new collection directory name.
+pub fn rename_collection(
+    root: &Path,
+    collection: &str,
+    new_name: &str,
+) -> Result<PathBuf, StoreError> {
+    rename(root, Path::new(collection), new_name)
+}
+
+/// Duplicates a top-level collection with its whole tree under a unique `<name> copy`
+/// name. Returns the new collection directory name.
+pub fn duplicate_collection(root: &Path, collection: &str) -> Result<PathBuf, StoreError> {
+    let path = existing_dir(root, Path::new(collection))?;
+    let loaded = load_collection(&path)?;
+    let taken = taken_slugs(root)?;
+    let base = format!("{} copy", loaded.collection.name);
+    let mut name = base.clone();
+    let mut suffix = 2;
+    while taken.contains(&slugify(&name).to_lowercase()) {
+        name = format!("{base} {suffix}");
+        suffix += 1;
+    }
+    let slug = unique_slug(&name, &taken);
+    save_collection(
+        &root.join(&slug),
+        &Collection {
+            name,
+            items: loaded.collection.items,
+        },
+    )?;
+    Ok(PathBuf::from(slug))
+}
+
 pub fn create_folder(root: &Path, parent_rel: &Path, name: &str) -> Result<PathBuf, StoreError> {
     let parent = existing_dir(root, parent_rel)?;
     let slug = unique_slug(name, &taken_slugs(&parent)?);

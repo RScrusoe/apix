@@ -352,6 +352,56 @@ pub fn ensure_tab_for_open(s: &mut State, id: &str) {
     }
 }
 
+/// Applies `f` to the request in the editor and to every parked tab's request, so a rename
+/// or a move follows into tabs that are not showing.
+pub fn for_each_open(s: &mut State, mut f: impl FnMut(&mut OpenRequest)) {
+    if let Some(open) = s.open.as_mut() {
+        f(open);
+    }
+    let active = s.active_tab;
+    for (index, tab) in s.tabs.iter_mut().enumerate() {
+        if index == active {
+            continue;
+        }
+        if let Some(open) = tab.open.as_mut() {
+            f(open);
+        }
+    }
+}
+
+/// Applies `f` to every tab's environment file path, the one in the editor included.
+pub fn for_each_environment_path(s: &mut State, mut f: impl FnMut(&mut std::path::PathBuf)) {
+    if let Some(path) = s.environment_path.as_mut() {
+        f(path);
+    }
+    let active = s.active_tab;
+    for (index, tab) in s.tabs.iter_mut().enumerate() {
+        if index == active {
+            continue;
+        }
+        if let Some(path) = tab.environment_path.as_mut() {
+            f(path);
+        }
+    }
+}
+
+/// Unbinds the request from the editor and from parked tabs where `affected` says so.
+pub fn forget_open(s: &mut State, mut affected: impl FnMut(&OpenRequest) -> bool) {
+    if s.open.as_ref().is_some_and(&mut affected) {
+        s.open = None;
+        s.autosave = None;
+    }
+    let active = s.active_tab;
+    for (index, tab) in s.tabs.iter_mut().enumerate() {
+        if index == active {
+            continue;
+        }
+        if tab.open.as_ref().is_some_and(&mut affected) {
+            tab.open = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

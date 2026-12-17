@@ -376,8 +376,7 @@ fn creation_target(s: &State) -> Option<Target> {
 }
 
 pub fn begin_rename(s: &mut State) {
-    let Some(node) = s.sidebar.cursor().filter(|n| n.kind != Kind::Collection) else {
-        s.notice = Some("Collections cannot be renamed yet".into());
+    let Some(node) = s.sidebar.cursor() else {
         return;
     };
     let (id, name) = (node.id(), node.name.clone());
@@ -410,17 +409,26 @@ pub fn commit_rename(s: &mut State) {
         cancel_rename(s);
         return;
     }
-    let parent = match node.rel.rsplit_once('/') {
-        Some((parent, _)) => node_id(&node.collection, parent),
-        None => node.collection.clone(),
+    let is_collection = node.kind == Kind::Collection;
+    let parent = if is_collection {
+        None
+    } else {
+        Some(match node.rel.rsplit_once('/') {
+            Some((parent, _)) => node_id(&node.collection, parent),
+            None => node.collection.clone(),
+        })
     };
-    let taken = s.sidebar.tree.children(Some(&parent)).any(|sibling_id| {
-        sibling_id != id
-            && s.sidebar
-                .tree
-                .get(sibling_id)
-                .is_some_and(|sibling| sibling.name.eq_ignore_ascii_case(&new_name))
-    });
+    let taken = s
+        .sidebar
+        .tree
+        .children(parent.as_deref())
+        .any(|sibling_id| {
+            sibling_id != id
+                && s.sidebar
+                    .tree
+                    .get(sibling_id)
+                    .is_some_and(|sibling| sibling.name.eq_ignore_ascii_case(&new_name))
+        });
     if taken {
         s.notice = Some(format!("A \"{new_name}\" already exists here").into());
         return;
@@ -428,6 +436,17 @@ pub fn commit_rename(s: &mut State) {
     s.sidebar.rename = None;
     s.sidebar.rename_edit.focused = false;
     flush_autosave(s);
+    if is_collection {
+        match apix_store::rename_collection(paths.workspace(), &node.collection, &new_name) {
+            Ok(new_dir) => {
+                let new_dir = new_dir.to_string_lossy().into_owned();
+                follow_collection_rename(s, &node.collection, &new_dir);
+                reload_tree(s, Some(&new_dir));
+            }
+            Err(error) => s.notice = Some(format!("Could not rename: {error}").into()),
+        }
+        return;
+    }
     let dir = paths.collection_dir(&node.collection);
     match apix_store::rename(&dir, Path::new(&node.rel), &new_name) {
         Ok(new_rel) => {
@@ -456,45 +475,64 @@ fn relocate_history(s: &State, node: &Node, new_rel: &str) {
     let _ = history::relocate(&from, &to);
 }
 
-/// The open request keeps its place when it, or a folder above it, is renamed.
+/// Every open request keeps its place when it, or a folder above it, is renamed.
 fn follow_open_request(s: &mut State, node: &Node, new_rel: &str, new_name: &str) {
-    let Some(open) = s.open.as_mut().filter(|o| o.collection == node.collection) else {
+    let collection = node.collection.clone();
+    let (old_rel, is_request) = (node.rel.clone(), node.is_request());
+    let prefix = format!("{}/", node.rel);
+    crate::tabs::for_each_open(s, |open| {
+        if open.collection != collection {
+            return;
+        }
+        if open.rel == old_rel {
+            open.rel = new_rel.to_string();
+            if is_request {
+                open.saved.name = new_name.to_string();
+            }
+        } else if let Some(rest) = open.rel.strip_prefix(&prefix) {
+            open.rel = format!("{new_rel}/{rest}");
+        }
+    });
+}
+
+/// A renamed collection takes its open requests, history and environments with it.
+fn follow_collection_rename(s: &mut State, old: &str, new: &str) {
+    let Some(paths) = s.paths.clone() else {
         return;
     };
-    if open.rel == node.rel {
-        open.rel = new_rel.to_string();
-        open.saved.name = new_name.to_string();
-    } else if let Some(rest) = open.rel.strip_prefix(&format!("{}/", node.rel)) {
-        open.rel = format!("{new_rel}/{rest}");
+    let old_history = paths.history_dir(old, "");
+    let new_history = paths.history_dir(new, "");
+    let _ = history::relocate(&old_history, &new_history);
+    let old_env = paths.environments_file(old);
+    let new_env = paths.environments_file(new);
+    if old_env.exists()
+        && let Some(parent) = new_env.parent()
+    {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::rename(&old_env, &new_env);
     }
+    crate::tabs::for_each_open(s, |open| {
+        if open.collection == old {
+            open.collection = new.to_string();
+        }
+    });
+    crate::tabs::for_each_environment_path(s, |path| {
+        if *path == old_env {
+            *path = new_env.clone();
+        }
+    });
 }
 
 pub fn begin_delete(s: &mut State) {
-    let deletable: Vec<String> = s
-        .sidebar
-        .selection()
-        .into_iter()
-        .filter(|id| {
-            s.sidebar
-                .tree
-                .get(id)
-                .is_some_and(|node| node.kind != Kind::Collection)
-        })
-        .collect();
+    let deletable = s.sidebar.selection();
     if deletable.is_empty() {
-        if s.sidebar.cursor().is_some() {
-            s.notice = Some("Collections cannot be deleted yet".into());
-        }
         return;
     }
     delete(s, deletable);
 }
 
 pub fn open_context_menu(s: &mut State, id: &str, point: PointerPress) {
-    let Some(node) = s.sidebar.tree.get(id) else {
-        return;
-    };
-    if node.kind == Kind::Collection {
+    if s.sidebar.tree.get(id).is_none() {
         return;
     }
     s.sidebar.tree.select(id);
@@ -524,19 +562,23 @@ pub fn duplicate_context_item(s: &mut State) {
         let Some(node) = s.sidebar.tree.get(&id).cloned() else {
             continue;
         };
-        if node.kind == Kind::Collection {
-            continue;
-        }
-        let dir = paths.collection_dir(&node.collection);
-        let result = if node.is_request() {
-            apix_store::duplicate_request(&dir, Path::new(&node.rel))
+        let result = if node.kind == Kind::Collection {
+            apix_store::duplicate_collection(paths.workspace(), &node.collection)
+                .map(|dir| dir.to_string_lossy().into_owned())
         } else {
-            apix_store::duplicate_folder(&dir, Path::new(&node.rel))
+            let dir = paths.collection_dir(&node.collection);
+            let duplicated = if node.is_request() {
+                apix_store::duplicate_request(&dir, Path::new(&node.rel))
+            } else {
+                apix_store::duplicate_folder(&dir, Path::new(&node.rel))
+            };
+            duplicated.map(|rel| {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                node_id(&node.collection, &rel)
+            })
         };
         match result {
-            Ok(rel) => {
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                let duplicate_id = node_id(&node.collection, &rel);
+            Ok(duplicate_id) => {
                 if node.is_request() {
                     first_request.get_or_insert_with(|| duplicate_id.clone());
                 }
@@ -840,10 +882,17 @@ fn delete(s: &mut State, ids: Vec<String>) {
         let Some(node) = s.sidebar.tree.get(id).cloned() else {
             continue;
         };
+        // A collection is a top-level folder: trash it as the whole item under no parent,
+        // so restoring puts the directory back under the workspace root.
+        let (collection, rel) = if node.kind == Kind::Collection {
+            (String::new(), node.collection.clone())
+        } else {
+            (node.collection.clone(), node.rel.clone())
+        };
         match crate::trash::trash(
             &paths,
-            &node.collection,
-            &node.rel,
+            &collection,
+            &rel,
             &node.name,
             node.is_request(),
             now,
@@ -858,14 +907,7 @@ fn delete(s: &mut State, ids: Vec<String>) {
                 continue;
             }
         }
-        let was_open = s.open.as_ref().is_some_and(|open| {
-            open.collection == node.collection
-                && (open.rel == node.rel || open.rel.starts_with(&format!("{}/", node.rel)))
-        });
-        if was_open {
-            s.open = None;
-            s.autosave = None;
-        }
+        crate::tabs::forget_open(s, |open| open_is_under(open, &node));
     }
     if deleted == 0 {
         return;
@@ -892,6 +934,18 @@ fn delete(s: &mut State, ids: Vec<String>) {
         .map(str::to_string);
     if let Some(id) = neighbor {
         s.sidebar.tree.select(&id);
+    }
+}
+
+/// Whether an open request lives in the deleted row: the row itself, inside a deleted
+/// folder, or anywhere in a deleted collection.
+fn open_is_under(open: &OpenRequest, node: &Node) -> bool {
+    if open.collection != node.collection {
+        return false;
+    }
+    match node.kind {
+        Kind::Collection => true,
+        _ => open.rel == node.rel || open.rel.starts_with(&format!("{}/", node.rel)),
     }
 }
 
@@ -1434,15 +1488,61 @@ mod tests {
     }
 
     #[test]
-    fn collections_refuse_rename_and_delete_with_a_notice() {
-        let (_dir, mut s) = loaded();
+    fn a_collection_renames_keeping_open_requests_and_history() {
+        let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
+        s.sidebar.tree.set_expanded("Scratch", true);
+        open_node(&mut s, "Scratch/ping.toml");
+        s.history.push(
+            crate::history::Entry {
+                at: 1,
+                reply: scenes::sample_reply(),
+                truncated: false,
+            },
+            5,
+        );
+        crate::history::save(&paths.history_file("Scratch", "ping.toml"), &s.history).unwrap();
+
         s.sidebar.tree.select("Scratch");
         begin_rename(&mut s);
-        assert!(s.sidebar.rename.is_none() && s.notice.is_some());
-        s.notice = None;
+        assert!(s.sidebar.rename.is_some());
+        s.sidebar.rename_edit = TextEdit::new("Playground");
+        commit_rename(&mut s);
+
+        assert!(paths.collection_dir("playground").is_dir());
+        assert!(!paths.collection_dir("Scratch").exists());
+        assert_eq!(s.open.as_ref().unwrap().collection, "playground");
+        assert_eq!(cursor_id(&s), "playground");
+        assert!(
+            paths
+                .history_dir("playground", "")
+                .join("ping.json")
+                .exists(),
+            "the collection's history moved with it"
+        );
+    }
+
+    #[test]
+    fn a_collection_deletes_to_trash_and_undo_restores_it() {
+        let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
+        s.sidebar.tree.select("Scratch");
         begin_delete(&mut s);
-        assert!(s.notice.is_some());
-        assert!(s.sidebar.tree.contains("Scratch"), "the collection stays");
+        assert!(!paths.collection_dir("Scratch").join("ping.toml").exists());
+        assert_eq!(crate::trash::list(&paths).len(), 1);
+
+        let undo = s
+            .notice
+            .as_ref()
+            .and_then(|toast| toast.action.as_ref())
+            .map(|action| action.action.clone())
+            .expect("the toast offers an action");
+        let Action::UndoDelete(entries) = undo else {
+            panic!("the toast action is Undo");
+        };
+        apply(&mut s, Action::UndoDelete(entries));
+        assert!(paths.collection_dir("Scratch").join("ping.toml").exists());
+        assert!(crate::trash::list(&paths).is_empty());
     }
 
     #[test]
@@ -1599,10 +1699,27 @@ mod tests {
     }
 
     #[test]
-    fn a_collection_has_no_context_menu() {
+    fn a_collection_gets_a_context_menu() {
         let (_dir, mut s) = loaded();
         open_context_menu(&mut s, "Scratch", PointerPress { x: 10.0, y: 20.0 });
-        assert!(s.sidebar.context_point.is_none());
+        assert!(s.sidebar.context_point.is_some());
+        assert_eq!(s.sidebar.context_target.as_deref(), Some("Scratch"));
+    }
+
+    #[test]
+    fn context_duplicate_copies_a_collection_and_selects_it() {
+        let (dir, mut s) = loaded();
+        let paths = Paths::under(dir.path());
+        s.sidebar.tree.select("Scratch");
+        duplicate_context_item(&mut s);
+        let copy = paths.collection_dir("scratch-copy");
+        assert!(copy.join("ping.toml").exists());
+        assert!(copy.join("users/list.toml").exists());
+        assert_eq!(cursor_id(&s), "scratch-copy");
+        assert_eq!(
+            s.sidebar.tree.get("scratch-copy").unwrap().name,
+            "Scratch copy"
+        );
     }
 
     #[test]

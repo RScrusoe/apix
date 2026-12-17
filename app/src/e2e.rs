@@ -2729,6 +2729,92 @@ fn request_context_menu_duplicates_renames_and_confirms_delete() {
 }
 
 #[test]
+fn collection_context_menu_duplicates_renames_and_deletes_with_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+
+    h.right_click("Scratch");
+    assert!(h.has("sidebar-request-context-menu"));
+    h.click("sidebar-request-context-item0");
+    let copy = dir.path().join("collections/scratch-copy");
+    assert!(copy.join("ping.toml").exists(), "the contents are copied");
+    assert!(copy.join("users/list.toml").exists());
+    assert_eq!(h.rt.state.sidebar.tree.cursor(), Some("scratch-copy"));
+
+    h.right_click("scratch-copy");
+    h.click("sidebar-request-context-item6");
+    h.press(Key::Command('a'), cmd());
+    h.type_text("Playground");
+    h.press(Key::Enter, Mods::default());
+    let renamed = dir.path().join("collections/playground");
+    assert!(renamed.join("ping.toml").exists());
+    assert!(!copy.exists());
+
+    h.right_click("playground");
+    h.click("sidebar-request-context-item7");
+    assert!(!renamed.exists());
+    assert!(h.has("notice-action"), "the toast offers Undo");
+    h.click("notice-action");
+    assert!(renamed.join("ping.toml").exists(), "Undo restores it");
+}
+
+#[test]
+fn subfolder_context_menu_duplicates_renames_and_deletes_with_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+
+    h.right_click("Scratch/users");
+    h.click("sidebar-request-context-item0");
+    let copy = dir.path().join("collections/Scratch/users-copy");
+    assert!(copy.join("list.toml").exists());
+
+    h.right_click("Scratch/users-copy");
+    h.click("sidebar-request-context-item6");
+    h.press(Key::Command('a'), cmd());
+    h.type_text("people");
+    h.press(Key::Enter, Mods::default());
+    let renamed = dir.path().join("collections/Scratch/people");
+    assert!(renamed.join("list.toml").exists());
+
+    h.right_click("Scratch/people");
+    h.click("sidebar-request-context-item7");
+    assert!(!renamed.exists());
+    h.click("notice-action");
+    assert!(renamed.join("list.toml").exists());
+}
+
+#[test]
+fn a_selected_collection_responds_to_the_rename_duplicate_and_delete_chords() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+
+    h.chord('1');
+    h.rt.state.sidebar.tree.select("Scratch");
+    h.press(Key::Function(2), Mods::default());
+    assert!(h.has("rename-input"), "F2 renames a collection");
+    h.press(Key::Escape, Mods::default());
+
+    h.chord('1');
+    h.rt.state.sidebar.tree.select("Scratch");
+    h.press(
+        Key::Command('d'),
+        Mods {
+            cmd: true,
+            logo: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert!(dir.path().join("collections/scratch-copy").exists());
+
+    h.chord('1');
+    h.rt.state.sidebar.tree.select("Scratch");
+    h.press(Key::Backspace, cmd());
+    assert!(!dir.path().join("collections/Scratch/ping.toml").exists());
+    assert!(h.has("notice-action"));
+}
+
+#[test]
 fn the_context_menu_lists_each_rows_shortcut() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());

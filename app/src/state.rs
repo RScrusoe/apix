@@ -2902,6 +2902,23 @@ fn undo_delete(s: &mut State, entries: Vec<crate::trash::TrashEntry>) -> Vec<Eff
     let mut restored = 0;
     let mut selected = None;
     for entry in &entries {
+        // Deleting the last collection makes the workspace seed a fresh empty one on reload;
+        // an empty directory must not push the undo onto a "-restored" name.
+        if entry.collection.is_empty() {
+            let target = paths.workspace().join(&entry.rel);
+            let only_meta = std::fs::read_dir(&target)
+                .map(|mut dir| {
+                    dir.all(|child| {
+                        child
+                            .map(|child| child.file_name().to_string_lossy() == "_folder.toml")
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if only_meta {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+        }
         match crate::trash::restore(&paths, entry) {
             Ok(rel) => {
                 restored += 1;

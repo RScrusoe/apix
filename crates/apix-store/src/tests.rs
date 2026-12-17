@@ -359,6 +359,66 @@ fn duplicate_folder_copies_the_whole_subtree_with_a_unique_name() {
 }
 
 #[test]
+fn rename_collection_moves_the_directory_and_keeps_its_contents() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let scratch = root.join("Scratch");
+    save_collection(
+        &scratch,
+        &Collection {
+            name: "Scratch".into(),
+            items: vec![Item::Request(request("Ping"))],
+        },
+    )
+    .unwrap();
+
+    let renamed = rename_collection(root, "Scratch", "Playground").unwrap();
+    assert_eq!(renamed, Path::new("playground"));
+    assert!(!scratch.exists());
+    let loaded = load_collection(&root.join("playground")).unwrap();
+    assert_eq!(loaded.collection.name, "Playground");
+    assert_eq!(names(&loaded.collection.items), ["Ping"]);
+}
+
+#[test]
+fn duplicate_collection_copies_the_tree_under_a_unique_copy_name() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let scratch = root.join("Scratch");
+    save_collection(
+        &scratch,
+        &Collection {
+            name: "Scratch".into(),
+            items: vec![
+                Item::Request(request("Ping")),
+                Item::Folder {
+                    name: "Users".into(),
+                    items: vec![Item::Request(request("List"))],
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let first = duplicate_collection(root, "Scratch").unwrap();
+    let second = duplicate_collection(root, "Scratch").unwrap();
+    assert_eq!(first, Path::new("scratch-copy"));
+    assert_eq!(second, Path::new("scratch-copy-2"));
+
+    let loaded = load_collection(&root.join("scratch-copy")).unwrap();
+    assert_eq!(loaded.collection.name, "Scratch copy");
+    assert_eq!(names(&loaded.collection.items), ["Ping", "Users/"]);
+    let Item::Folder { items, .. } = &loaded.collection.items[1] else {
+        panic!()
+    };
+    assert_eq!(names(items), ["List"]);
+    assert!(
+        load_collection(&scratch).is_ok(),
+        "the source collection stays"
+    );
+}
+
+#[test]
 fn duplicate_folder_rejects_request_sources() {
     let dir = TempDir::new().unwrap();
     let file = create_request(dir.path(), Path::new(""), &request("Ping")).unwrap();

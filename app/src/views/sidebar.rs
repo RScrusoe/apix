@@ -38,6 +38,13 @@ pub fn view(s: &State, clearance: Clearance) -> El {
 
 pub fn context_menu_layer(s: &State, layers: &mut Vec<El>) {
     if let Some(point) = s.sidebar.context_point {
+        // A collection can be duplicated, renamed and deleted, but not cut or copied.
+        let collection = s
+            .sidebar
+            .context_target
+            .as_deref()
+            .and_then(|id| s.sidebar.tree.get(id))
+            .is_some_and(|node| node.kind == crate::workspace::Kind::Collection);
         let trigger =
             build_context_menu("sidebar-request-context", el().size(0.0, 0.0), Some(point))
                 .item(
@@ -51,6 +58,7 @@ pub fn context_menu_layer(s: &State, layers: &mut Vec<El>) {
                 .item(
                     MenuItem::new("Cut")
                         .shortcut(menu_shortcut(CommandId::CutItem))
+                        .disabled(collection)
                         .on_select_tx(|s: &mut State, tx| {
                             effects::dispatch(s, Action::CutItem, tx)
                         }),
@@ -58,6 +66,7 @@ pub fn context_menu_layer(s: &State, layers: &mut Vec<El>) {
                 .item(
                     MenuItem::new("Copy")
                         .shortcut(menu_shortcut(CommandId::CopyItem))
+                        .disabled(collection)
                         .on_select_tx(|s: &mut State, tx| {
                             effects::dispatch(s, Action::CopyItem, tx)
                         }),
@@ -415,19 +424,17 @@ fn build_row(s: &State, i: usize) -> El {
     line = line.on_press_tx(move |s: &mut State, tx: &mut Tx| {
         effects::dispatch(s, Action::ClickNode(click_id.clone()), tx)
     });
-    if node.is_request() || matches!(node.kind, crate::workspace::Kind::Folder) {
-        let context_id = id.clone();
-        line = line.on_secondary_press(move |s: &mut State, point, tx: &mut Tx| {
-            effects::dispatch(
-                s,
-                Action::SidebarContextMenu {
-                    id: context_id.clone(),
-                    point,
-                },
-                tx,
-            )
-        });
-    }
+    let context_id = id.clone();
+    line = line.on_secondary_press(move |s: &mut State, point, tx: &mut Tx| {
+        effects::dispatch(
+            s,
+            Action::SidebarContextMenu {
+                id: context_id.clone(),
+                point,
+            },
+            tx,
+        )
+    });
     if node.is_request() {
         let drag_id = id;
         let row_height = t.metrics.sidebar_row_height;

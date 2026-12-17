@@ -63,7 +63,9 @@ impl Node {
 }
 
 pub fn node_id(collection: &str, rel: &str) -> String {
-    if rel.is_empty() {
+    if collection.is_empty() {
+        rel.to_string()
+    } else if rel.is_empty() {
         collection.to_string()
     } else {
         format!("{collection}/{rel}")
@@ -233,6 +235,11 @@ mod tests {
     fn node_ids_join_collection_and_relative_path() {
         assert_eq!(node_id("Scratch", ""), "Scratch");
         assert_eq!(node_id("Scratch", "a/b.toml"), "Scratch/a/b.toml");
+        assert_eq!(
+            node_id("", "Scratch"),
+            "Scratch",
+            "an item trashed outside a collection keeps its own path"
+        );
         let node = Node {
             name: "Label".into(),
             kind: Kind::Folder,
