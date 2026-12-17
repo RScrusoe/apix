@@ -9,6 +9,12 @@ use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 pub mod layout {
     /// Height of the integrated titlebar: the top bar of the left-most pane.
     pub const TITLEBAR: f32 = 60.0;
+    /// One centre line for everything in the titlebar band, in points from the window top:
+    /// the macOS traffic lights, the tab strip's toggles and tabs, and the sidebar header's
+    /// actions. Rune centres the traffic lights in the band it is given
+    /// (`Titlebar::mac_chrome`: top = (TITLEBAR - 14) / 2), so their centre is half the band.
+    /// `theme::tests` checks this value against that formula.
+    pub const TITLEBAR_CENTER_Y: f32 = 30.0;
     /// Launch size; the request/response split starts at half the space below the titlebar.
     pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
     pub const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
@@ -64,10 +70,9 @@ pub mod request_editor {
     /// One line of a section label or hint.
     pub const TEXT_LINE_HEIGHT: f32 = 16.0;
     pub const TAB_BAR_HEIGHT: f32 = super::tabs::HEIGHT;
-    /// Open-request tab strip, above the request editor's own tabs.
-    pub const TAB_STRIP_HEIGHT: f32 = 38.0;
-    /// Breathing room above the strip, so the active pill is not flush with the window top.
-    pub const TAB_STRIP_TOP_PADDING: f32 = 4.0;
+    /// Open-request tab strip, above the request editor's own tabs: the titlebar band itself,
+    /// so its controls centre on the same line as the traffic lights.
+    pub const TAB_STRIP_HEIGHT: f32 = super::layout::TITLEBAR;
     pub const TAB_CHIP_HEIGHT: f32 = 26.0;
     pub const TAB_CHIP_MAX_WIDTH: f32 = 240.0;
     pub const TAB_TITLE_MAX_WIDTH: f32 = 150.0;
@@ -759,6 +764,16 @@ mod tests {
                 let _ = theme.token_color(token);
             }
         }
+    }
+
+    #[test]
+    fn the_titlebar_centre_is_where_rune_puts_the_traffic_lights() {
+        // Titlebar::mac_chrome: top = (height - TRAFFIC_LIGHT) / 2 rounded, lights 14 pt tall.
+        let top = ((layout::TITLEBAR - rune::Chrome::TRAFFIC_LIGHT) / 2.0)
+            .max(0.0)
+            .round();
+        let centre = top + rune::Chrome::TRAFFIC_LIGHT / 2.0;
+        assert_eq!(layout::TITLEBAR_CENTER_Y, centre);
     }
 
     #[test]

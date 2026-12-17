@@ -2465,6 +2465,105 @@ fn the_top_bar_clears_the_traffic_lights_and_is_a_titlebar_tall_drag_band() {
     );
 }
 
+/// Asserts every `key` sits on the titlebar centre line, and that a request tab's inner
+/// content (method, title, close) is centred inside its chip.
+fn assert_on_the_titlebar_line(h: &mut Harness, keys: &[&str]) {
+    let centre = theme::layout::TITLEBAR_CENTER_Y;
+    let elements = h.elements();
+    let rect_of = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+            .rect
+    };
+    for key in keys {
+        let [_, y, _, height] = rect_of(key);
+        let line = y + height / 2.0;
+        assert!(
+            (line - centre).abs() <= 0.5,
+            "{key} is centred at {line}, off the titlebar line {centre}"
+        );
+    }
+    for key in keys.iter().filter(|key| key.starts_with("open-tab-")) {
+        let [_, chip_y, _, chip_height] = rect_of(key);
+        assert!(
+            chip_y >= 4.0,
+            "{key} starts at {chip_y}, touching the window top"
+        );
+        let chip_line = chip_y + chip_height / 2.0;
+        let prefix = format!("{key}/");
+        for inner in elements
+            .iter()
+            .filter(|e| e.path.starts_with(&prefix) && e.opacity > 0.0 && e.rect[3] > 0.0)
+        {
+            let line = inner.rect[1] + inner.rect[3] / 2.0;
+            assert!(
+                (line - chip_line).abs() <= 0.5,
+                "{} inside {key} is centred at {line}, off the chip's {chip_line}",
+                inner.key.clone().unwrap_or_else(|| inner.path.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn title_bar_controls_share_one_centre_line_with_the_traffic_lights() {
+    let mut h = Harness::with_ok_reply();
+    h.run_frames(60);
+    assert_on_the_titlebar_line(
+        &mut h,
+        &[
+            "sidebar-toggle",
+            "open-tab-0",
+            "open-tab-close-0",
+            "open-tab-add",
+            "ai-toggle",
+            "sidebar-import",
+            "sidebar-new-folder",
+            "sidebar-new-request",
+        ],
+    );
+}
+
+#[test]
+fn title_bar_controls_stay_centred_when_the_sidebar_is_collapsed() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('b');
+    h.run_frames(90);
+    assert_eq!(h.rt.state.sidebar.pane.shown_width(), 0.0);
+    assert_on_the_titlebar_line(
+        &mut h,
+        &[
+            "sidebar-toggle",
+            "open-tab-0",
+            "open-tab-close-0",
+            "open-tab-add",
+            "ai-toggle",
+        ],
+    );
+}
+
+#[test]
+fn title_bar_controls_share_one_centre_line_with_many_tabs() {
+    let mut h = Harness::with_ok_reply();
+    for _ in 0..4 {
+        h.chord('t');
+    }
+    h.run_frames(60);
+    let mut keys = vec![
+        "sidebar-toggle".to_string(),
+        "open-tab-add".to_string(),
+        "ai-toggle".to_string(),
+    ];
+    for index in 0..h.rt.state.tabs.len() {
+        keys.push(format!("open-tab-{index}"));
+        keys.push(format!("open-tab-close-{index}"));
+    }
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    assert_on_the_titlebar_line(&mut h, &keys);
+}
+
 fn plain(key: Key) -> (Key, Mods) {
     (key, Mods::default())
 }

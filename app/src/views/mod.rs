@@ -59,9 +59,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // zoom, so their available height is the zoomed one.
     let frame_height = window_height / s.zoom;
     let panel_height = overlay_height(frame_height);
-    // The band the traffic lights live in is in window points; keep it as tall as the zoomed
-    // titlebar row so the controls stay centred on it.
-    cx.titlebar_height(layout::TITLEBAR * s.zoom.max(1.0));
+    // The band the traffic lights live in is in window points; keep it symmetric around the
+    // one titlebar centre line, zoomed with the row so the controls stay centred on it.
+    cx.titlebar_height(2.0 * layout::TITLEBAR_CENTER_Y * s.zoom.max(1.0));
     let clearance = window_controls_clearance(cx, &s.theme, s.zoom);
     let ai_open = s.ai.open && !s.prefs.ai_disabled;
     let sidebar_width = s.sidebar.pane.shown_width();
