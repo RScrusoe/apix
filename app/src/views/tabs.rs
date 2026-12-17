@@ -1,11 +1,16 @@
-//! The open-request tab strip: one chip per tab plus a new-tab button.
+//! The open-request tab strip: panel toggles at each end, one chip per tab, and a new-tab
+//! button.
 
-use rune::{El, row, text};
+use rune::{El, el, icon, row, text};
+use rune_kit::shell;
 
+use crate::commands::CommandId;
 use crate::effects;
 use crate::state::{Action, State};
 use crate::tabs::{self, OpenTab, TabIdentity};
 use crate::theme::request_editor as size;
+use crate::theme::tabs as tab_style;
+use crate::theme::url_bar as toggle_size;
 
 use super::Clearance;
 
@@ -20,11 +25,72 @@ pub fn view(s: &State, clearance: Clearance) -> El {
         .pr(clearance.trailing)
         .window_drag()
         .gap(t.spacing.x_small)
-        .center_y();
+        .center_y()
+        .child(sidebar_toggle(s));
     for (index, tab) in s.tabs.iter().enumerate() {
         strip = strip.child(chip(s, index, tab, &titles[index]));
     }
-    strip.child(add_button(s))
+    strip = strip.child(add_button(s)).child(el().grow(1.0));
+    if s.prefs.ai_disabled {
+        strip
+    } else {
+        strip.child(ai_toggle(s))
+    }
+}
+
+fn sidebar_toggle(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("sidebar-toggle")
+        .role("button")
+        .label("Toggle sidebar")
+        .help("Toggle sidebar (⌘B)")
+        .size(toggle_size::ICON_BUTTON, toggle_size::ICON_BUTTON)
+        .center()
+        .radius(t.radii.medium)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            toggle_size::FOCUS_RING_OFFSET,
+            t.focus_ring,
+        )
+        .child(
+            icon(&shell::SIDEBAR, toggle_size::ICON).color(if s.sidebar.pane.is_open() {
+                t.text
+            } else {
+                t.text_muted
+            }),
+        )
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::ToggleSidebar), tx))
+}
+
+/// The mirror of the sidebar toggle: opens the AI panel on the trailing side.
+fn ai_toggle(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("ai-toggle")
+        .role("button")
+        .label("AI panel")
+        .help("Toggle AI panel (⌘J)")
+        .size(toggle_size::ICON_BUTTON, toggle_size::ICON_BUTTON)
+        .center()
+        .radius(t.radii.medium)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            toggle_size::FOCUS_RING_OFFSET,
+            t.focus_ring,
+        )
+        .child(
+            icon(&shell::INSPECTOR, toggle_size::ICON).color(if s.ai.open {
+                t.text
+            } else {
+                t.text_muted
+            }),
+        )
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::AiToggle, tx))
 }
 
 /// Every tab's title, in strip order, with duplicates told apart by host.
@@ -53,7 +119,8 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
     } else {
         tab.identity()
     };
-    row()
+    let method_color = t.method_color(method);
+    let mut chip = row()
         .key(format!("open-tab-{index}"))
         .role("tab")
         .label(identity.label(title))
@@ -68,7 +135,11 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
         .gap(t.spacing.x_small)
         .center_y()
         .radius(t.radii.small)
-        .fill(if active { t.surface_raised } else { t.surface })
+        .fill(if active {
+            t.surface_raised
+        } else {
+            t.bg.alpha(0.0)
+        })
         .hover(t.hover)
         // Descendants (the close glyph) reveal themselves while the chip is hovered.
         .hover_group()
@@ -81,7 +152,11 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
         .child(
             text(method.as_str().to_string())
                 .font(t.fonts.small)
-                .color(t.method_color(method)),
+                .color(if active {
+                    method_color
+                } else {
+                    method_color.alpha(tab_style::INACTIVE_METHOD_ALPHA)
+                }),
         )
         .child(
             text(title.to_string())
@@ -92,7 +167,17 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
                 .truncate(),
         )
         .child(close_button(s, index, active))
-        .on_press_tx(move |s, tx| effects::dispatch(s, Action::OpenTabSelect(index), tx))
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::OpenTabSelect(index), tx));
+    if active {
+        chip = chip
+            .border(t.metrics.hairline_border_width, t.border)
+            .shadow(
+                tab_style::ACTIVE_SHADOW_Y,
+                tab_style::ACTIVE_SHADOW_BLUR,
+                t.scrim.alpha(tab_style::ACTIVE_SHADOW_ALPHA),
+            );
+    }
+    chip
 }
 
 fn close_button(s: &State, index: usize, active: bool) -> El {

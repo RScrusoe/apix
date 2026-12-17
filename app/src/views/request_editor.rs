@@ -2,8 +2,9 @@
 //! draft is the source of truth for both sending and autosave.
 
 use rune::{El, KeyEvent, Span, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
-use rune_kit::{SegmentedControl, Select, TextArea, glyphs};
+use rune_kit::{SegmentedControl, Select, glyphs};
 
+use crate::code_edit;
 use crate::commands;
 use crate::effects;
 use crate::request_editor::{AuthKind, BodyMode, Field, Tab};
@@ -44,11 +45,17 @@ pub fn height(s: &State, window_height: f32, pane_width: f32) -> f32 {
         .max(0.0);
     let content = size::TAB_BAR_HEIGHT + size::HAIRLINE_HEIGHT + content_height(s, pane_width);
     let desired = match s.request_editor_height {
-        Some(maximum) => content.min(maximum),
-        None => content,
+        // A dragged height is the user's own choice: honour it even when the content is
+        // shorter, so pulling the divider down actually enlarges the pane. The editor scrolls
+        // inside when the content outgrows it.
+        Some(dragged) => dragged.clamp(size::MIN_HEIGHT, size::MAX_HEIGHT),
+        // Content-sized height never takes more than this share of the window.
+        None => content.clamp(
+            size::AUTO_MIN_HEIGHT,
+            (window_height * size::AUTO_MAX_FRACTION).max(size::MIN_HEIGHT),
+        ),
     };
-    let ceiling = (window_height * size::AUTO_MAX_FRACTION).max(size::MIN_HEIGHT);
-    desired.clamp(size::AUTO_MIN_HEIGHT, ceiling).min(available)
+    desired.min(available)
 }
 
 /// How tall the active request tab's rows are, so auto mode hugs them.
@@ -123,8 +130,15 @@ fn body_content_height(s: &State, padding: f32, gap: f32, pane_width: f32) -> f3
     match s.draft.body.mode {
         BodyMode::None => blocks.push(size::TEXT_LINE_HEIGHT),
         BodyMode::Raw => {
-            let lines = s.draft.body.raw.text.lines().count().max(1) as f32;
-            blocks.push(t.spacing.medium * 2.0 + lines * size::RAW_BODY_LINE_HEIGHT);
+            let rows = s
+                .draft
+                .body
+                .raw
+                .text
+                .lines()
+                .count()
+                .max(size::RAW_BODY_MIN_ROWS) as f32;
+            blocks.push(t.spacing.medium * 2.0 + rows * size::RAW_BODY_LINE_HEIGHT);
         }
         BodyMode::Graphql => {
             let editor = graphql_editor_height(s);
@@ -183,8 +197,43 @@ fn tabs(s: &State) -> El {
             spec("req-tab-auth", "Auth", 0, Tab::Auth),
             spec("req-tab-body", "Body", 0, Tab::Body),
         ],
-        Some(environment_chip(s)),
+        Some(
+            row()
+                .gap(t.spacing.x_small)
+                .center_y()
+                .child(copy_curl_button(s))
+                .child(environment_chip(s)),
+        ),
     )
+}
+
+/// Copy the whole request as a (redacted) cURL command. It belongs to the request, so it sits in
+/// the request tab row and is there even before a response exists.
+fn copy_curl_button(s: &State) -> El {
+    let t = &s.theme;
+    let id = commands::CommandId::CopyAsCurl;
+    let label = "Copy request as cURL (redacted)";
+    let chord = commands::chord_labels(id)
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    row()
+        .key("copy-curl")
+        .role("button")
+        .label(label)
+        .help(format!("{label} ({chord})"))
+        .size(size::ICON_BUTTON, size::ICON_BUTTON)
+        .center()
+        .radius(t.radii.small)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
+        .child(text("⌁").font(t.fonts.ui_medium).color(t.text_muted))
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::Run(id), tx))
 }
 
 fn environment_chip(s: &State) -> El {
@@ -886,13 +935,17 @@ fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
                 .color(t.text_faint),
         ),
         BodyMode::Raw => {
+            // Exactly the pane's leftover height: the editor scrolls inside instead of
+            // overflowing its pane (which clipped its focus ring and sat over the resize grip).
             let field_height = (editor_height
                 - size::TAB_BAR_HEIGHT
                 - size::HAIRLINE_HEIGHT
                 - t.spacing.small * 2.0
                 - size::INPUT_HEIGHT
                 - t.spacing.x_small)
-                .max(size::RAW_BODY_HEIGHT);
+                .max(size::RAW_BODY_LINE_HEIGHT);
+            let inner_height =
+                (field_height - t.spacing.small * 2.0).max(size::RAW_BODY_LINE_HEIGHT);
             rows.push(
                 row()
                     .key("body-raw-field")
@@ -907,27 +960,34 @@ fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
                         t.focus_ring,
                     )
                     .child(
-                        TextArea::new(&s.draft.body.raw)
-                            .label("Request body")
-                            .width(None)
-                            // Grows with the text up to the pane's cap, then scrolls. A
-                            // multiline TextArea already inserts a newline on Return.
-                            .auto_grow(
-                                3,
-                                (((field_height - t.spacing.medium * 2.0)
-                                    / size::RAW_BODY_LINE_HEIGHT)
-                                    .floor() as usize)
-                                    .max(3),
-                            )
-                            .max_height(field_height)
-                            .spans(request_body_spans(s))
-                            .placeholder("Request body")
-                            .on_edit(|s: &mut State| &mut s.draft.body.raw)
-                            .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-                                text_nav::handle(&mut s.draft.body.raw, ev)
-                                    || commands::dispatch(s, ev, tx)
+                        col()
+                            .key("body-raw-scroll")
+                            .grow(1.0)
+                            .h_full()
+                            .min_h(0.0)
+                            .px(t.spacing.small)
+                            .py(t.spacing.small)
+                            .scroll(rune::ScrollSpec {
+                                stick_bottom: false,
                             })
-                            .build(&s.kit),
+                            .child(
+                                text_input(&s.draft.body.raw, t.fonts.mono)
+                                    .key("input")
+                                    .w_full()
+                                    // At least the visible area, so a click anywhere in
+                                    // the box focuses it; taller text grows and scrolls.
+                                    .min_h(inner_height)
+                                    .color(t.text)
+                                    .caret(t.text, t.selection)
+                                    .spans(request_body_spans(s))
+                                    .placeholder("Request body", t.text_faint)
+                                    .on_edit(|s: &mut State| &mut s.draft.body.raw)
+                                    .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                                        code_edit::handle(&mut s.draft.body.raw, ev)
+                                            || text_nav::handle(&mut s.draft.body.raw, ev)
+                                            || commands::dispatch(s, ev, tx)
+                                    }),
+                            ),
                     ),
             );
         }

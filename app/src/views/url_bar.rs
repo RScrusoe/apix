@@ -1,6 +1,6 @@
 //! Method pill, URL field and the Send / Cancel button.
 
-use rune::{El, KeyEvent, Tx, icon, row, text, text_input};
+use rune::{El, KeyEvent, Tx, row, text, text_input};
 use rune_kit::Spinner;
 
 use crate::commands::{self, CommandId};
@@ -13,7 +13,7 @@ use super::{Clearance, keycaps};
 
 pub fn view(s: &State, clearance: Clearance, compact: bool) -> El {
     let t = &s.theme;
-    let bar = row()
+    row()
         .key("url-bar")
         .w_full()
         .h(layout::TITLEBAR)
@@ -22,70 +22,9 @@ pub fn view(s: &State, clearance: Clearance, compact: bool) -> El {
         .pr(clearance.trailing)
         .center_y()
         .window_drag()
-        .child(sidebar_toggle(s))
         .child(method_pill(s))
         .child(url_field(s))
-        .child(send_button(s, compact));
-    if s.prefs.ai_disabled {
-        bar
-    } else {
-        bar.child(ai_toggle(s))
-    }
-}
-
-fn sidebar_toggle(s: &State) -> El {
-    let t = &s.theme;
-    row()
-        .key("sidebar-toggle")
-        .role("button")
-        .label("Toggle sidebar")
-        .help("Toggle sidebar (⌘B)")
-        .size(url_bar::ICON_BUTTON, url_bar::ICON_BUTTON)
-        .center()
-        .radius(t.radii.medium)
-        .hover(t.hover)
-        .focusable(true)
-        .focus_ring(
-            t.metrics.focus_ring_width,
-            url_bar::FOCUS_RING_OFFSET,
-            t.focus_ring,
-        )
-        .child(
-            icon(&rune_kit::shell::SIDEBAR, url_bar::ICON).color(if s.sidebar.pane.is_open() {
-                t.text
-            } else {
-                t.text_muted
-            }),
-        )
-        .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::ToggleSidebar), tx))
-}
-
-/// The mirror of the sidebar toggle: opens the AI panel on the trailing side.
-fn ai_toggle(s: &State) -> El {
-    let t = &s.theme;
-    row()
-        .key("ai-toggle")
-        .role("button")
-        .label("AI panel")
-        .help("Toggle AI panel (⌘J)")
-        .size(url_bar::ICON_BUTTON, url_bar::ICON_BUTTON)
-        .center()
-        .radius(t.radii.medium)
-        .hover(t.hover)
-        .focusable(true)
-        .focus_ring(
-            t.metrics.focus_ring_width,
-            url_bar::FOCUS_RING_OFFSET,
-            t.focus_ring,
-        )
-        .child(
-            icon(&rune_kit::shell::INSPECTOR, url_bar::ICON).color(if s.ai.open {
-                t.text
-            } else {
-                t.text_muted
-            }),
-        )
-        .on_press_tx(|s, tx| effects::dispatch(s, Action::AiToggle, tx))
+        .child(send_button(s, compact))
 }
 
 fn method_pill(s: &State) -> El {

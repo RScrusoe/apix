@@ -7,12 +7,12 @@ use rune::{
     Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, ScrollSpec, Tx, col, el, icon, row, text,
     text_input,
 };
-use rune_kit::{MenuItem, TreeRow, context_menu as build_context_menu};
+use rune_kit::{MenuItem, TreeRow, context_menu as build_context_menu, glyphs};
 
 use crate::commands::CommandId;
 use crate::effects;
 use crate::state::{Action, State};
-use crate::theme::layout;
+use crate::theme::{layout, sidebar as sidebar_theme};
 
 use crate::sidebar::DropSide;
 use crate::workspace::{Node, TREE_KEY, label};
@@ -129,39 +129,49 @@ fn filter_field(s: &State) -> El {
         .px(t.spacing.small)
         .pb(t.spacing.x_small)
         .child(
-            text_input(&s.sidebar.filter, t.fonts.small)
-                .key("sidebar-filter")
-                .label("Filter requests")
-                .placeholder("Filter requests", t.text_faint)
-                .single_line()
-                .grow(1.0)
-                .min_w(0.0)
+            row()
+                .key("sidebar-search")
+                .w_full()
+                .h(sidebar_theme::SEARCH_HEIGHT)
+                .px(t.spacing.small)
+                .gap(sidebar_theme::SEARCH_GAP)
+                .center_y()
                 .radius(t.radii.small)
                 .fill(t.bg)
                 .border(
-                    1.0,
+                    t.metrics.hairline_border_width,
                     if s.sidebar.filter.focused {
                         t.focus_ring
                     } else {
                         t.border
                     },
                 )
-                .color(t.text)
-                .caret(t.text, t.selection)
-                .on_edit(|s: &mut State| &mut s.sidebar.filter)
-                .on_input_change(|s: &mut State, tx: &mut Tx| {
-                    effects::dispatch(s, Action::SidebarFilter, tx)
-                })
-                .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-                    if ev.key != Key::Escape {
-                        return false;
-                    }
-                    s.sidebar.filter = rune::TextEdit::new("");
-                    s.sidebar.filter.focused = false;
-                    s.sidebar.keys = true;
-                    effects::dispatch(s, Action::SidebarFilter, tx);
-                    true
-                }),
+                .child(icon(&glyphs::SEARCH, sidebar_theme::SEARCH_ICON).color(t.text_faint))
+                .child(
+                    text_input(&s.sidebar.filter, t.fonts.small)
+                        .key("sidebar-filter")
+                        .label("Search requests")
+                        .placeholder("Search", t.text_faint)
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(t.text)
+                        .caret(t.text, t.selection)
+                        .on_edit(|s: &mut State| &mut s.sidebar.filter)
+                        .on_input_change(|s: &mut State, tx: &mut Tx| {
+                            effects::dispatch(s, Action::SidebarFilter, tx)
+                        })
+                        .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                            if ev.key != Key::Escape {
+                                return false;
+                            }
+                            s.sidebar.filter = rune::TextEdit::new("");
+                            s.sidebar.filter.focused = false;
+                            s.sidebar.keys = true;
+                            effects::dispatch(s, Action::SidebarFilter, tx);
+                            true
+                        }),
+                ),
         )
 }
 

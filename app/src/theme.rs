@@ -25,6 +25,23 @@ pub mod tabs {
     pub const HEIGHT: f32 = 32.0;
     /// The active tab's underline.
     pub const UNDERLINE: f32 = 2.0;
+    /// The open-request tab strip: the active chip's 1 px border and soft shadow lift it off
+    /// the strip, while an inactive chip has no fill at all.
+    pub const ACTIVE_SHADOW_Y: f32 = 1.0;
+    pub const ACTIVE_SHADOW_BLUR: f32 = 6.0;
+    pub const ACTIVE_SHADOW_ALPHA: f32 = 0.45;
+    /// How much of its method colour an inactive open-request tab keeps.
+    pub const INACTIVE_METHOD_ALPHA: f32 = 0.6;
+}
+
+pub mod sidebar {
+    //! The collections panel's search field.
+
+    /// Same height as the request editor's inputs.
+    pub const SEARCH_HEIGHT: f32 = 28.0;
+    pub const SEARCH_ICON: f32 = 13.0;
+    /// Between the magnifier and the text, and around both.
+    pub const SEARCH_GAP: f32 = 6.0;
 }
 
 pub mod request_editor {
@@ -57,8 +74,9 @@ pub mod request_editor {
     pub const LABEL_WIDTH: f32 = 76.0;
     pub const MODE_SELECT_WIDTH: f32 = 92.0;
     pub const CONTENT_TYPE_SELECT_WIDTH: f32 = 240.0;
-    pub const RAW_BODY_HEIGHT: f32 = 90.0;
     pub const RAW_BODY_LINE_HEIGHT: f32 = 18.0;
+    /// The raw body editor opens at least this many lines tall before it scrolls.
+    pub const RAW_BODY_MIN_ROWS: usize = 8;
     pub const MAX_BODY_FORMAT_BYTES: usize = 1_048_576;
     /// GraphQL editors grow with their text between these row counts.
     pub const GRAPHQL_MIN_ROWS: usize = 3;

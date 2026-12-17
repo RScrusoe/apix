@@ -643,6 +643,55 @@ fn response_find_searches_highlights_and_navigates_matches() {
 }
 
 #[test]
+fn copy_request_as_curl_lives_in_the_request_tab_row_even_with_no_response() {
+    let mut h = Harness::with_ok_reply();
+    let curls: Vec<_> = h
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("copy-curl"))
+        .collect();
+    assert_eq!(curls.len(), 1, "exactly one copy-curl control");
+    let curl = &curls[0];
+    assert!(
+        curl.path.contains("/request-tabs"),
+        "it sits in the request tab row: {}",
+        curl.path
+    );
+    assert!(
+        !curl.path.contains("/response"),
+        "it left the response area: {}",
+        curl.path
+    );
+    let row = rect_of(&mut h, "request-tabs");
+    assert!(
+        curl.rect[1] >= row[1] && curl.rect[1] + curl.rect[3] <= row[1] + row[3],
+        "inside the tab row: {:?} vs {:?}",
+        curl.rect,
+        row
+    );
+    let environment = rect_of(&mut h, "environment-select-trigger");
+    assert!(
+        curl.rect[0] + curl.rect[2] <= environment[0] + 1.0,
+        "immediately left of the environment select: {:?} vs {:?}",
+        curl.rect,
+        environment
+    );
+
+    send_sample(&mut h);
+    let after: Vec<_> = h
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("copy-curl"))
+        .collect();
+    assert_eq!(after.len(), 1);
+    assert!(
+        after[0].path.contains("/request-tabs"),
+        "a response does not duplicate it: {}",
+        after[0].path
+    );
+}
+
+#[test]
 fn copy_body_command_copies() {
     let mut h = Harness::with_ok_reply();
     send_sample(&mut h);
@@ -829,6 +878,119 @@ fn format_body_pretty_prints_json() {
     h.settle();
     h.press(Key::Command('f'), cmd_shift());
     assert_eq!(h.rt.state.draft.body.raw.text, "{\n  \"a\": 1\n}");
+}
+
+#[test]
+fn enter_inserts_a_newline_in_the_raw_body_editor_and_cmd_enter_still_sends() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.url = TextEdit::new("https://example.test/items");
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.invalidate();
+    h.settle();
+    h.click("body-raw-field");
+    assert!(
+        h.rt.state.draft.body.raw.focused,
+        "clicking the body editor focuses it"
+    );
+    h.type_text("{");
+    h.press(Key::Enter, Mods::default());
+    h.type_text("\"a\": 1");
+    h.press(Key::Enter, Mods::default());
+    h.type_text("}");
+    let text = h.rt.state.draft.body.raw.text.clone();
+    assert!(
+        text.starts_with("{\n  \"a\": 1\n"),
+        "Return inserts indented newlines instead of submitting: {text:?}"
+    );
+    assert_eq!(
+        h.fake.sent().len(),
+        0,
+        "plain Return never sends the request"
+    );
+    h.press(
+        Key::Enter,
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(h.fake.sent().len(), 1, "cmd+enter still sends the request");
+}
+
+/// Opens the body tab with the raw editor focused and empty.
+fn empty_raw_body_editor() -> Harness {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.invalidate();
+    h.settle();
+    h.click("body-raw-field");
+    assert!(h.rt.state.draft.body.raw.focused, "the editor is focused");
+    h
+}
+
+#[test]
+fn enter_between_braces_in_the_body_editor_opens_an_indented_block() {
+    let mut h = empty_raw_body_editor();
+    h.type_text("{");
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(h.rt.state.draft.body.raw.text, "{\n  \n}");
+    assert_eq!(h.rt.state.draft.body.raw.range(), (4, 4));
+}
+
+#[test]
+fn tab_indents_and_shift_tab_outdents_in_the_body_editor() {
+    let mut h = empty_raw_body_editor();
+    h.type_text("a");
+    h.press(Key::Tab, Mods::default());
+    assert_eq!(h.rt.state.draft.body.raw.text, "a  ");
+    h.press(
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(h.rt.state.draft.body.raw.text, "a");
+}
+
+#[test]
+fn escape_then_tab_leaves_the_body_editor() {
+    let mut h = empty_raw_body_editor();
+    h.press(Key::Escape, Mods::default());
+    assert!(
+        !h.rt.state.draft.body.raw.focused,
+        "Escape releases the editor"
+    );
+    h.press(Key::Tab, Mods::default());
+    assert!(
+        !h.rt.state.draft.body.raw.focused,
+        "Tab then moves focus instead of indenting"
+    );
+}
+
+#[test]
+fn brackets_and_quotes_auto_close_in_the_body_editor() {
+    let mut h = empty_raw_body_editor();
+    h.type_text("{");
+    assert_eq!(h.rt.state.draft.body.raw.text, "{}");
+    h.type_text("}");
+    assert_eq!(
+        h.rt.state.draft.body.raw.text, "{}",
+        "typing the closer steps over the inserted one"
+    );
+    h.type_text("[\"");
+    assert_eq!(h.rt.state.draft.body.raw.text, "{}[\"\"]");
+}
+
+#[test]
+fn backspace_between_a_pair_deletes_both_in_the_body_editor() {
+    let mut h = empty_raw_body_editor();
+    h.type_text("(");
+    h.press(Key::Backspace, Mods::default());
+    assert_eq!(h.rt.state.draft.body.raw.text, "");
 }
 
 #[test]
@@ -1028,18 +1190,133 @@ fn response_cookies_tab_shows_empty_state_when_no_set_cookie_headers_exist() {
 fn dragging_the_request_response_divider_resizes_and_persists() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
-    let before = h.rt.state.request_editor_height;
+    h.rt.state.request_editor_height = Some(260.0);
+    h.rt.invalidate();
+    h.run_frames(90);
+    let pane_before = rect_of(&mut h, "request-editor")[3];
     let (x, y) = h.rt.find("request-response-resize-grip").unwrap();
     h.rt.pointer_move(x, y);
     h.rt.pointer_down(x, y);
     h.rt.pointer_move(x, y + 60.0);
     h.rt.pointer_up(x, y + 60.0);
     h.settle();
-    assert!(h.rt.state.request_editor_height > before);
+    h.run_frames(90);
+    let pane_after = rect_of(&mut h, "request-editor")[3];
+    assert!(
+        (pane_after - pane_before - 60.0).abs() <= 4.0,
+        "the pane follows the drag: {pane_before} -> {pane_after}"
+    );
     let saved = crate::prefs::Preferences::load(&Paths::under(dir.path()).preferences_file());
     assert_eq!(
         saved.request_editor_height,
         h.rt.state.request_editor_height
+    );
+}
+
+#[test]
+fn dragging_the_request_response_divider_works_with_the_body_editor_focused() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.state.draft.body.raw = TextEdit::new("{\n  \"a\": 1\n}");
+    h.rt.invalidate();
+    h.settle();
+    h.click("body-raw-field");
+    assert!(
+        h.rt.state.draft.body.raw.focused,
+        "clicking the body editor focuses it"
+    );
+    h.run_frames(90);
+    let pane_before = rect_of(&mut h, "request-editor");
+    let field_before = rect_of(&mut h, "body-raw-field");
+    let (x, y) = h.rt.find("request-response-resize-grip").unwrap();
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, y + 120.0);
+    h.rt.pointer_up(x, y + 120.0);
+    h.settle();
+    h.run_frames(90);
+    let pane_after = rect_of(&mut h, "request-editor");
+    assert!(
+        (pane_after[3] - pane_before[3] - 120.0).abs() <= 4.0,
+        "the divider drag grows the request pane by ~120: {} -> {}",
+        pane_before[3],
+        pane_after[3]
+    );
+    let field = rect_of(&mut h, "body-raw-field");
+    assert!(
+        field[3] >= field_before[3] + 100.0,
+        "the editor grows with the dragged pane: {} -> {}",
+        field_before[3],
+        field[3]
+    );
+    assert!(
+        field[1] + field[3] <= pane_after[1] + pane_after[3] + 0.5,
+        "the body editor is not clipped by its pane: field {:?} vs pane {:?}",
+        field,
+        pane_after
+    );
+}
+
+#[test]
+fn the_divider_drags_in_every_request_tab() {
+    for tab in [
+        crate::request_editor::Tab::Params,
+        crate::request_editor::Tab::Headers,
+        crate::request_editor::Tab::Auth,
+        crate::request_editor::Tab::Body,
+    ] {
+        let mut h = Harness::with_ok_reply();
+        h.rt.state.request_tab = tab;
+        h.rt.state.request_editor_height = Some(260.0);
+        h.rt.invalidate();
+        h.run_frames(90);
+        let before = rect_of(&mut h, "request-editor")[3];
+        let (x, y) = h.rt.find("request-response-resize-grip").unwrap();
+        h.rt.pointer_move(x, y);
+        h.rt.pointer_down(x, y);
+        h.rt.pointer_move(x, y + 60.0);
+        h.rt.pointer_up(x, y + 60.0);
+        h.settle();
+        h.run_frames(90);
+        let after = rect_of(&mut h, "request-editor")[3];
+        assert!(
+            (after - before - 60.0).abs() <= 4.0,
+            "{tab:?}: the pane follows the drag: {before} -> {after}"
+        );
+    }
+}
+
+#[test]
+fn a_long_body_scrolls_inside_the_editor_instead_of_overflowing_the_pane() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.state.draft.body.raw =
+        TextEdit::new((0..200).map(|i| format!("line {i}\n")).collect::<String>());
+    h.rt.invalidate();
+    h.run_frames(90);
+    let pane = rect_of(&mut h, "request-editor");
+    let field = rect_of(&mut h, "body-raw-field");
+    assert!(
+        field[1] + field[3] <= pane[1] + pane[3] + 0.5,
+        "the editor fits its pane: field {field:?} vs pane {pane:?}"
+    );
+    assert!(
+        field[3] < 200.0 * 17.5,
+        "the field scrolls instead of growing to all 200 lines: {}",
+        field[3]
+    );
+    let input = h
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains("body-raw-field") && e.role == "textbox")
+        .expect("the body text input");
+    assert!(
+        input.rect[3] > field[3],
+        "the text is taller than the visible area so it scrolls: input {} vs field {}",
+        input.rect[3],
+        field[3]
     );
 }
 
@@ -1087,7 +1364,7 @@ fn double_clicking_the_grip_restores_auto_height() {
     let mut h = Harness::with_ok_reply();
     h.rt.state.request_editor_height = Some(320.0);
     h.rt.invalidate();
-    h.settle();
+    h.run_frames(90);
     let (x, y) = h.rt.find("request-response-resize-grip").unwrap();
     for _ in 0..2 {
         h.rt.pointer_move(x, y);
@@ -1133,6 +1410,33 @@ fn request_tabs_are_created_switched_and_closed_by_keyboard() {
     h.click("open-tab-close-1");
     assert_eq!(h.rt.state.tabs.len(), 1);
     assert_eq!(h.rt.state.url.text, "https://one.test");
+}
+
+#[test]
+fn the_active_open_request_tab_stands_out_from_the_inactive_ones() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('t');
+    h.run_frames(60);
+    let elements = h.elements();
+    let fill = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+            .fill
+            .hex()
+    };
+    let inactive = fill("open-tab-0");
+    let active = fill("open-tab-1");
+    assert_ne!(active, inactive, "active and inactive tabs look different");
+    assert!(
+        inactive.ends_with("00"),
+        "an inactive tab has no fill: {inactive}"
+    );
+    assert!(
+        !active.ends_with("00"),
+        "the active tab keeps a solid surface fill: {active}"
+    );
 }
 
 #[test]
@@ -2081,11 +2385,47 @@ fn the_top_bar_clears_the_traffic_lights_and_is_a_titlebar_tall_drag_band() {
             .unwrap_or_else(|| panic!("no element keyed {key}"))
             .rect
     };
+    let [toggle_x, toggle_y, toggle_w, toggle_h] = rect_of("sidebar-toggle");
+    assert!(
+        toggle_x >= 76.0,
+        "the sidebar toggle starts at {toggle_x}, inside the traffic lights"
+    );
     let [tab_x, ..] = rect_of("open-tab-0");
     assert!(
-        tab_x >= 76.0,
-        "first tab starts at {tab_x}, inside the traffic lights"
+        tab_x >= toggle_x + toggle_w,
+        "the first tab starts after the toggle: {tab_x} vs {}",
+        toggle_x + toggle_w
     );
+    let [strip_x, strip_y, strip_w, strip_h] = rect_of("open-tabs");
+    for (key, rect) in [
+        ("sidebar-toggle", [toggle_x, toggle_y, toggle_w, toggle_h]),
+        ("ai-toggle", rect_of("ai-toggle")),
+    ] {
+        let [x, y, w, h] = rect;
+        assert!(
+            x >= strip_x
+                && x + w <= strip_x + strip_w
+                && y >= strip_y
+                && y + h <= strip_y + strip_h,
+            "{key} {rect:?} sits in the tab strip {strip:?}",
+            strip = [strip_x, strip_y, strip_w, strip_h]
+        );
+    }
+    let ai = rect_of("ai-toggle");
+    assert!(
+        ai[0] + ai[2] <= 1280.0 - theme::Theme::dark().spacing.large + 0.5,
+        "the AI toggle ends the strip: {:?}",
+        ai
+    );
+    for key in ["sidebar-toggle", "ai-toggle"] {
+        assert!(
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .is_some_and(|e| e.path.contains("/open-tabs")),
+            "{key} lives in the tab strip, not the URL row"
+        );
+    }
     // The lights (about 14 pt tall) are centred in the titlebar band; the URL bar sits below
     // the tab strip, so its controls only need to clear them vertically.
     let lights_bottom = theme::layout::TITLEBAR / 2.0 + 7.0;
@@ -2180,6 +2520,45 @@ fn the_top_bar_toggle_button_collapses_the_sidebar() {
     let mut h = Harness::in_workspace(dir.path());
     h.click("sidebar-toggle");
     assert_eq!(h.rt.state.sidebar.pane.shown_width(), 0.0);
+}
+
+#[test]
+fn the_sidebar_search_field_has_the_standard_height_icon_and_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.run_frames(90);
+    let box_rect = rect_of(&mut h, "sidebar-search");
+    assert_eq!(
+        box_rect[3],
+        theme::sidebar::SEARCH_HEIGHT,
+        "the search field is as tall as the app's other inputs"
+    );
+    let input = rect_of(&mut h, "sidebar-filter");
+    assert!(
+        input[0] >= box_rect[0] + 8.0 + theme::sidebar::SEARCH_ICON,
+        "the text starts after the box's padding and the magnifier: {:?} in {:?}",
+        input,
+        box_rect
+    );
+    assert!(
+        input[0] + input[2] <= box_rect[0] + box_rect[2] - 8.0 + 0.5,
+        "the text keeps a right padding: {:?} in {:?}",
+        input,
+        box_rect
+    );
+    assert_eq!(h.label_of("sidebar-filter"), "Search requests");
+    let search_path = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sidebar-search"))
+        .expect("the search box")
+        .path;
+    assert!(
+        h.elements()
+            .iter()
+            .any(|e| e.path.starts_with(&format!("{search_path}/")) && e.role == "icon"),
+        "the magnifier leads the field"
+    );
 }
 
 #[test]
@@ -3416,4 +3795,71 @@ fn reopening_from_the_global_request_history_restores_the_response() {
         h.rt.state.reply().is_some(),
         "the stored response comes back"
     );
+}
+
+#[test]
+fn standard_editor_keys_work_in_the_body_editor() {
+    let mut h = empty_raw_body_editor();
+    h.rt.state.draft.body.raw.replace_text("one two\nthree");
+    h.rt.invalidate();
+    h.settle();
+    let cmd = Mods {
+        cmd: true,
+        logo: true,
+        ..Mods::default()
+    };
+    let cmd_shift = Mods { shift: true, ..cmd };
+    let edit = |h: &mut Harness| h.rt.state.draft.body.raw.range();
+
+    h.rt.state.draft.body.raw.set_caret(4);
+    h.press(Key::Command('a'), cmd);
+    assert_eq!(edit(&mut h), (0, 13), "cmd+A selects all");
+
+    h.rt.state.draft.body.raw.set_caret(4);
+    h.press(
+        Key::Left,
+        Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(edit(&mut h), (0, 0), "option+left moves by a word");
+
+    h.rt.state.draft.body.raw.set_caret(4);
+    h.press(
+        Key::Right,
+        Mods {
+            alt: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(edit(&mut h), (4, 7), "option+shift+right extends by a word");
+
+    h.rt.state.draft.body.raw.set_caret(1);
+    h.press(Key::Right, cmd);
+    assert_eq!(edit(&mut h), (7, 7), "cmd+right goes to the line end");
+
+    h.rt.state.draft.body.raw.set_caret(5);
+    h.press(Key::Left, cmd);
+    assert_eq!(edit(&mut h), (0, 0), "cmd+left goes to the line start");
+
+    h.rt.state.draft.body.raw.set_caret(5);
+    h.press(Key::Left, cmd_shift);
+    assert_eq!(
+        edit(&mut h),
+        (0, 5),
+        "shift+cmd+left selects to the line start"
+    );
+
+    h.rt.state.draft.body.raw.replace_text("ab");
+    h.rt.state.draft.body.raw.set_caret(2);
+    h.rt.invalidate();
+    h.settle();
+    h.type_text("x");
+    assert_eq!(h.rt.state.draft.body.raw.text, "abx");
+    h.press(Key::Command('z'), cmd);
+    assert_eq!(h.rt.state.draft.body.raw.text, "ab", "cmd+Z undoes");
+    h.press(Key::Command('z'), cmd_shift);
+    assert_eq!(h.rt.state.draft.body.raw.text, "abx", "shift+cmd+Z redoes");
 }

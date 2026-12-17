@@ -1,5 +1,6 @@
 mod ai;
 mod cli;
+mod code_edit;
 mod commands;
 mod effects;
 mod environment;

@@ -254,13 +254,6 @@ fn tabs(s: &State, headers: &[(String, String)]) -> El {
                     "Save response body",
                     CommandId::SaveBody,
                     text("⤓").font(t.fonts.ui_medium).color(t.text_muted),
-                ))
-                .child(icon_action(
-                    s,
-                    "copy-curl",
-                    "Copy request as cURL (redacted)",
-                    CommandId::CopyAsCurl,
-                    text("⌁").font(t.fonts.ui_medium).color(t.text_muted),
                 )),
         ),
     )
