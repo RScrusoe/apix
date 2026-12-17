@@ -194,6 +194,7 @@ fn header(s: &State, clearance: Clearance) -> El {
         .pr(t.spacing.small)
         .center_y()
         .window_drag()
+        .gap(sidebar_theme::HEADER_ACTION_GAP)
         .child(
             text("Collections")
                 .font(t.fonts.small_medium)
@@ -202,43 +203,83 @@ fn header(s: &State, clearance: Clearance) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(
-            row()
-                .key("sidebar-new-folder")
-                .role("button")
-                .label("New folder")
-                .help("New folder (⌘⇧N)")
-                .size(28.0, 28.0)
-                .center()
-                .radius(t.radii.small)
-                .hover(t.hover)
-                .focusable(true)
-                .focus_ring(2.0, 0.0, t.focus_ring)
-                .child(icon(&FOLDER_PLUS, 16.0).color(t.text_muted))
-                .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::NewFolder), tx)),
-        )
-        .child(
-            row()
-                .key("sidebar-new-request")
-                .role("button")
-                .label("New request")
-                .help("New request (⌘N)")
-                .size(28.0, 28.0)
-                .center()
-                .radius(t.radii.small)
-                .hover(t.hover)
-                .focusable(true)
-                .focus_ring(2.0, 0.0, t.focus_ring)
-                .child(text("+").font(t.fonts.title).color(t.text_muted))
-                .on_press_tx(|s, tx| effects::dispatch(s, Action::Run(CommandId::NewRequest), tx)),
-        )
+        .child(header_action(
+            s,
+            "sidebar-import",
+            "Import",
+            "Import…",
+            &IMPORT,
+            CommandId::ImportPostman,
+        ))
+        .child(header_action(
+            s,
+            "sidebar-new-folder",
+            "New folder",
+            "New folder (⌘⇧N)",
+            &FOLDER_PLUS,
+            CommandId::NewFolder,
+        ))
+        .child(header_action(
+            s,
+            "sidebar-new-request",
+            "New request",
+            "New request (⌘N)",
+            &PLUS,
+            CommandId::NewRequest,
+        ))
 }
 
-/// A folder with a plus, for the header's New folder button.
+/// One header action button: the same square, radius, hover, focus ring and glyph size for
+/// every action, so the set reads as one control group.
+fn header_action(
+    s: &State,
+    key: &str,
+    label: &'static str,
+    help: &'static str,
+    glyph: &'static rune::Icon,
+    id: CommandId,
+) -> El {
+    let t = &s.theme;
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(help)
+        .size(sidebar_theme::HEADER_ACTION, sidebar_theme::HEADER_ACTION)
+        .center()
+        .radius(t.radii.small)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
+        .child(icon(glyph, sidebar_theme::HEADER_ACTION_ICON).color(t.text_muted))
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::Run(id), tx))
+}
+
+// The header's icons share one 16 pt grid and one stroke weight, so they match.
+
+/// Import: an arrow dropping into a tray.
+static IMPORT: rune::Icon = rune::Icon {
+    name: "import",
+    view: 16.0,
+    body: r#"<path d="M8 2.5v6.5M8 9 5.75 6.75M8 9l2.25-2.25" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M3 10.5v1.75c0 .41.34.75.75.75h8.5c.41 0 .75-.34.75-.75V10.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// A folder with a plus.
 static FOLDER_PLUS: rune::Icon = rune::Icon {
     name: "folder-plus",
     view: 16.0,
-    body: r#"<path d="M2.5 5c0-.8.7-1.5 1.5-1.5H6l1.5 1.5h6c.8 0 1.5.7 1.5 1.5v5c0 .8-.7 1.5-1.5 1.5h-9C3.2 13 2.5 12.3 2.5 11.5V5z" stroke="currentColor" stroke-width="1" fill="none"/><path d="M8 7.5v3M6.5 9h3" stroke="currentColor" stroke-width="1"/>"#,
+    body: r#"<path d="M2.5 5c0-.83.67-1.5 1.5-1.5H6l1.5 1.5h6c.83 0 1.5.67 1.5 1.5v5c0 .83-.67 1.5-1.5 1.5h-9C3.17 13 2.5 12.33 2.5 11.5V5z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/><path d="M8 7.25v3.5M6.25 9h3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
+
+/// A plain plus, drawn like the other icons instead of a heavier text glyph.
+static PLUS: rune::Icon = rune::Icon {
+    name: "plus",
+    view: 16.0,
+    body: r#"<path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
 
 /// The row following the pointer while a request is dragged.

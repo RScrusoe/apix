@@ -21,6 +21,7 @@ pub fn view(s: &State, clearance: Clearance) -> El {
         .key("open-tabs")
         .w_full()
         .h(size::TAB_STRIP_HEIGHT)
+        .pt(size::TAB_STRIP_TOP_PADDING)
         .pl(clearance.leading)
         .pr(clearance.trailing)
         .window_drag()

@@ -2903,6 +2903,80 @@ fn the_sidebar_header_creates_a_folder() {
 }
 
 #[test]
+fn the_sidebar_header_import_opens_the_import_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.click("sidebar-import");
+    let (kind, options) = h.rt.file_dialog().expect("the import asks for a file");
+    assert_eq!(kind, rune::FileDialogKind::Open);
+    assert!(
+        options.title.contains("Import"),
+        "the dialog is the Postman import, not another picker: {}",
+        options.title
+    );
+    h.rt.resolve_file_dialog(None).unwrap();
+    h.settle();
+}
+
+#[test]
+fn the_sidebar_header_creates_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.click("sidebar-new-request");
+    assert!(h.has("rename-input"), "the new request opens in rename");
+    assert_eq!(h.rt.state.sidebar.rename_edit.text, "New request");
+    h.press(Key::Escape, Mods::default());
+}
+
+#[test]
+fn sidebar_header_actions_share_one_size_gap_and_centre_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let keys = [
+        "sidebar-import",
+        "sidebar-new-folder",
+        "sidebar-new-request",
+    ];
+    let rects: Vec<[f32; 4]> = keys.iter().map(|key| rect_of(&mut h, key)).collect();
+    let [_, _, width, height] = rects[0];
+    let centre = rects[0][1] + height / 2.0;
+    for (key, [_, y, w, hh]) in keys.iter().zip(&rects) {
+        assert_eq!((*w, *hh), (width, height), "{key} has a different size");
+        assert!(
+            (y + hh / 2.0 - centre).abs() <= 0.5,
+            "{key} is off the shared centre line"
+        );
+    }
+    let gaps: Vec<f32> = rects
+        .windows(2)
+        .map(|pair| pair[1][0] - (pair[0][0] + pair[0][2]))
+        .collect();
+    assert!(
+        gaps.windows(2).all(|pair| (pair[0] - pair[1]).abs() <= 0.5),
+        "the buttons are not evenly spaced: {gaps:?}"
+    );
+}
+
+#[test]
+fn the_active_request_tab_keeps_breathing_room_below_the_window_top() {
+    let mut h = Harness::with_ok_reply();
+    let [_, strip_y, _, _] = rect_of(&mut h, "open-tabs");
+    let [_, tab_y, _, tab_h] = rect_of(&mut h, "open-tab-0");
+    assert!(
+        tab_y - strip_y >= 4.0,
+        "the active tab starts at {tab_y}, flush with the strip top {strip_y}"
+    );
+    let tab_centre = tab_y + tab_h / 2.0;
+    for key in ["sidebar-toggle", "ai-toggle"] {
+        let [_, y, _, hh] = rect_of(&mut h, key);
+        assert!(
+            (y + hh / 2.0 - tab_centre).abs() <= 0.5,
+            "{key} is off the tab strip's centre line"
+        );
+    }
+}
+
+#[test]
 fn dragging_a_request_shows_a_ghost_following_the_pointer() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());

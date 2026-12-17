@@ -42,6 +42,13 @@ pub mod sidebar {
     pub const SEARCH_ICON: f32 = 13.0;
     /// Between the magnifier and the text, and around both.
     pub const SEARCH_GAP: f32 = 6.0;
+
+    /// One square size for every header action button, so the set aligns.
+    pub const HEADER_ACTION: f32 = 28.0;
+    /// One glyph size inside a header action button.
+    pub const HEADER_ACTION_ICON: f32 = 16.0;
+    /// Between two header action buttons.
+    pub const HEADER_ACTION_GAP: f32 = 2.0;
 }
 
 pub mod request_editor {
@@ -58,7 +65,9 @@ pub mod request_editor {
     pub const TEXT_LINE_HEIGHT: f32 = 16.0;
     pub const TAB_BAR_HEIGHT: f32 = super::tabs::HEIGHT;
     /// Open-request tab strip, above the request editor's own tabs.
-    pub const TAB_STRIP_HEIGHT: f32 = 34.0;
+    pub const TAB_STRIP_HEIGHT: f32 = 38.0;
+    /// Breathing room above the strip, so the active pill is not flush with the window top.
+    pub const TAB_STRIP_TOP_PADDING: f32 = 4.0;
     pub const TAB_CHIP_HEIGHT: f32 = 26.0;
     pub const TAB_CHIP_MAX_WIDTH: f32 = 240.0;
     pub const TAB_TITLE_MAX_WIDTH: f32 = 150.0;
