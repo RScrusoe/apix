@@ -275,6 +275,98 @@ fn reorder_persists_and_new_requests_join_existing_order() {
 }
 
 #[test]
+fn mixed_requests_and_folders_share_one_order_list() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    create_folder(root, Path::new(""), "Users").unwrap();
+    create_request(root, Path::new(""), &request("Ping")).unwrap();
+    create_folder(root, Path::new(""), "Archive").unwrap();
+
+    reorder(
+        root,
+        Path::new(""),
+        vec!["archive".into(), "ping".into(), "users".into()],
+    )
+    .unwrap();
+
+    let loaded = load_collection(root).unwrap();
+    assert_eq!(
+        names(&loaded.collection.items),
+        ["Archive/", "Ping", "Users/"]
+    );
+    assert_eq!(read_order(root), ["archive", "ping", "users"]);
+}
+
+#[test]
+fn collection_order_defaults_to_the_visible_listing_and_appends_new_ones() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["Beta", "Alpha"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    assert_eq!(
+        collection_order(root).unwrap(),
+        ["Alpha", "Beta"],
+        "no stored order yet: the alphabetical listing is the visible order"
+    );
+
+    set_collection_order(root, vec!["Beta".into(), "Alpha".into()]).unwrap();
+    assert_eq!(collection_order(root).unwrap(), ["Beta", "Alpha"]);
+
+    fs::create_dir_all(root.join("Gamma")).unwrap();
+    assert_eq!(
+        collection_order(root).unwrap(),
+        ["Beta", "Alpha", "Gamma"],
+        "a new collection lands last"
+    );
+}
+
+#[test]
+fn a_duplicated_collection_sits_after_its_original() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["Alpha", "Beta"] {
+        save_collection(
+            &root.join(name),
+            &Collection {
+                name: name.into(),
+                items: vec![],
+            },
+        )
+        .unwrap();
+    }
+    set_collection_order(root, vec!["Beta".into(), "Alpha".into()]).unwrap();
+
+    let copy = duplicate_collection(root, "Alpha").unwrap();
+    assert_eq!(copy, Path::new("alpha-copy"));
+    assert_eq!(
+        collection_order(root).unwrap(),
+        ["Beta", "Alpha", "alpha-copy"]
+    );
+}
+
+#[test]
+fn renaming_a_collection_keeps_its_place_in_the_workspace_order() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["Alpha", "Beta"] {
+        save_collection(
+            &root.join(name),
+            &Collection {
+                name: name.into(),
+                items: vec![],
+            },
+        )
+        .unwrap();
+    }
+    set_collection_order(root, vec!["Beta".into(), "Alpha".into()]).unwrap();
+
+    let renamed = rename_collection(root, "Alpha", "Zulu").unwrap();
+    assert_eq!(renamed, Path::new("zulu"));
+    assert_eq!(collection_order(root).unwrap(), ["Beta", "zulu"]);
+}
+
+#[test]
 fn create_request_and_folder_handle_collisions() {
     let dir = TempDir::new().unwrap();
     let first = create_request(dir.path(), Path::new(""), &request("Same")).unwrap();

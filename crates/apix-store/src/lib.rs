@@ -11,9 +11,10 @@ mod slug;
 pub use error::{LoadWarning, StoreError};
 pub use load::{LoadedCollection, PathNode, load_collection};
 pub use ops::{
-    create_folder, create_request, delete, duplicate_collection, duplicate_folder,
-    duplicate_request, move_item, move_item_between, rename, rename_collection, reorder,
-    save_collection, save_request,
+    append_collection, collection_order, create_folder, create_request, delete,
+    duplicate_collection, duplicate_folder, duplicate_request, move_item, move_item_between,
+    place_collection_after, rename, rename_collection, reorder, save_collection, save_request,
+    set_collection_order,
 };
 pub use slug::{slugify, unique_slug};
 

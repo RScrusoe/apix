@@ -1108,6 +1108,7 @@ fn import_postman(s: &mut State, result: Result<String, String>) -> Vec<Effect> 
     let warnings = imported.warnings.len();
     match apix_store::save_collection(&paths.collection_dir(&name), &imported.collection) {
         Ok(()) => {
+            let _ = apix_store::append_collection(paths.workspace(), &name);
             sidebar::reload_tree(s, None);
             let note = if warnings == 0 {
                 format!("Imported {name}")

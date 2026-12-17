@@ -42,9 +42,9 @@ impl Node {
         matches!(self.kind, Kind::Folder)
     }
 
-    /// Rows a person can drag to move: requests and folders, not whole collections.
+    /// Rows a person can drag: requests and folders to move, collections to reorder.
     pub fn is_draggable(&self) -> bool {
-        self.is_request() || self.is_folder()
+        self.is_request() || self.is_folder() || self.kind == Kind::Collection
     }
 
     /// Rows a drag can land inside: folders and collections.
@@ -98,7 +98,7 @@ pub fn new_tree() -> TreeModel<Node> {
 /// collection when the workspace is new.
 pub fn load(root: &Path) -> io::Result<TreeModel<Node>> {
     fs::create_dir_all(root)?;
-    let mut dirs = collection_dirs(root)?;
+    let mut dirs = apix_store::collection_order(root).map_err(io::Error::other)?;
     if dirs.is_empty() {
         let first = root.join(FIRST_COLLECTION);
         save_collection(
@@ -134,17 +134,6 @@ pub fn load(root: &Path) -> io::Result<TreeModel<Node>> {
         tree.set_expanded(&id, true);
     }
     Ok(tree)
-}
-
-fn collection_dirs(root: &Path) -> io::Result<Vec<String>> {
-    let mut names: Vec<String> = fs::read_dir(root)?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| !name.starts_with('.'))
-        .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    Ok(names)
 }
 
 fn insert_items(

@@ -171,14 +171,28 @@ pub fn duplicate_folder(root: &Path, rel_path: &Path) -> Result<PathBuf, StoreEr
     Ok(new_rel)
 }
 
-/// Renames a top-level collection directory and its stored display name.
-/// Returns the new collection directory name.
+/// Renames a top-level collection directory and its stored display name, keeping its place
+/// in the workspace order. Returns the new collection directory name.
 pub fn rename_collection(
     root: &Path,
     collection: &str,
     new_name: &str,
 ) -> Result<PathBuf, StoreError> {
-    rename(root, Path::new(collection), new_name)
+    let order = collection_order(root)?;
+    let renamed = rename(root, Path::new(collection), new_name)?;
+    let new_slug = renamed.to_string_lossy().into_owned();
+    let order = order
+        .into_iter()
+        .map(|name| {
+            if name == collection {
+                new_slug.clone()
+            } else {
+                name
+            }
+        })
+        .collect();
+    set_collection_order(root, order)?;
+    Ok(renamed)
 }
 
 /// Duplicates a top-level collection with its whole tree under a unique `<name> copy`
@@ -202,6 +216,7 @@ pub fn duplicate_collection(root: &Path, collection: &str) -> Result<PathBuf, St
             items: loaded.collection.items,
         },
     )?;
+    place_collection_after(root, collection, &slug)?;
     Ok(PathBuf::from(slug))
 }
 
@@ -317,6 +332,67 @@ pub fn reorder(root: &Path, parent_rel: &Path, order: Vec<String>) -> Result<(),
     let mut meta = read_folder_meta(&parent)?;
     meta.order = order;
     write_folder_meta(&parent, &meta)
+}
+
+fn collection_dirs(root: &Path) -> Result<Vec<String>, StoreError> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root).map_err(|e| StoreError::io(root, e))? {
+        let entry = entry.map_err(|e| StoreError::io(root, e))?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') {
+            names.push(name);
+        }
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    Ok(names)
+}
+
+/// The workspace's collections in shown order: those the stored order lists, in that
+/// order, then any others alphabetically (so a new or imported collection lands last).
+pub fn collection_order(root: &Path) -> Result<Vec<String>, StoreError> {
+    let mut names = collection_dirs(root)?;
+    let order = read_folder_meta(root)?.order;
+    names.sort_by_key(|name| {
+        order
+            .iter()
+            .position(|slug| slug == name)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(names)
+}
+
+/// Persists the workspace's collection order (directory names).
+pub fn set_collection_order(root: &Path, order: Vec<String>) -> Result<(), StoreError> {
+    let mut meta = read_folder_meta(root)?;
+    if meta.order == order {
+        return Ok(());
+    }
+    meta.order = order;
+    write_folder_meta(root, &meta)
+}
+
+/// Makes `collection` the last one in the stored order, materializing the order from the
+/// shown tree first when the workspace has none yet.
+pub fn append_collection(root: &Path, collection: &str) -> Result<(), StoreError> {
+    let mut order = collection_order(root)?;
+    order.retain(|name| name != collection);
+    order.push(collection.to_string());
+    set_collection_order(root, order)
+}
+
+/// Moves `new` to sit right after `original` in the stored order.
+pub fn place_collection_after(root: &Path, original: &str, new: &str) -> Result<(), StoreError> {
+    let mut order = collection_order(root)?;
+    order.retain(|name| name != new);
+    let at = order
+        .iter()
+        .position(|name| name == original)
+        .map_or(order.len(), |at| at + 1);
+    order.insert(at, new.to_string());
+    set_collection_order(root, order)
 }
 
 /// Writes a whole collection tree, creating `dir` if needed. Files whose slug matches an

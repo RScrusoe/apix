@@ -768,6 +768,24 @@ pub enum DropSide {
     Into,
 }
 
+/// Which part of a row a pointer at `fraction` (0 at the top, 1 at the bottom) means: the top
+/// and bottom quarters insert beside the row, the middle half nests inside a container.
+/// A request has no inside, so its middle picks the nearer half.
+pub fn drop_side(fraction: f32, target: &Node) -> DropSide {
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction < 0.25 {
+        DropSide::Before
+    } else if fraction > 0.75 {
+        DropSide::After
+    } else if target.is_container() {
+        DropSide::Into
+    } else if fraction < 0.5 {
+        DropSide::Before
+    } else {
+        DropSide::After
+    }
+}
+
 /// The container a drop lands in, and its collection.
 fn drop_destination(target: &Node, side: DropSide) -> (String, String) {
     let rel = match side {
@@ -784,7 +802,8 @@ fn drop_destination(target: &Node, side: DropSide) -> (String, String) {
 }
 
 /// Whether `target`/`side` is a legal landing place for `source`: not itself, not inside
-/// its own subtree, and a request stays in its collection.
+/// its own subtree, a request stays in its collection, and a collection only reorders
+/// among collections.
 pub fn drop_is_valid(
     tree: &TreeModel<Node>,
     source_id: &str,
@@ -794,7 +813,14 @@ pub fn drop_is_valid(
     let (Some(source), Some(target)) = (tree.get(source_id), tree.get(target_id)) else {
         return false;
     };
-    if source_id == target_id || source.kind == Kind::Collection {
+    if source_id == target_id {
+        return false;
+    }
+    if source.kind == Kind::Collection {
+        return target.kind == Kind::Collection
+            && matches!(side, DropSide::Before | DropSide::After);
+    }
+    if target.kind == Kind::Collection && side != DropSide::Into {
         return false;
     }
     let (collection, rel) = drop_destination(target, side);
@@ -811,11 +837,7 @@ pub fn drop_is_valid(
 }
 
 pub fn item_drag_start(s: &mut State, id: &str) {
-    if s.sidebar
-        .tree
-        .get(id)
-        .is_some_and(|node| node.is_request() || node.kind == Kind::Folder)
-    {
+    if s.sidebar.tree.get(id).is_some_and(Node::is_draggable) {
         s.sidebar.drag_source = Some(id.to_string());
         s.sidebar.drag_target = Some(id.to_string());
         s.sidebar.drag_row = None;
@@ -828,9 +850,19 @@ pub fn item_drag_point(s: &mut State, point: [f32; 2]) {
 }
 
 pub fn item_drag_target(s: &mut State, target: Option<&str>, row: Option<usize>, side: DropSide) {
-    s.sidebar.drag_target = target.map(str::to_string);
-    s.sidebar.drag_row = row;
-    s.sidebar.drag_side = side;
+    let valid = match (s.sidebar.drag_source.as_deref(), target) {
+        (Some(source), Some(target)) => drop_is_valid(&s.sidebar.tree, source, target, side),
+        _ => false,
+    };
+    if valid {
+        s.sidebar.drag_target = target.map(str::to_string);
+        s.sidebar.drag_row = row;
+        s.sidebar.drag_side = side;
+    } else {
+        s.sidebar.drag_target = None;
+        s.sidebar.drag_row = None;
+        s.sidebar.drag_side = DropSide::default();
+    }
 }
 
 pub fn item_drag_end(s: &mut State, cancelled: bool) {
@@ -856,9 +888,12 @@ fn drop_item(s: &mut State, source_id: &str, target_id: &str, side: DropSide) {
     ) else {
         return;
     };
+    if source.kind == Kind::Collection {
+        reorder_collection(s, &source, &target, side);
+        return;
+    }
     let (destination_collection, destination) = drop_destination(&target, side);
     let source_parent = source.container_rel();
-    let target_is_request = target.is_request();
     flush_autosave(s);
     let source_dir = paths.collection_dir(&source.collection);
     let destination_dir = paths.collection_dir(&destination_collection);
@@ -879,34 +914,10 @@ fn drop_item(s: &mut State, source_id: &str, target_id: &str, side: DropSide) {
         follow_open_request(s, &source, &destination_collection, &moved, &source.name);
     }
 
-    if target_is_request {
-        let parent_id = node_id(&destination_collection, &destination);
-        let mut order: Vec<String> = s
-            .sidebar
-            .tree
-            .children(Some(&parent_id))
-            .filter_map(|id| s.sidebar.tree.get(id))
-            .filter(|node| node.id() != source_id)
-            .map(item_slug)
-            .collect();
-        let new_slug = Path::new(&moved)
-            .file_stem()
-            .map(|slug| slug.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let target_slug = item_slug(&target);
-        let at = order
-            .iter()
-            .position(|slug| slug == &target_slug)
-            .unwrap_or(order.len());
-        let at = match side {
-            DropSide::After => at + 1,
-            _ => at,
-        };
-        order.insert(at.min(order.len()), new_slug);
-        if let Err(error) = apix_store::reorder(&destination_dir, Path::new(&destination), order) {
-            s.notice = Some(format!("Could not reorder: {error}").into());
-            return;
-        }
+    let moved_slug = rel_slug(&moved, source.is_request());
+    if let Err(error) = reorder_around(s, source_id, &destination_dir, &target, side, moved_slug) {
+        s.notice = Some(format!("Could not reorder: {error}").into());
+        return;
     }
 
     let moved_id = node_id(&destination_collection, &moved);
@@ -922,12 +933,90 @@ fn drop_item(s: &mut State, source_id: &str, target_id: &str, side: DropSide) {
     reload_tree(s, Some(&select));
 }
 
+/// Writes the destination container's order with the moved row placed beside or inside the
+/// row it was dropped on. The tree still shows the state before the move, so the source is
+/// taken out before the target's position is read.
+fn reorder_around(
+    s: &State,
+    source_id: &str,
+    collection_dir: &Path,
+    target: &Node,
+    side: DropSide,
+    moved_slug: String,
+) -> Result<(), apix_store::StoreError> {
+    let parent_rel = match side {
+        DropSide::Into => target.container_rel(),
+        _ => target
+            .rel
+            .rsplit_once('/')
+            .map_or(String::new(), |(parent, _)| parent.to_string()),
+    };
+    let parent_id = node_id(&target.collection, &parent_rel);
+    let mut order: Vec<String> = s
+        .sidebar
+        .tree
+        .children(Some(&parent_id))
+        .filter_map(|id| s.sidebar.tree.get(id))
+        .filter(|node| node.id() != source_id)
+        .map(item_slug)
+        .collect();
+    let at = match side {
+        DropSide::Into => order.len(),
+        _ => {
+            let target_slug = item_slug(target);
+            order.iter().position(|slug| slug == &target_slug).map_or(
+                order.len(),
+                |at| match side {
+                    DropSide::After => at + 1,
+                    _ => at,
+                },
+            )
+        }
+    };
+    order.insert(at.min(order.len()), moved_slug);
+    apix_store::reorder(collection_dir, Path::new(&parent_rel), order)
+}
+
+/// Puts a dragged collection before or after another one and persists the workspace order.
+fn reorder_collection(s: &mut State, source: &Node, target: &Node, side: DropSide) {
+    let Some(paths) = s.paths.clone() else {
+        return;
+    };
+    let mut order: Vec<String> = s
+        .sidebar
+        .tree
+        .children(None)
+        .filter_map(|id| s.sidebar.tree.get(id))
+        .filter(|node| node.kind == Kind::Collection)
+        .map(|node| node.collection.clone())
+        .collect();
+    order.retain(|name| name != &source.collection);
+    let target_at = order
+        .iter()
+        .position(|name| name == &target.collection)
+        .unwrap_or(order.len().saturating_sub(1));
+    let at = match side {
+        DropSide::After => target_at + 1,
+        _ => target_at,
+    };
+    order.insert(at.min(order.len()), source.collection.clone());
+    if let Err(error) = apix_store::set_collection_order(paths.workspace(), order) {
+        s.notice = Some(format!("Could not reorder: {error}").into());
+        return;
+    }
+    reload_tree(s, Some(&source.id()));
+}
+
 fn item_slug(node: &Node) -> String {
-    let rel = Path::new(&node.rel);
-    if node.is_request() {
-        rel.file_stem()
+    rel_slug(&node.rel, node.is_request())
+}
+
+fn rel_slug(rel: &str, is_request: bool) -> String {
+    let path = Path::new(rel);
+    if is_request {
+        path.file_stem()
     } else {
-        rel.file_name()
+        path.file_name()
     }
     .map(|slug| slug.to_string_lossy().into_owned())
     .unwrap_or_default()
@@ -1348,6 +1437,28 @@ mod tests {
         );
         assert_eq!(s.open.as_ref().unwrap().id(), duplicate);
         assert_eq!(s.sidebar.tree.get(duplicate).unwrap().name, "ping copy");
+    }
+
+    #[test]
+    fn row_zones_pick_before_inside_or_after() {
+        let node = |kind| Node {
+            name: "n".into(),
+            kind,
+            collection: "C".into(),
+            rel: "f".into(),
+        };
+        let folder = node(Kind::Folder);
+        let collection = node(Kind::Collection);
+        let request = node(Kind::Request(Box::default()));
+        for container in [&folder, &collection] {
+            assert_eq!(drop_side(0.1, container), DropSide::Before);
+            assert_eq!(drop_side(0.5, container), DropSide::Into);
+            assert_eq!(drop_side(0.9, container), DropSide::After);
+        }
+        assert_eq!(drop_side(0.1, &request), DropSide::Before);
+        assert_eq!(drop_side(0.3, &request), DropSide::Before);
+        assert_eq!(drop_side(0.7, &request), DropSide::After);
+        assert_eq!(drop_side(0.9, &request), DropSide::After);
     }
 
     #[test]

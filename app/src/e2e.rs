@@ -1579,15 +1579,16 @@ fn dragging_a_request_shows_the_insertion_line_and_reorders_it() {
     let (from, to) = (index_of(&h, source), index_of(&h, target));
     let row_height = h.rt.state.theme.metrics.sidebar_row_height;
     let (x, y) = h.rt.find(source).unwrap();
+    let end_y = y + (to as f32 - from as f32 - 0.4) * row_height;
     h.rt.pointer_move(x, y);
     h.rt.pointer_down(x, y);
-    h.rt.pointer_move(x, y + (to as f32 - from as f32) * row_height);
+    h.rt.pointer_move(x, end_y);
     h.settle();
     assert!(
         h.has("sidebar-drop-indicator"),
         "an insertion line shows where the request will land"
     );
-    h.rt.pointer_up(x, y + (to as f32 - from as f32) * row_height);
+    h.rt.pointer_up(x, end_y);
     h.settle();
     assert!(!h.has("sidebar-drop-indicator"), "the line clears on drop");
     let root = Paths::under(dir.path()).collection_dir("Scratch");
@@ -3045,10 +3046,12 @@ fn dragging_a_request_onto_a_sibling_reorders_the_sidebar_and_store() {
 
     let (x, y) = h.rt.find("Scratch/zulu.toml").unwrap();
     let target_y = h.rt.find("Scratch/ping.toml").unwrap().1;
+    let row_height = h.rt.state.theme.metrics.sidebar_row_height;
+    let end_y = target_y - 0.4 * row_height;
     h.rt.pointer_move(x, y);
     h.rt.pointer_down(x, y);
-    h.rt.pointer_move(x, target_y);
-    h.rt.pointer_up(x, target_y);
+    h.rt.pointer_move(x, end_y);
+    h.rt.pointer_up(x, end_y);
     h.settle();
 
     let visible: Vec<_> = (0..h.rt.state.sidebar.tree.visible_len())
@@ -3107,7 +3110,7 @@ fn dragging_a_folder_between_siblings_reorders_it() {
     apix_store::create_folder(&collection, std::path::Path::new(""), "zebra").unwrap();
     h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
     h.settle();
-    drag_row(&mut h, "Scratch/zebra", "Scratch/ping.toml");
+    drag_row_zone(&mut h, "Scratch/zebra", "Scratch/ping.toml", 0.1);
     h.settle();
 
     let loaded = apix_store::load_collection(&collection).unwrap();
@@ -3149,6 +3152,282 @@ fn dropping_a_folder_onto_its_own_descendant_is_ignored_and_shows_no_indicator()
 }
 
 #[test]
+fn a_request_rows_top_zone_shows_a_line_above_it_and_inserts_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    add_request(&collection, "", "Zulu");
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/zulu.toml", "Scratch/ping.toml", 0.1);
+    assert_indicator_line(&mut h, "Scratch/ping.toml", false);
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+    assert_no_indicator(&mut h);
+
+    let order = disk_paths(&collection);
+    assert!(
+        position(&order, "zulu.toml") < position(&order, "ping.toml"),
+        "{order:?}"
+    );
+    reload_workspace(&mut h);
+    assert_eq!(
+        child_ids(&h, Some("Scratch"))[..2],
+        ["Scratch/zulu.toml", "Scratch/ping.toml"]
+    );
+}
+
+#[test]
+fn a_request_rows_bottom_zone_shows_a_line_below_it_and_inserts_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    add_request(&collection, "", "Alpha");
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/alpha.toml", "Scratch/ping.toml", 0.9);
+    assert_indicator_line(&mut h, "Scratch/ping.toml", true);
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+
+    let order = disk_paths(&collection);
+    assert!(
+        position(&order, "alpha.toml") > position(&order, "ping.toml"),
+        "{order:?}"
+    );
+    reload_workspace(&mut h);
+    let children = child_ids(&h, Some("Scratch"));
+    assert!(
+        children
+            .iter()
+            .position(|id| id == "Scratch/ping.toml")
+            .unwrap()
+            < children
+                .iter()
+                .position(|id| id == "Scratch/alpha.toml")
+                .unwrap()
+    );
+}
+
+#[test]
+fn a_request_rows_middle_zone_picks_the_nearer_half() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    add_request(&collection, "", "Alpha");
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/alpha.toml", "Scratch/ping.toml", 0.3);
+    assert_indicator_line(&mut h, "Scratch/ping.toml", false);
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+    let order = disk_paths(&collection);
+    assert!(
+        position(&order, "alpha.toml") < position(&order, "ping.toml"),
+        "{order:?}"
+    );
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/alpha.toml", "Scratch/ping.toml", 0.7);
+    assert_indicator_line(&mut h, "Scratch/ping.toml", true);
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+    let order = disk_paths(&collection);
+    assert!(
+        position(&order, "alpha.toml") > position(&order, "ping.toml"),
+        "{order:?}"
+    );
+}
+
+#[test]
+fn a_folder_rows_top_zone_shows_a_line_above_it_and_inserts_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    apix_store::create_folder(&collection, std::path::Path::new(""), "archive").unwrap();
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/ping.toml", "Scratch/archive", 0.1);
+    assert_indicator_line(&mut h, "Scratch/archive", false);
+    h.rt.pointer_up(x, end_y);
+    h.rt.invalidate();
+    h.settle();
+    let order = disk_paths(&collection);
+    assert!(
+        position(&order, "ping.toml") < position(&order, "archive"),
+        "{order:?}"
+    );
+}
+
+#[test]
+fn a_folder_rows_bottom_zone_shows_a_line_below_it_and_inserts_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    apix_store::create_folder(&collection, std::path::Path::new(""), "archive").unwrap();
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/ping.toml", "Scratch/archive", 0.9);
+    assert_indicator_line(&mut h, "Scratch/archive", true);
+    h.rt.pointer_up(x, end_y);
+    h.rt.invalidate();
+    h.settle();
+    let order = disk_paths(&collection);
+    assert!(
+        position(&order, "ping.toml") > position(&order, "archive"),
+        "{order:?}"
+    );
+    reload_workspace(&mut h);
+    assert!(h.rt.state.sidebar.tree.contains("Scratch/ping.toml"));
+}
+
+#[test]
+fn a_request_dropped_middle_of_a_folder_row_nests_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/ping.toml", "Scratch/users", 0.5);
+    assert!(
+        !h.has("sidebar-drop-indicator"),
+        "an inside drop highlights the row instead of drawing a line"
+    );
+    assert_row_highlighted(&mut h, "Scratch/users");
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+
+    let collection = dir.path().join("collections/Scratch");
+    assert!(collection.join("users/ping.toml").exists());
+    assert!(!collection.join("ping.toml").exists());
+    reload_workspace(&mut h);
+    assert!(h.rt.state.sidebar.tree.contains("Scratch/users/ping.toml"));
+}
+
+#[test]
+fn a_folder_dropped_middle_of_a_folder_row_nests_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    apix_store::create_folder(&collection, std::path::Path::new(""), "archive").unwrap();
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/archive", "Scratch/users", 0.5);
+    assert_row_highlighted(&mut h, "Scratch/users");
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+
+    assert!(collection.join("users/archive").is_dir());
+    assert!(!collection.join("archive").exists());
+    reload_workspace(&mut h);
+    assert!(h.rt.state.sidebar.tree.contains("Scratch/users/archive"));
+}
+
+#[test]
+fn a_request_dropped_between_two_folders_lands_between_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    for folder in ["aaa", "mmm"] {
+        apix_store::create_folder(&collection, std::path::Path::new(""), folder).unwrap();
+    }
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/ping.toml", "Scratch/mmm", 0.1);
+    h.rt.pointer_up(x, end_y);
+    h.rt.invalidate();
+    h.settle();
+    let order = disk_paths(&collection);
+    let aaa = position(&order, "aaa");
+    let ping = position(&order, "ping.toml");
+    let mmm = position(&order, "mmm");
+    assert!(aaa < ping && ping < mmm, "{order:?}");
+}
+
+#[test]
+fn a_folder_dropped_between_two_requests_lands_between_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    add_request(&collection, "", "Aaa");
+    reload_workspace(&mut h);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch/users", "Scratch/ping.toml", 0.1);
+    h.rt.pointer_up(x, end_y);
+    h.rt.invalidate();
+    h.settle();
+    let order = disk_paths(&collection);
+    let aaa = position(&order, "aaa.toml");
+    let users = position(&order, "users");
+    let ping = position(&order, "ping.toml");
+    assert!(aaa < users && users < ping, "{order:?}");
+    reload_workspace(&mut h);
+    assert!(h.rt.state.sidebar.tree.contains("Scratch/users"));
+}
+
+#[test]
+fn a_collection_reorders_by_drag_and_the_order_survives_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    std::fs::create_dir_all(dir.path().join("collections/Other")).unwrap();
+    reload_workspace(&mut h);
+    assert_eq!(collection_ids(&h), ["Other", "Scratch"]);
+
+    let (x, end_y) = drag_hold(&mut h, "Scratch", "Other", 0.1);
+    assert_indicator_line(&mut h, "Other", false);
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+    assert_eq!(collection_ids(&h), ["Scratch", "Other"]);
+
+    reload_workspace(&mut h);
+    assert_eq!(
+        collection_ids(&h),
+        ["Scratch", "Other"],
+        "the workspace order is persisted"
+    );
+}
+
+#[test]
+fn an_invalid_target_shows_no_indicator_and_drops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+
+    // A collection can only reorder among collections, never go inside one.
+    let (x, end_y) = drag_hold(&mut h, "Scratch", "Scratch/users", 0.5);
+    assert_no_indicator(&mut h);
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+    assert!(dir.path().join("collections/Scratch/users").is_dir());
+
+    // Nor inside another collection.
+    std::fs::create_dir_all(dir.path().join("collections/Other")).unwrap();
+    reload_workspace(&mut h);
+    let (x, end_y) = drag_hold(&mut h, "Scratch", "Other", 0.5);
+    assert_no_indicator(&mut h);
+    h.rt.pointer_up(x, end_y);
+    h.settle();
+    assert_eq!(collection_ids(&h), ["Other", "Scratch"]);
+}
+
+#[test]
+fn leaving_the_sidebar_clears_the_drop_indicator() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let (x, y) = h.rt.find("Scratch/ping.toml").unwrap();
+    let target_y = h.rt.find("Scratch/users").unwrap().1;
+    let row_height = h.rt.state.theme.metrics.sidebar_row_height;
+    let end_y = target_y - 0.4 * row_height;
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, end_y);
+    h.settle();
+    assert!(h.has("sidebar-drop-indicator"));
+
+    h.rt.pointer_move(-80.0, end_y);
+    h.settle();
+    assert_no_indicator(&mut h);
+    h.rt.pointer_up(-80.0, end_y);
+    h.settle();
+}
+
+#[test]
 fn moving_a_folder_keeps_an_open_request_saving_to_the_new_path() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
@@ -3181,18 +3460,122 @@ fn moving_a_folder_keeps_an_open_request_saving_to_the_new_path() {
 
 /// Drags a sidebar row onto another row, moving one row at a time like a person would.
 fn drag_row(h: &mut Harness, source: &str, target: &str) {
-    let index_of = |h: &Harness, id: &str| {
-        (0..h.rt.state.sidebar.tree.visible_len())
-            .find(|index| h.rt.state.sidebar.tree.visible_id(*index) == Some(id))
-            .unwrap_or_else(|| panic!("{id} is not visible"))
-    };
-    let row_height = h.rt.state.theme.metrics.sidebar_row_height;
-    let (from, to) = (index_of(h, source), index_of(h, target));
+    drag_row_zone(h, source, target, 0.5);
+}
+
+/// Drags a sidebar row onto `fraction` of the target row (0 = its top, 1 = its bottom),
+/// stepping the pointer so the drag sees a real path, then releases it.
+fn drag_row_zone(h: &mut Harness, source: &str, target: &str, fraction: f32) {
+    let (x, end_y) = drag_hold(h, source, target, fraction);
+    h.rt.pointer_up(x, end_y);
+    h.rt.invalidate();
+}
+
+/// Presses `source` and drags the pointer to `fraction` of `target`, leaving the button
+/// down. Returns the pointer's last position.
+fn drag_hold(h: &mut Harness, source: &str, target: &str, fraction: f32) -> (f32, f32) {
     let (x, y) = h.rt.find(source).unwrap();
+    let target_y = h.rt.find(target).unwrap().1;
+    let row_height = h.rt.state.theme.metrics.sidebar_row_height;
+    let end_y = target_y + (fraction - 0.5) * row_height;
     h.rt.pointer_move(x, y);
     h.rt.pointer_down(x, y);
-    h.rt.pointer_move(x, y + (to as f32 - from as f32) * row_height);
-    h.rt.pointer_up(x, y + (to as f32 - from as f32) * row_height);
+    let steps = ((end_y - y).abs() / (row_height / 2.0)).ceil().max(1.0) as usize;
+    for step in 1..=steps {
+        let t = step as f32 / steps as f32;
+        h.rt.pointer_move(x, y + (end_y - y) * t);
+    }
+    h.settle();
+    (x, end_y)
+}
+
+/// Asserts the insertion line is drawn at `target`'s top (before) or bottom (after) edge,
+/// indented to the target row's depth.
+fn assert_indicator_line(h: &mut Harness, target: &str, after: bool) {
+    let [row_x, row_y, _, row_h] = rect_of(h, target);
+    let [line_x, line_y, line_w, line_h] = rect_of(h, "sidebar-drop-indicator");
+    let expected_y = if after { row_y + row_h } else { row_y };
+    assert!(
+        (line_y + line_h / 2.0 - expected_y).abs() <= 1.5,
+        "line at {line_y}, expected {expected_y} for {target} (after={after})"
+    );
+    let depth = h.rt.state.sidebar.tree.depth(target).unwrap();
+    let t = &h.rt.state.theme;
+    let expected_x = row_x + t.spacing.x_small + depth as f32 * t.metrics.sidebar_indent;
+    assert!(
+        (line_x - expected_x).abs() <= 1.0,
+        "line at {line_x}, expected {expected_x} at depth {depth}"
+    );
+    assert!(line_w > 0.0 && line_h > 0.0, "the line is visible");
+}
+
+fn assert_no_indicator(h: &mut Harness) {
+    assert!(
+        !h.has("sidebar-drop-indicator"),
+        "no insertion line expected"
+    );
+}
+
+fn assert_row_highlighted(h: &mut Harness, id: &str) {
+    let expected = h.rt.state.theme.accent.alpha(0.16);
+    let element = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("no element keyed {id}"));
+    assert_eq!(element.fill, expected, "{id} is not highlighted");
+}
+
+fn reload_workspace(h: &mut Harness) {
+    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
+    h.settle();
+}
+
+fn add_request(collection: &std::path::Path, parent: &str, name: &str) {
+    apix_store::create_request(
+        collection,
+        std::path::Path::new(parent),
+        &Request {
+            name: name.into(),
+            url: format!("https://x.test/{name}"),
+            ..Request::default()
+        },
+    )
+    .unwrap();
+}
+
+fn child_ids(h: &Harness, parent: Option<&str>) -> Vec<String> {
+    h.rt.state
+        .sidebar
+        .tree
+        .children(parent)
+        .map(str::to_string)
+        .collect()
+}
+
+fn collection_ids(h: &Harness) -> Vec<String> {
+    child_ids(h, None)
+}
+
+/// Every path in the collection on disk, depth first, in stored order.
+fn disk_paths(root: &std::path::Path) -> Vec<String> {
+    fn walk(nodes: &[apix_store::PathNode], out: &mut Vec<String>) {
+        for node in nodes {
+            out.push(node.rel_path.to_string_lossy().into_owned());
+            walk(&node.children, out);
+        }
+    }
+    let loaded = apix_store::load_collection(root).unwrap();
+    let mut out = Vec::new();
+    walk(&loaded.paths, &mut out);
+    out
+}
+
+fn position(order: &[String], needle: &str) -> usize {
+    order
+        .iter()
+        .position(|path| path == needle)
+        .unwrap_or_else(|| panic!("{needle} not in {order:?}"))
 }
 
 #[test]

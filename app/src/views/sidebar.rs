@@ -416,16 +416,14 @@ fn build_row(s: &State, i: usize) -> El {
     let renaming = s.sidebar.rename.as_deref() == Some(r.id);
     let active = s.open.as_ref().is_some_and(|open| open.id() == id);
     let drag_target = s.sidebar.drag_target.as_deref() == Some(id.as_str())
-        && s.sidebar.drag_source.as_deref() != Some(id.as_str())
-        && s.sidebar.drag_source.as_deref().is_some_and(|source| {
-            crate::sidebar::drop_is_valid(&s.sidebar.tree, source, &id, s.sidebar.drag_side)
-        });
+        && s.sidebar.drag_source.as_deref() != Some(id.as_str());
+    let into_target = drag_target && s.sidebar.drag_side == DropSide::Into;
     let marked = s.sidebar.marked.iter().any(|marked| marked == &id);
     let fill = if active {
         t.selection
     } else if marked {
         t.selection.alpha(0.55)
-    } else if drag_target && s.sidebar.drag_side == DropSide::Into {
+    } else if into_target {
         t.accent.alpha(0.16)
     } else if drag_target || (r.cursor && s.sidebar.keys) {
         t.hover
@@ -448,6 +446,9 @@ fn build_row(s: &State, i: usize) -> El {
         .hover(if active { t.selection } else { t.hover })
         .child(chevron(s, &r))
         .child(lead(s, node));
+    if into_target {
+        line = line.border(t.metrics.hairline_border_width, t.accent);
+    }
     line = if renaming {
         line.child(rename_input(s))
     } else {
@@ -494,22 +495,34 @@ fn build_row(s: &State, i: usize) -> El {
                     }
                     Phase::Move => {
                         effects::dispatch(s, Action::ItemDragPoint(drag.window_point()), tx);
-                        let delta = (drag.dy / row_height).round() as isize;
-                        let target_row = (i as isize + delta)
-                            .clamp(0, s.sidebar.tree.visible_len().saturating_sub(1) as isize)
-                            as usize;
+                        let position = i as f32 + drag.y / row_height;
+                        let rows = s.sidebar.tree.visible_len();
+                        let outside = rows == 0
+                            || drag.x < -s.theme.spacing.small
+                            || drag.x > s.sidebar.pane.width()
+                            || position < -0.5
+                            || position >= rows as f32;
+                        if outside {
+                            effects::dispatch(
+                                s,
+                                Action::ItemDragTarget {
+                                    id: None,
+                                    row: None,
+                                    side: DropSide::default(),
+                                },
+                                tx,
+                            );
+                            return;
+                        }
+                        let target_row = position.floor().clamp(0.0, (rows - 1) as f32) as usize;
+                        let fraction = (position - target_row as f32).clamp(0.0, 1.0);
                         let target = s.sidebar.tree.visible_id(target_row).map(str::to_string);
-                        let into_folder = target
+                        let side = target
                             .as_deref()
                             .and_then(|id| s.sidebar.tree.get(id))
-                            .is_some_and(Node::is_container);
-                        let side = if into_folder {
-                            DropSide::Into
-                        } else if delta > 0 {
-                            DropSide::After
-                        } else {
-                            DropSide::Before
-                        };
+                            .map_or(DropSide::default(), |node| {
+                                crate::sidebar::drop_side(fraction, node)
+                            });
                         effects::dispatch(
                             s,
                             Action::ItemDragTarget {
@@ -527,8 +540,8 @@ fn build_row(s: &State, i: usize) -> El {
     line
 }
 
-/// The insertion line between rows while a request is dragged. Dropping onto a folder
-/// highlights the folder instead, so no line is drawn there.
+/// The insertion line between rows while an item is dragged, indented to the row's depth.
+/// Dropping onto a folder or collection highlights it instead, so no line is drawn there.
 fn drop_indicator(s: &State, t: &crate::theme::Theme) -> Option<El> {
     let row = s.sidebar.drag_row?;
     let source = s.sidebar.drag_source.as_deref()?;
@@ -539,6 +552,8 @@ fn drop_indicator(s: &State, t: &crate::theme::Theme) -> Option<El> {
     {
         return None;
     }
+    let (_, r) = s.sidebar.tree.row(row)?;
+    let x = t.spacing.small + t.spacing.x_small + r.depth as f32 * t.metrics.sidebar_indent;
     let y = t.spacing.small
         + row as f32 * t.metrics.sidebar_row_height
         + if s.sidebar.drag_side == DropSide::After {
@@ -548,9 +563,8 @@ fn drop_indicator(s: &State, t: &crate::theme::Theme) -> Option<El> {
         };
     Some(
         el().key("sidebar-drop-indicator")
-            .absolute(0.0, y - 1.0)
+            .pin(Some(x), Some(y - 1.0), Some(0.0), None)
             .h(2.0)
-            .w_full()
             .fill(t.accent)
             .radius(1.0)
             .a11y_hidden(),
