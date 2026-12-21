@@ -2376,6 +2376,9 @@ fn toast_pause(s: &mut State) -> Vec<Effect> {
     let Some(toast) = &mut s.notice else {
         return Vec::new();
     };
+    if toast.action.is_some() {
+        return Vec::new();
+    }
     if toast.hovered || toast.focused {
         if let Some(due) = toast.due.take() {
             toast.remaining = Some((due - now).max(0.0));
@@ -3193,6 +3196,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         CommandId::ResetRequestEditorHeight => apply(s, Action::RequestEditorHeightReset),
         CommandId::FoldAll => apply(s, Action::FoldAll),
         CommandId::UnfoldAll => apply(s, Action::UnfoldAll),
+        CommandId::TogglePreviousResponse => apply(s, Action::TogglePreviousResponse),
         CommandId::FormatBody => apply(s, Action::FormatBody),
     }
 }
@@ -3440,6 +3444,13 @@ fn toast_tick(s: &mut State) -> Vec<Effect> {
     let Some(toast) = &mut s.notice else {
         return Vec::new();
     };
+    // A toast with an action waits for that action (or the next action, which clears the
+    // notice) instead of expiring: Tab can land on its button without a key event the view
+    // ever sees, so a deadline could unmount the button while it holds focus.
+    if toast.action.is_some() {
+        toast.due = None;
+        return Vec::new();
+    }
     if toast.hovered || toast.focused {
         if let Some(due) = toast.due.take() {
             toast.remaining = Some((due - now).max(0.0));
@@ -5057,7 +5068,7 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_toast_action_keeps_its_deadline_frozen() {
+    fn an_action_toast_waits_for_its_action_instead_of_expiring() {
         use std::sync::atomic::Ordering;
 
         HOVER_NOW.store(2000, Ordering::Relaxed);
@@ -5068,27 +5079,23 @@ mod tests {
             ),
             ..State::default()
         };
-        apply(&mut s, Action::Tick(2000.0));
-        assert!(s.notice.as_ref().and_then(|toast| toast.due).is_some());
-
-        HOVER_NOW.store(2001, Ordering::Relaxed);
-        assert!(apply(&mut s, Action::ToastFocus(true)).is_empty());
         assert!(
-            s.notice.as_ref().and_then(|toast| toast.due).is_none(),
-            "focus inside the toast clears the deadline"
+            apply(&mut s, Action::Tick(2000.0)).is_empty(),
+            "an action toast arms no deadline, so no wake is scheduled"
+        );
+        assert!(s.notice.as_ref().and_then(|toast| toast.due).is_none());
+
+        HOVER_NOW.store(9999, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::Tick(9999.0)).is_empty());
+        assert!(
+            s.notice.is_some(),
+            "Undo stays until it runs or another action dismisses the toast"
         );
 
-        HOVER_NOW.store(2009, Ordering::Relaxed);
         assert!(
-            apply(&mut s, Action::Tick(2009.0)).is_empty(),
-            "no wake is scheduled while the action has focus"
+            apply(&mut s, Action::ToastFocus(true)).is_empty(),
+            "focusing the action schedules nothing either"
         );
-        assert!(s.notice.is_some(), "a focused action must not expire");
-
-        let resumed = apply(&mut s, Action::ToastFocus(false));
-        assert!(
-            matches!(resumed.as_slice(), [Effect::WakeAfter(d)] if *d == Duration::from_secs(3)),
-            "leaving resumes the three seconds that were left"
-        );
+        assert!(s.notice.is_some());
     }
 }

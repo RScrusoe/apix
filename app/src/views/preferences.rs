@@ -584,6 +584,8 @@ fn theme_setting(s: &State) -> El {
     // A minimum height keeps the rows from being squeezed by the sheet's scroll column.
     let list = col()
         .key("theme-list")
+        .role("radiogroup")
+        .focus_group()
         .w_full()
         .gap(2.0)
         .min_h(120.0)
@@ -647,6 +649,7 @@ fn theme_row(s: &State, entry: &ThemeEntry) -> El {
         .key(format!("theme-{}", entry.id))
         .role("radio")
         .label(&entry.name)
+        .focus_selected(active)
         .h(34.0)
         .grow(1.0)
         .min_w(0.0)

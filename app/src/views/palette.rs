@@ -25,6 +25,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .color(t.text)
         .caret(t.text, t.selection)
         .key("palette-input")
+        .active_descendant(format!("palette-row-{selected}"))
         .label(if scope == PaletteScope::Requests {
             "Search requests"
         } else {
@@ -92,6 +93,8 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .child(
             col()
                 .key("palette-list")
+                .role("listbox")
+                .focus_group()
                 .padding(t.spacing.small)
                 .max_h((max_height - 64.0).max(120.0))
                 .scroll(rune::ScrollSpec {
@@ -145,6 +148,8 @@ fn row_view(s: &State, index: usize, entry: &PaletteEntry, selected: bool) -> El
         .key(format!("palette-row-{index}"))
         .role("option")
         .label(entry.title.clone())
+        .focusable(true)
+        .focus_selected(selected)
         .w_full()
         .h(palette::ROW_HEIGHT)
         .px(t.spacing.medium)

@@ -82,16 +82,25 @@ fn action_row(s: &State, id: CommandId, label: &str, key: &str) -> El {
 pub fn sending(s: &State) -> El {
     let t = &s.theme;
     let elapsed = std::time::Duration::from_secs_f64(s.elapsed().unwrap_or(0.0));
+    // The live region names only the wait; the ticking elapsed time stays outside it.
+    let status = row()
+        .key("sending-status")
+        .role("status")
+        .label("Waiting for response")
+        .gap(t.spacing.medium)
+        .center_y()
+        .child(Spinner::new().size(18.0).color(t.text_muted).build(&s.kit))
+        .child(
+            text("Waiting for response")
+                .font(t.fonts.ui)
+                .color(t.text_muted),
+        );
     col().key("sending").grow(1.0).w_full().center().child(
         row()
+            .key("sending-line")
             .gap(t.spacing.medium)
             .center_y()
-            .child(Spinner::new().size(18.0).color(t.text_muted).build(&s.kit))
-            .child(
-                text("Waiting for response")
-                    .font(t.fonts.ui)
-                    .color(t.text_muted),
-            )
+            .child(status)
             .child(
                 text(fmt::duration(elapsed))
                     .key("sending-elapsed")

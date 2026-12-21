@@ -66,6 +66,7 @@ pub enum CommandId {
     ResetRequestEditorHeight,
     FoldAll,
     UnfoldAll,
+    TogglePreviousResponse,
     FormatBody,
 }
 
@@ -169,6 +170,11 @@ fn has_newer(s: &State) -> bool {
 
 fn has_response(s: &State) -> bool {
     s.reply().is_some()
+}
+
+/// The last finished reply is kept for the disclosure under an error or a re-send.
+fn has_previous_response(s: &State) -> bool {
+    s.previous.is_some()
 }
 
 /// There is something for find to search: a response, or the request body being edited.
@@ -752,6 +758,15 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::TogglePreviousResponse,
+        group: CommandGroup::Response,
+        title: "Show previous response",
+        keys: "alt+shift+p",
+        enabled: has_previous_response,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::FormatBody,
         group: CommandGroup::Request,
         title: "Format body",
@@ -1095,6 +1110,7 @@ mod tests {
             CommandId::ResetRequestEditorHeight,
             CommandId::FoldAll,
             CommandId::UnfoldAll,
+            CommandId::TogglePreviousResponse,
             CommandId::FormatBody,
         ];
         ids.extend((1..=9).map(CommandId::SelectTab));

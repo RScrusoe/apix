@@ -21,6 +21,8 @@ pub struct TabSpec {
 pub fn bar(t: &Theme, key: &str, specs: Vec<TabSpec>, trailing: Option<El>) -> El {
     let mut bar = row()
         .key(key)
+        .role("tablist")
+        .focus_group()
         .w_full()
         .h(tabs::HEIGHT)
         .gap(t.spacing.x_small)
@@ -57,6 +59,7 @@ fn tab(t: &Theme, spec: TabSpec) -> El {
         .key(key)
         .role("tab")
         .label(label)
+        .focus_selected(active)
         .h(tabs::HEIGHT)
         .px(t.spacing.medium)
         .radius(t.radii.small)

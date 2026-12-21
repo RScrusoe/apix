@@ -1,7 +1,8 @@
 //! Right-side AI chat panel: transcript, model picker, status line and composer.
 
 use rune::{
-    Cursor, Drag, El, Key, KeyEvent, Phase, Span, Tx, col, el, icon, rich, row, text, text_input,
+    Cursor, Drag, El, Key, KeyEvent, LiveRegion, Phase, Span, Tx, col, el, icon, rich, row, text,
+    text_input,
 };
 
 use crate::ai::{AiMessage, AiTool, Role};
@@ -82,6 +83,8 @@ fn header(s: &State) -> El {
         .child(
             text(status_label(s))
                 .key("ai-status")
+                .role("status")
+                .live_region(LiveRegion::Polite)
                 .font(t.fonts.small)
                 .color(if s.ai.error.is_some() {
                     t.error

@@ -19,6 +19,8 @@ pub fn view(s: &State, clearance: Clearance) -> El {
     let titles = tab_titles(s);
     let mut strip = row()
         .key("open-tabs")
+        .role("tablist")
+        .focus_group()
         .w_full()
         .h(size::TAB_STRIP_HEIGHT)
         .pl(clearance.leading)
@@ -130,6 +132,7 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
         .role("tab")
         .label(identity.label(title))
         .help(identity.url.to_string())
+        .focus_selected(active)
         .h(size::TAB_CHIP_HEIGHT)
         .max_w(size::TAB_CHIP_MAX_WIDTH)
         // Several tabs share the strip: let each one shrink and truncate instead of

@@ -1953,6 +1953,13 @@ fn a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_jso
         .find_map(|child| a11y_node(child, key))
 }
 
+fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+    node["states"]
+        .as_array()
+        .map(|states| states.iter().filter_map(|state| state.as_str()).collect())
+        .unwrap_or_default()
+}
+
 fn assert_snapshot(name: &str, scene: fn(&mut State)) {
     let mut h = Harness::with_ok_reply();
     scene(&mut h.rt.state);
@@ -5708,4 +5715,200 @@ fn cmd_g_and_shift_cmd_g_step_matches_after_leaving_the_query() {
     assert_eq!(h.rt.state.find.selected, 1, "⌘G goes to the next match");
     h.press(Key::Command('g'), cmd_shift());
     assert_eq!(h.rt.state.find.selected, 0, "⇧⌘G goes back");
+}
+
+#[test]
+fn sending_and_response_status_are_live_regions() {
+    let mut h = Harness::new(FakeTransport::deferred());
+    send_sample(&mut h);
+    assert!(h.rt.state.is_sending());
+    let tree = h.rt.accessibility_json();
+    let sending = a11y_node(&tree, "sending-status").expect("the sending status is exposed");
+    assert_eq!(sending["role"], "status");
+    assert!(
+        a11y_states(sending).contains(&"live-polite"),
+        "the sending row is a polite live region: {sending}"
+    );
+    assert!(
+        a11y_node(sending, "sending-elapsed").is_none(),
+        "the ticking elapsed time stays out of the live region"
+    );
+
+    h.fake.complete(Ok(scenes::sample_reply()));
+    h.settle();
+    let tree = h.rt.accessibility_json();
+    let status = a11y_node(&tree, "status-row").expect("the response status row is exposed");
+    assert_eq!(status["role"], "status");
+    assert_eq!(status["name"], "Response: 200 OK");
+}
+
+#[test]
+fn the_ai_status_is_a_live_region() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.ai.open = true;
+    h.rt.state.ai.status = Some(crate::ai::AiStatus::Thinking);
+    h.rt.invalidate();
+    h.settle();
+    let tree = h.rt.accessibility_json();
+    let status = a11y_node(&tree, "ai-status").expect("the AI status is exposed");
+    assert_eq!(status["role"], "status");
+    assert!(
+        a11y_states(status).contains(&"live-polite"),
+        "Thinking… is announced politely: {status}"
+    );
+}
+
+#[test]
+fn the_palette_input_points_at_the_selected_option() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('k');
+    h.type_text("tab");
+    let tree = h.rt.accessibility_json();
+    let input = a11y_node(&tree, "palette-input").expect("the palette input is exposed");
+    assert_eq!(
+        input["activeDescendant"], "palette-row-0",
+        "the input names the highlighted option: {input}"
+    );
+    let option = a11y_node(&tree, "palette-row-0").expect("the selected option is exposed");
+    assert_eq!(option["role"], "list-box-option");
+    assert!(
+        a11y_states(option).contains(&"selected"),
+        "the highlighted option reports itself selected: {option}"
+    );
+}
+
+#[test]
+fn enter_on_a_focused_history_row_reopens_it() {
+    let mut h = Harness::with_ok_reply();
+    for url in ["example.com/first", "example.com/second"] {
+        h.chord('l');
+        h.type_text(url);
+        h.press(Key::Enter, cmd());
+    }
+    h.press(Key::Command('h'), cmd_shift());
+    assert!(h.has("request-history"));
+    // The search field starts focused; Tab enters the highlighted row.
+    h.press(Key::Tab, Mods::default());
+    assert_eq!(h.focused_key().as_deref(), Some("request-history-row-0"));
+    let tree = h.rt.accessibility_json();
+    let row = a11y_node(&tree, "request-history-row-0").expect("the row is exposed");
+    assert!(
+        a11y_states(row).contains(&"selected"),
+        "the highlighted row reports itself selected: {row}"
+    );
+    h.press(Key::Enter, Mods::default());
+    assert!(!h.has("request-history"), "Enter on the row reopens it");
+    assert_eq!(h.rt.state.url.text, "https://example.com/second");
+}
+
+#[test]
+fn tab_rows_rove_with_arrows_and_tab_leaves_the_group() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    for _ in 0..80 {
+        if h.focused_key().as_deref() == Some("tab-body") {
+            break;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    assert_eq!(h.focused_key().as_deref(), Some("tab-body"));
+    h.press(Key::Right, Mods::default());
+    assert_eq!(
+        h.focused_key().as_deref(),
+        Some("tab-headers"),
+        "Right roves inside the tablist"
+    );
+    h.press(Key::Tab, Mods::default());
+    let left = h.focused_key();
+    assert!(
+        !left.as_deref().is_some_and(|key| key.starts_with("tab-"))
+            && left.as_deref() != Some("wrap-toggle"),
+        "Tab leaves the group even past its trailing actions, got {left:?}"
+    );
+}
+
+#[test]
+fn environment_radios_rove_with_arrows() {
+    let mut h = Harness::with_ok_reply();
+    two_environments(&mut h);
+    h.press(Key::Command('e'), cmd());
+    for _ in 0..60 {
+        if h.focused_key().as_deref() == Some("environment-row-Local") {
+            break;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    assert_eq!(h.focused_key().as_deref(), Some("environment-row-Local"));
+    h.press(Key::Down, Mods::default());
+    assert_eq!(h.focused_key().as_deref(), Some("environment-row-Staging"));
+    assert_eq!(
+        h.rt.state.environments.active.as_deref(),
+        Some("Staging"),
+        "a radio chooses itself when focused"
+    );
+}
+
+#[test]
+fn tab_reaches_a_fold_marker_and_space_toggles_it() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    for _ in 0..200 {
+        if h.focused_key().as_deref() == Some("fold-0") {
+            break;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    assert_eq!(h.focused_key().as_deref(), Some("fold-0"));
+    let lines = h.rt.state.reply().expect("a reply").lines.clone();
+    assert_eq!(h.rt.state.folds.snapshot_for(&lines).len(), 0);
+    h.press(Key::Text(" ".into()), Mods::default());
+    assert_eq!(
+        h.rt.state.folds.snapshot_for(&lines).len(),
+        1,
+        "Space folds the block under the focused marker"
+    );
+}
+
+#[test]
+fn the_palette_offers_showing_the_previous_response() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.previous = Some(scenes::sample_reply());
+    h.rt.invalidate();
+    h.settle();
+    h.chord('k');
+    h.type_text("previous response");
+    assert!(h.any_text_contains("Show previous response"));
+
+    h.rt.state.previous = None;
+    h.rt.update(|s, tx| {
+        effects::dispatch(s, crate::state::Action::PaletteReset, tx);
+    });
+    h.settle();
+    assert!(
+        !h.any_text_contains("Show previous response"),
+        "without a previous reply the command is not offered"
+    );
+}
+
+#[test]
+fn a_focused_toast_action_survives_the_timeout() {
+    let mut h = Harness::with_ok_reply();
+    scenes::toast_undo(&mut h.rt.state);
+    h.rt.invalidate();
+    h.settle();
+    for _ in 0..100 {
+        if h.focused_key().as_deref() == Some("notice-action") {
+            break;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    assert_eq!(h.focused_key().as_deref(), Some("notice-action"));
+    h.rt.update(|s, tx| {
+        effects::dispatch(s, crate::state::Action::Tick(9_999_999_999.0), tx);
+    });
+    h.settle();
+    assert!(
+        h.has("notice-action"),
+        "the focused Undo is still mounted past the old deadline"
+    );
 }

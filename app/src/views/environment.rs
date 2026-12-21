@@ -130,6 +130,7 @@ fn list_pane(s: &State) -> El {
                 .key(format!("environment-row-{name}"))
                 .role("radio")
                 .label(name.clone())
+                .focus_selected(active)
                 .h(size::ROW_HEIGHT)
                 .px(t.spacing.small)
                 .gap(t.spacing.small)
@@ -176,7 +177,15 @@ fn list_pane(s: &State) -> El {
                 .font(t.fonts.small_medium)
                 .color(t.text_muted),
         )
-        .children(rows)
+        .child(
+            col()
+                .key("environment-radio-group")
+                .role("radiogroup")
+                .focus_group()
+                .w_full()
+                .gap(t.spacing.x_small)
+                .children(rows),
+        )
         .child(el().grow(1.0))
         .child(
             row()

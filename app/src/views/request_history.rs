@@ -30,6 +30,9 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .color(t.text)
         .caret(t.text, t.selection)
         .key("request-history-search")
+        .active_descendant(
+            highlighted.map_or_else(String::new, |at| format!("request-history-row-{at}")),
+        )
         .label("Search request history")
         .single_line()
         .w_full()
@@ -75,6 +78,8 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                         ""
                     }
                 ))
+                .focusable(true)
+                .focus_selected(selected)
                 .w_full()
                 .h(44.0)
                 .px(t.spacing.small)
@@ -130,9 +135,14 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                     .color(t.text_faint)
                     .w(64.0),
             )
-            .on_press_tx(move |s, tx| effects::dispatch(s, Action::RequestHistorySelect(at), tx))
-            .on_double_press_tx(move |s, tx| {
-                effects::dispatch(s, Action::RequestHistoryReopen(at), tx)
+            // A press on the highlighted row reopens it; the first press only highlights.
+            .on_press_tx(move |s: &mut State, tx| {
+                let action = if selected {
+                    Action::RequestHistoryReopen(at)
+                } else {
+                    Action::RequestHistorySelect(at)
+                };
+                effects::dispatch(s, action, tx)
             })
         })
         .collect();
@@ -191,6 +201,9 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .child(
             col()
                 .key("request-history-list")
+                .role("listbox")
+                .focus_group()
+                .focus_follows()
                 .w_full()
                 .min_h(0.0)
                 .max_h((max_height - 190.0).max(120.0))

@@ -42,11 +42,12 @@ pub fn view(s: &State) -> El {
 fn sending_with_previous(s: &State, previous: &Reply) -> El {
     let t = &s.theme;
     let elapsed = std::time::Duration::from_secs_f64(s.elapsed().unwrap_or(0.0));
+    // The live region holds only the state word: the elapsed time ticks every frame and
+    // must stay outside it or it would be announced on every tick.
     let status = row()
         .key("sending-status")
-        .w_full()
-        .h(response_theme::STATUS_HEIGHT)
-        .px(t.spacing.large)
+        .role("status")
+        .label("Sending request")
         .gap(t.spacing.medium)
         .center_y()
         .child(Spinner::new().size(14.0).color(t.text_muted).build(&s.kit))
@@ -55,7 +56,15 @@ fn sending_with_previous(s: &State, previous: &Reply) -> El {
                 .key("sending-label")
                 .font(t.fonts.ui_medium)
                 .color(t.text_muted),
-        )
+        );
+    let line = row()
+        .key("sending-line")
+        .w_full()
+        .h(response_theme::STATUS_HEIGHT)
+        .px(t.spacing.large)
+        .gap(t.spacing.medium)
+        .center_y()
+        .child(status)
         .child(keycaps(t, CommandId::Cancel))
         .child(el().grow(1.0))
         .child(
@@ -69,7 +78,7 @@ fn sending_with_previous(s: &State, previous: &Reply) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .child(status)
+        .child(line)
         .child(hairline(t))
         .child(
             col()
@@ -96,6 +105,12 @@ fn error_with_previous(s: &State, err: &SendError, previous: &Reply) -> El {
         .center_y()
         .cursor(Cursor::Pointer)
         .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(
             text(format!(
                 "Previous response {}",
@@ -144,6 +159,8 @@ fn success(s: &State, reply: &Reply) -> El {
         );
     let summary = row()
         .key("status-row")
+        .role("status")
+        .label(format!("Response: {} {}", response.status, response.reason))
         .w_full()
         .h(timing_theme::STATUS_ROW_HEIGHT)
         .px(t.spacing.large)

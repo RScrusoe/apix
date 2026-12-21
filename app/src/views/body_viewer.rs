@@ -96,6 +96,8 @@ fn fold_marker(t: &Theme, viewer: Viewer, line: usize, foldable: bool, closed: b
         .cursor(Cursor::Pointer)
         .radius(t.radii.small)
         .hover(t.hover)
+        .focusable(true)
+        .focus_ring(t.metrics.focus_ring_width, 0.0, t.focus_ring)
         .child(
             text(if closed { "▸" } else { "▾" })
                 .font(t.fonts.small)
