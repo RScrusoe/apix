@@ -21,7 +21,7 @@ pub fn view(s: &State) -> El {
     } else {
         "–".to_string()
     };
-    let bar = row()
+    let mut bar = row()
         .key("response-find")
         .w(size::BAR_WIDTH)
         .h(size::HEIGHT)
@@ -30,7 +30,11 @@ pub fn view(s: &State) -> El {
         .center_y()
         .radius(t.radii.medium)
         .fill(t.surface_raised)
-        .border(t.metrics.hairline_border_width, t.border)
+        .border(t.metrics.hairline_border_width, t.border);
+    if let Some(target) = s.find.return_to.clone() {
+        bar = bar.focus_return(target);
+    }
+    let bar = bar
         .child(icon(s.kit.glyph.search, size::ICON).color(t.text_muted))
         .child(
             text_input(&s.find.query, t.fonts.mono)
@@ -67,8 +71,10 @@ pub fn view(s: &State) -> El {
                 ),
         )
         .child(
-            text(label)
+            text(label.clone())
                 .key("response-find-count")
+                .role("status")
+                .label(label)
                 .font(t.fonts.small)
                 .color(t.text_muted),
         )

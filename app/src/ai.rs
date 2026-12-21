@@ -90,6 +90,14 @@ impl AiLauncher for CliLauncher {
     }
 }
 
+/// The models the picker offers: label and the value kept in preferences ("default" is none).
+pub const AI_MODELS: [(&str, &str); 4] = [
+    ("Default model", "default"),
+    ("Sonnet", "sonnet"),
+    ("Opus", "opus"),
+    ("Haiku", "haiku"),
+];
+
 pub struct AiState {
     pub open: bool,
     pub input: TextEdit,

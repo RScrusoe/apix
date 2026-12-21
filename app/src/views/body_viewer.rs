@@ -273,6 +273,8 @@ fn view_with(s: &State, document: &Arc<Document>, viewer: Viewer) -> El {
     };
     scroller
         .key(viewer.scroll_key())
+        // A focus target for find to hand focus back to, and for Tab to scroll with.
+        .focusable(true)
         .grow(1.0)
         .min_h(0.0)
         .w_full()

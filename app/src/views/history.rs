@@ -113,7 +113,7 @@ pub fn menu(s: &State, max_height: f32) -> Vec<El> {
         .max_height(max_height)
         .label("Response history")
         .items(items)
-        .active(s.history.viewing())
+        .active(Some(s.popup_active))
         .on_choose(|s: &mut State, id, tx| {
             if let Ok(at) = id.parse::<usize>() {
                 effects::dispatch(s, Action::HistorySelect(at), tx);

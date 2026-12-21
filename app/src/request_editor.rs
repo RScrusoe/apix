@@ -126,6 +126,21 @@ impl BodyMode {
     }
 }
 
+/// Every content type the app offers: the body's type menu and a Content-Type header's
+/// suggestion menu share this one list.
+pub const CONTENT_TYPES: [&str; 10] = [
+    "application/json",
+    "application/xml",
+    "application/graphql-response+json",
+    "application/x-www-form-urlencoded",
+    "application/vnd.api+json",
+    "application/problem+json",
+    "text/plain",
+    "text/html",
+    "text/csv",
+    "application/octet-stream",
+];
+
 #[derive(Clone)]
 pub struct Field {
     pub name: TextEdit,

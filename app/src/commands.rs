@@ -24,6 +24,8 @@ pub enum CommandId {
     ExportPostman,
     ToggleWrap,
     Find,
+    FindNext,
+    FindPrevious,
     Palette,
     /// The palette scoped to requests, for jumping straight to one.
     PaletteRequests,
@@ -169,6 +171,15 @@ fn has_response(s: &State) -> bool {
     s.reply().is_some()
 }
 
+/// There is something for find to search: a response, or the request body being edited.
+fn can_find(s: &State) -> bool {
+    s.reply().is_some() || !s.draft.body.raw.text.trim().is_empty()
+}
+
+fn find_open(s: &State) -> bool {
+    s.find.open
+}
+
 fn multiple_tabs(s: &State) -> bool {
     s.tabs.len() > 1
 }
@@ -304,7 +315,25 @@ pub const REGISTRY: &[Command] = &[
         group: CommandGroup::Response,
         title: "Find",
         keys: "mod+f",
-        enabled: always,
+        enabled: can_find,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::FindNext,
+        group: CommandGroup::Response,
+        title: "Next match",
+        keys: "mod+g",
+        enabled: find_open,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::FindPrevious,
+        group: CommandGroup::Response,
+        title: "Previous match",
+        keys: "mod+shift+g",
+        enabled: find_open,
         works_in_overlay: false,
         sidebar_only: false,
     },
@@ -520,7 +549,7 @@ pub const REGISTRY: &[Command] = &[
         group: CommandGroup::Edit,
         title: "Rename selected item",
         keys: "f2",
-        enabled: has_selection,
+        enabled: tree_selected,
         works_in_overlay: false,
         sidebar_only: true,
     },
@@ -529,7 +558,7 @@ pub const REGISTRY: &[Command] = &[
         group: CommandGroup::Edit,
         title: "Delete selected item",
         keys: "mod+backspace",
-        enabled: has_selection,
+        enabled: tree_selected,
         works_in_overlay: false,
         sidebar_only: true,
     },
@@ -816,6 +845,9 @@ pub fn dispatch(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    if route_popup(s, ev, tx) {
+        return true;
+    }
     let overlay_open = s.overlay_open();
     let tree_has_focus = matches!(tx.focused(), None | Some(crate::workspace::TREE_KEY));
     let hit = REGISTRY.iter().find(|command| {
@@ -825,10 +857,93 @@ pub fn dispatch(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && keybind(command.id).matches_tx(ev, tx)
     });
     if let Some(command) = hit {
+        if command.id == CommandId::Find && !s.find.open {
+            s.find.return_to = tx.focused().map(str::to_string);
+        }
         effects::dispatch(s, Action::Run(command.id), tx);
         return true;
     }
     route_to_sidebar(s, ev, tx)
+}
+
+/// How many rows the open popup list has, if one is open and takes plain arrow keys. Mirrors
+/// the conditions the views use, so a menu that is not drawn never swallows keys.
+fn popup_len(s: &State) -> Option<usize> {
+    use crate::request_editor::{BodyMode, CONTENT_TYPES};
+    if s.body_mode_menu {
+        Some(BodyMode::ALL.len())
+    } else if (s.content_type_menu && matches!(s.draft.body.mode, BodyMode::Raw | BodyMode::Binary))
+        || s.content_type_header_menu.is_some_and(|index| {
+            s.draft
+                .headers
+                .get(index)
+                .is_some_and(|header| header.name.text.eq_ignore_ascii_case("content-type"))
+        })
+    {
+        Some(CONTENT_TYPES.len())
+    } else if s.ai.open && s.ai.model_menu && !s.prefs.ai_disabled {
+        Some(crate::ai::AI_MODELS.len())
+    } else if s.history_menu && !s.history.is_empty() {
+        Some(s.history.entries().len())
+    } else {
+        None
+    }
+}
+
+fn close_popup(s: &mut State) {
+    s.body_mode_menu = false;
+    s.content_type_menu = false;
+    s.content_type_header_menu = None;
+    s.ai.model_menu = false;
+    s.history_menu = false;
+}
+
+/// Runs the highlighted popup row through the same action its press runs.
+fn choose_popup(s: &mut State, tx: &mut Tx) {
+    use crate::request_editor::{BodyMode, CONTENT_TYPES};
+    let active = s.popup_active;
+    if s.body_mode_menu {
+        effects::dispatch(s, Action::SetBodyMode(BodyMode::ALL[active]), tx);
+    } else if s.content_type_menu {
+        effects::dispatch(
+            s,
+            Action::SetContentType(CONTENT_TYPES[active].to_owned()),
+            tx,
+        );
+    } else if let Some(index) = s.content_type_header_menu {
+        effects::dispatch(
+            s,
+            Action::SetHeaderContentType {
+                index,
+                value: CONTENT_TYPES[active].to_owned(),
+            },
+            tx,
+        );
+    } else if s.ai.model_menu {
+        let value = crate::ai::AI_MODELS[active].1;
+        let choice = (value != "default").then(|| value.to_string());
+        effects::dispatch(s, Action::AiModelSelect(choice), tx);
+    } else if s.history_menu {
+        effects::dispatch(s, Action::HistorySelect(active), tx);
+    }
+}
+
+/// Up/Down/Home/End move the highlighted row of an open popup list, Enter runs it and Escape
+/// closes it. Returns whether the key was taken.
+fn route_popup(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(len) = popup_len(s).filter(|&len| len > 0) else {
+        return false;
+    };
+    match (&ev.key, ev.mods.alt, ev.mods.cmd, ev.mods.shift) {
+        (rune::Key::Up, false, false, _) => s.popup_active = (s.popup_active + len - 1) % len,
+        (rune::Key::Down, false, false, _) => s.popup_active = (s.popup_active + 1) % len,
+        (rune::Key::Home, false, false, _) => s.popup_active = 0,
+        (rune::Key::End, false, false, _) => s.popup_active = len - 1,
+        (rune::Key::Enter, false, false, false) => choose_popup(s, tx),
+        (rune::Key::Escape, _, _, _) => close_popup(s),
+        _ => return false,
+    }
+    true
 }
 
 /// ⇧⌘1 cannot move rune's focus onto the tree, so while nothing else has focus the sidebar
@@ -942,6 +1057,8 @@ mod tests {
             CommandId::ExportPostman,
             CommandId::ToggleWrap,
             CommandId::Find,
+            CommandId::FindNext,
+            CommandId::FindPrevious,
             CommandId::Palette,
             CommandId::PaletteRequests,
             CommandId::CheatSheet,

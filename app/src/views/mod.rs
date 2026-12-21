@@ -30,26 +30,12 @@ use apix_core::Method;
 use rune::{Align, Side};
 use rune_kit::{PopupItem, PopupList};
 
-use crate::ai::AiState;
+use crate::ai::{AI_MODELS, AiState};
 use crate::commands::{self, CommandId};
 use crate::effects;
+use crate::request_editor::CONTENT_TYPES;
 use crate::state::{Action, State};
 use crate::theme::{Theme, layout};
-
-/// Every content type the app offers: the body's type menu and a Content-Type header's
-/// suggestion menu share this one list.
-const CONTENT_TYPES: [&str; 10] = [
-    "application/json",
-    "application/xml",
-    "application/graphql-response+json",
-    "application/x-www-form-urlencoded",
-    "application/vnd.api+json",
-    "application/problem+json",
-    "text/plain",
-    "text/html",
-    "text/csv",
-    "application/octet-stream",
-];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = &s.theme;
@@ -172,6 +158,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .into_iter()
                 .map(|mode| PopupItem::new(mode.label(), mode.label())),
         )
+        .active(Some(s.popup_active))
         .on_choose(|s: &mut State, id, tx| {
             let mode = crate::request_editor::BodyMode::ALL
                 .into_iter()
@@ -197,21 +184,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .into_iter()
                 .map(|kind| PopupItem::new(kind, kind)),
         )
+        .active(Some(s.popup_active))
         .on_choose(|s: &mut State, id, tx| {
             effects::dispatch(s, Action::SetContentType(id.to_owned()), tx)
         })
         .on_close(|s: &mut State| s.content_type_menu = false)
         .build(&s.kit, &mut layers);
-    const AI_MODELS: [(&str, &str); 4] = [
-        ("Default model", "default"),
-        ("Sonnet", "sonnet"),
-        ("Opus", "opus"),
-        ("Haiku", "haiku"),
-    ];
-    let active_model =
-        s.ai.model_choice
-            .as_deref()
-            .and_then(|choice| AI_MODELS.iter().position(|(_, value)| *value == choice));
     PopupList::new("ai-model-menu", "ai-model-chip")
         .open(s.ai.open && s.ai.model_menu && !s.prefs.ai_disabled)
         .side(Side::Top)
@@ -222,7 +200,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .into_iter()
                 .map(|(label, value)| PopupItem::new(value, label)),
         )
-        .active(active_model)
+        .active(Some(s.popup_active))
         .on_choose(|s: &mut State, id, tx| {
             let choice = (id != "default").then(|| id.to_string());
             effects::dispatch(s, Action::AiModelSelect(choice), tx)
@@ -244,6 +222,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .into_iter()
                     .map(|kind| PopupItem::new(kind, kind)),
             )
+            .active(Some(s.popup_active))
             .on_choose(move |s: &mut State, id, tx| {
                 effects::dispatch(
                     s,

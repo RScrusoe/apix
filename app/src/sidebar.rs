@@ -578,6 +578,7 @@ pub fn begin_rename(s: &mut State) {
 pub fn cancel_rename(s: &mut State) {
     s.sidebar.rename = None;
     s.sidebar.rename_edit.focused = false;
+    s.sidebar.keys = true;
 }
 
 pub fn commit_rename(s: &mut State) {
@@ -622,6 +623,7 @@ pub fn commit_rename(s: &mut State) {
     }
     s.sidebar.rename = None;
     s.sidebar.rename_edit.focused = false;
+    s.sidebar.keys = true;
     flush_autosave(s);
     if is_collection {
         match apix_store::rename_collection(paths.workspace(), &node.collection, &new_name) {

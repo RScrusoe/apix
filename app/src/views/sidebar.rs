@@ -397,6 +397,9 @@ fn tree(s: &State) -> El {
         .focusable(true)
         .w_full()
         .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            // Focus on the tree is what lets the row highlight and the sidebar chords show;
+            // Tab is the one key that leaves it.
+            s.sidebar.keys = ev.key != Key::Tab;
             match s.sidebar.tree.handle_key(ev, label, tx) {
                 rune_kit::TreeKey::Ignored => false,
                 rune_kit::TreeKey::Handled => true,

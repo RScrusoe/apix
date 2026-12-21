@@ -782,6 +782,15 @@ fn find_bar_shows_match_count() {
         h.settle();
     }
     assert_eq!(h.text_of("response-find-count"), "1/2");
+    let count = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("response-find-count"))
+        .expect("the count");
+    assert_eq!(
+        count.role, "status",
+        "the match count is announced as a status"
+    );
     let body_after = rect_of(&mut h, "body");
     assert_eq!(
         body_before, body_after,
@@ -4291,7 +4300,7 @@ fn enter_on_empty_trash_confirm_cancels() {
     assert!(h.has("confirm-delete"));
     h.press(Key::Enter, Mods::default());
     assert!(!h.has("confirm-delete"), "Enter takes the safe choice");
-    h.press(Key::Backspace, cmd_shift());
+    assert!(h.has("trash"), "cancelling leaves the Trash open");
     assert!(h.has("trash-restore-0"), "the trashed item survived");
 }
 
@@ -5445,4 +5454,258 @@ fn standard_editor_keys_work_in_the_body_editor() {
     assert_eq!(h.rt.state.draft.body.raw.text, "ab", "cmd+Z undoes");
     h.press(Key::Command('z'), cmd_shift);
     assert_eq!(h.rt.state.draft.body.raw.text, "abx", "shift+cmd+Z redoes");
+}
+
+#[test]
+fn closing_find_returns_focus_to_the_element_it_opened_from() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.rt.invalidate();
+    h.settle();
+
+    for _ in 0..60 {
+        if h.focused_key().as_deref() == Some("body") {
+            break;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    assert_eq!(h.focused_key().as_deref(), Some("body"));
+    h.chord('f');
+    assert_eq!(h.focused_key().as_deref(), Some("response-find-input"));
+    h.press(Key::Escape, Mods::default());
+    assert_eq!(
+        h.focused_key().as_deref(),
+        Some("body"),
+        "closing find hands focus back to the body it opened from"
+    );
+
+    h.chord('l');
+    assert_eq!(h.focused_key().as_deref(), Some("url"));
+    h.chord('f');
+    h.press(Key::Escape, Mods::default());
+    assert_eq!(
+        h.focused_key().as_deref(),
+        Some("url"),
+        "a text field gets focus back too"
+    );
+}
+
+#[test]
+fn cmd_backspace_after_find_does_not_delete_the_sidebar_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.click("Scratch/ping.toml");
+    assert!(h.rt.state.sidebar.cursor().is_some());
+    h.chord('l');
+    h.chord('f');
+    h.press(Key::Escape, Mods::default());
+    h.press(Key::Backspace, cmd());
+    assert!(
+        dir.path().join("collections/Scratch/ping.toml").exists(),
+        "the request under the sidebar cursor survives"
+    );
+
+    // Even with nothing focused, the sidebar must own the keys before Delete acts.
+    h.rt.update(|_, tx| tx.blur());
+    h.settle();
+    h.press(Key::Backspace, cmd());
+    assert!(
+        dir.path().join("collections/Scratch/ping.toml").exists(),
+        "an unfocused tree does not arm Delete"
+    );
+}
+
+#[test]
+fn tabbing_into_the_tree_then_arrowing_shows_the_cursor_and_enables_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.rt.update(|s, _| s.sidebar.keys = false);
+    h.rt.invalidate();
+    h.settle();
+
+    for _ in 0..40 {
+        if h.focused_key().as_deref() == Some("sidebar-tree") {
+            break;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    assert_eq!(h.focused_key().as_deref(), Some("sidebar-tree"));
+
+    h.press(Key::Down, Mods::default());
+    assert!(h.rt.state.sidebar.keys, "a key in the tree arms its chords");
+    h.run_frames(30);
+    let cursor = h.rt.state.sidebar.tree.cursor().unwrap().to_string();
+    let fill = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(cursor.as_str()))
+        .expect("the cursor row")
+        .fill;
+    assert_eq!(
+        fill, h.rt.state.theme.hover,
+        "the cursor row is drawn once the tree has the keys"
+    );
+    h.chord('c');
+    assert!(
+        h.rt.state.sidebar.clipboard.is_some(),
+        "⌘C copies the selected row"
+    );
+
+    h.press(Key::Function(2), Mods::default());
+    assert!(h.rt.state.sidebar.rename.is_some());
+    h.press(Key::Escape, Mods::default());
+    assert!(h.rt.state.sidebar.rename.is_none());
+    assert!(
+        h.rt.state.sidebar.keys,
+        "leaving rename gives the tree back its keys"
+    );
+    let before = h.rt.state.sidebar.tree.cursor().unwrap().to_string();
+    h.press(Key::Up, Mods::default());
+    assert_ne!(h.rt.state.sidebar.tree.cursor().unwrap(), before);
+}
+
+#[test]
+fn cmd_k_over_the_preferences_sheet_leaves_one_overlay_and_one_escape_closes_it() {
+    let mut h = Harness::with_ok_reply();
+    h.press(Key::Command(','), cmd());
+    assert!(h.has("preferences"));
+    h.chord('k');
+    assert!(h.has("palette"));
+    assert!(
+        !h.has("preferences"),
+        "the palette closes the sheet instead of stacking on it"
+    );
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("palette"));
+    assert!(!h.has("preferences"), "one Escape closed the one overlay");
+}
+
+#[test]
+fn body_and_content_type_menus_take_arrows_enter_and_escape() {
+    let mut h = Harness::with_ok_reply();
+    h.click("req-tab-body");
+    h.click("body-mode-select");
+    assert!(h.has("body-mode-menu-content"));
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(
+        h.rt.state.draft.body.mode,
+        crate::request_editor::BodyMode::Raw
+    );
+    assert!(!h.has("body-mode-menu-content"));
+
+    let before = h.rt.state.draft.body.content_type.text.clone();
+    h.click("body-content-type-select");
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Enter, Mods::default());
+    assert_ne!(h.rt.state.draft.body.content_type.text, before);
+    assert!(!h.has("content-type-menu-content"));
+
+    h.click("body-mode-select");
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("body-mode-menu-content"), "Escape closes the menu");
+    h.press(Key::Text(" ".into()), Mods::default());
+    assert!(
+        h.has("body-mode-menu-content"),
+        "Space reopens the menu on the focused trigger"
+    );
+    h.press(Key::Escape, Mods::default());
+}
+
+#[test]
+fn header_content_type_menu_takes_arrows_enter_and_escape() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state
+        .draft
+        .headers
+        .push(crate::request_editor::Field::new(
+            "Content-Type",
+            "application/custom",
+        ));
+    h.rt.invalidate();
+    h.run_frames(20);
+    h.settle();
+    h.click("header-content-type-suggest-0");
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(h.rt.state.draft.headers[0].value.text, "application/xml");
+    assert_eq!(h.rt.state.content_type_header_menu, None);
+
+    h.click("header-content-type-suggest-0");
+    h.press(Key::Escape, Mods::default());
+    assert_eq!(h.rt.state.content_type_header_menu, None);
+}
+
+#[test]
+fn ai_model_menu_takes_arrows_enter_and_escape() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('j');
+    h.click("ai-model-chip");
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(h.rt.state.ai.model_choice.as_deref(), Some("sonnet"));
+
+    h.click("ai-model-chip");
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("ai-model-menu-content"));
+}
+
+#[test]
+fn history_menu_takes_arrows_enter_and_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    for _ in 0..2 {
+        h.chord('l');
+        h.press(Key::Enter, cmd());
+    }
+    h.click("history-chip");
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(h.rt.state.history.viewing(), Some(1));
+
+    h.click("history-chip");
+    h.press(Key::Down, Mods::default());
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("history-menu-content"));
+}
+
+#[test]
+fn cmd_f_while_open_refocuses_the_query_and_selects_it() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.rt.invalidate();
+    h.settle();
+    h.chord('f');
+    h.type_text("Ada");
+    h.click("tab-body");
+    assert_ne!(h.focused_key().as_deref(), Some("response-find-input"));
+    h.chord('f');
+    assert_eq!(h.focused_key().as_deref(), Some("response-find-input"));
+    assert_eq!(
+        (h.rt.state.find.query.anchor, h.rt.state.find.query.focus),
+        (0, 3),
+        "the whole query is selected, ready to retype"
+    );
+}
+
+#[test]
+fn cmd_g_and_shift_cmd_g_step_matches_after_leaving_the_query() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.rt.invalidate();
+    h.settle();
+    h.chord('f');
+    h.type_text("Ada");
+    h.press(Key::Enter, Mods::default());
+    wait_for(&mut h, |h| {
+        h.rt.state.find.results_query.as_deref() == Some("Ada")
+    });
+    assert_eq!(h.rt.state.find.selected, 0);
+    h.click("tab-body");
+    h.chord('g');
+    assert_eq!(h.rt.state.find.selected, 1, "⌘G goes to the next match");
+    h.press(Key::Command('g'), cmd_shift());
+    assert_eq!(h.rt.state.find.selected, 0, "⇧⌘G goes back");
 }

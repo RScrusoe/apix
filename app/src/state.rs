@@ -11,6 +11,7 @@ use apix_http::SendError;
 use rune::{PointerPress, TextEdit};
 use rune_kit::Kit;
 
+use crate::ai::AI_MODELS;
 use crate::commands::{self, CommandId};
 use crate::effects::Runner;
 use crate::environment::{self, EnvironmentSet, VariableEdit};
@@ -18,7 +19,7 @@ use crate::history::{self, Entry, History};
 use crate::paths::Paths;
 use crate::prefs::{self, Preferences};
 use crate::redact;
-use crate::request_editor::{self, AuthKind, BodyMode, Draft, Tab as RequestTab};
+use crate::request_editor::{self, AuthKind, BodyMode, CONTENT_TYPES, Draft, Tab as RequestTab};
 use crate::sidebar::{self, LoadedRequest, OpenRequest, PendingSave, Sidebar};
 use crate::tabs::{self, OpenTab};
 use crate::theme::Theme;
@@ -231,6 +232,8 @@ pub struct ResponseFind {
     pub generation: u64,
     /// The query waiting out the debounce, and when it is due.
     pub pending: Option<PendingFind>,
+    /// The element that had focus when find opened, so closing it can hand focus back.
+    pub return_to: Option<String>,
 }
 
 /// The body a find searches.
@@ -360,11 +363,22 @@ impl Default for ResponseFind {
             results_query: None,
             generation: 0,
             pending: None,
+            return_to: None,
         }
     }
 }
 
 impl ResponseFind {
+    /// Gives the query a fresh edit history (Rune treats a field it has never focused as newly
+    /// requested, so it wins over the field that had focus), selects it all and focuses it.
+    pub fn refocus(&mut self) {
+        let text = self.query.text.clone();
+        let mut query = TextEdit::new(&text);
+        query.set_selection(0, text.len());
+        query.focused = true;
+        self.query = query;
+    }
+
     /// Drops the hits and any queued query; an in-flight search's result is then stale.
     pub fn invalidate_hits(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -395,6 +409,9 @@ pub struct State {
     pub draft: Draft,
     pub method_menu: bool,
     pub method_menu_active: usize,
+    /// The highlighted row of whichever popup list is open (body mode, content type, header
+    /// content type, AI model, response history).
+    pub popup_active: usize,
     /// UI scale, `1.0` at the default size.
     pub zoom: f32,
     pub wrap: bool,
@@ -522,6 +539,7 @@ impl State {
             draft: Draft::default(),
             method_menu: false,
             method_menu_active: 0,
+            popup_active: 0,
             zoom: crate::zoom::DEFAULT,
             wrap: true,
             request_editor_height: None,
@@ -961,6 +979,73 @@ impl State {
             || self.empty_trash_confirm
     }
 
+    /// Closes every modal overlay, so opening one can never stack on another.
+    pub fn close_overlays(&mut self) {
+        self.palette = None;
+        self.cheat_sheet = false;
+        self.cheat_query.focused = false;
+        self.preferences = false;
+        self.history_menu = false;
+        self.request_history_open = false;
+        self.trash_open = false;
+        self.environment_editor = false;
+        self.environment_menu = false;
+        self.method_menu = false;
+        self.body_mode_menu = false;
+        self.content_type_menu = false;
+        self.content_type_header_menu = None;
+        self.response_table_menu = None;
+        self.ai.model_menu = false;
+        self.empty_trash_confirm = false;
+        sidebar::close_context_menu(self);
+    }
+
+    /// Closes only the overlay drawn on top. Layers paint in `views::view`'s order, so this
+    /// walks that order backwards: one Escape closes one thing.
+    pub fn dismiss_topmost(&mut self) {
+        if self.ai.model_menu {
+            self.ai.model_menu = false;
+        } else if self.content_type_header_menu.is_some() {
+            self.content_type_header_menu = None;
+        } else if self.content_type_menu {
+            self.content_type_menu = false;
+        } else if self.body_mode_menu {
+            self.body_mode_menu = false;
+        } else if self.method_menu {
+            self.method_menu = false;
+        } else if self.history_menu {
+            self.history_menu = false;
+        } else if self.response_table_menu.is_some() {
+            self.response_table_menu = None;
+        } else if self.environment_menu {
+            self.environment_menu = false;
+        } else if self.sidebar.context_point.is_some() {
+            sidebar::close_context_menu(self);
+        } else if self.empty_trash_confirm {
+            self.empty_trash_confirm = false;
+        } else if self.request_history_open {
+            self.request_history_open = false;
+        } else if self.trash_open {
+            self.trash_open = false;
+        } else if self.environment_editor {
+            self.environment_editor = false;
+        } else if self.preferences {
+            self.preferences = false;
+        } else if self.cheat_sheet {
+            self.cheat_sheet = false;
+            self.cheat_query.focused = false;
+        } else if self.palette.is_some() {
+            self.palette = None;
+        } else if self.find.open {
+            self.find.open = false;
+            self.find.query.focused = false;
+            self.find.return_to = None;
+        } else {
+            self.sidebar.drag_source = None;
+            self.sidebar.drag_target = None;
+        }
+    }
+
     /// Every row the palette shows, in order, grouped by source: Recent, the command
     /// groups, Requests and Environments. Hidden when disabled, so ↑/↓ never lands on a
     /// row that cannot run.
@@ -1271,6 +1356,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::FindClose => {
             s.find.open = false;
             s.find.query.focused = false;
+            s.find.return_to = None;
             Vec::new()
         }
         Action::FindResultsReady {
@@ -1533,6 +1619,14 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::ContentTypeHeaderMenu(index) => {
+            if let Some(at) = index
+                && let Some(header) = s.draft.headers.get(at)
+            {
+                s.popup_active = CONTENT_TYPES
+                    .iter()
+                    .position(|kind| *kind == header.value.text)
+                    .unwrap_or(0);
+            }
             s.content_type_header_menu = index;
             Vec::new()
         }
@@ -1544,10 +1638,22 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::BodyModeMenu(open) => {
+            if open {
+                s.popup_active = BodyMode::ALL
+                    .iter()
+                    .position(|mode| *mode == s.draft.body.mode)
+                    .unwrap_or(0);
+            }
             s.body_mode_menu = open;
             Vec::new()
         }
         Action::ContentTypeMenu(open) => {
+            if open {
+                s.popup_active = CONTENT_TYPES
+                    .iter()
+                    .position(|kind| *kind == s.draft.body.content_type.text)
+                    .unwrap_or(0);
+            }
             s.content_type_menu = open;
             Vec::new()
         }
@@ -1676,24 +1782,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             }
         }
         Action::Dismiss => {
-            s.palette = None;
-            s.cheat_sheet = false;
-            s.cheat_query.focused = false;
-            s.preferences = false;
-            s.history_menu = false;
-            s.request_history_open = false;
-            s.trash_open = false;
-            s.environment_editor = false;
-            s.method_menu = false;
-            s.body_mode_menu = false;
-            s.content_type_menu = false;
-            s.find.open = false;
-            s.find.query.focused = false;
-            s.response_table_menu = None;
-            sidebar::close_context_menu(s);
-            s.sidebar.drag_source = None;
-            s.sidebar.drag_target = None;
-            s.empty_trash_confirm = false;
+            s.dismiss_topmost();
             persist_environments(s);
             Vec::new()
         }
@@ -1709,7 +1798,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::OpenNode(id) => sidebar::open_node(s, &id),
         Action::ClickNode(id) => {
             sidebar::cancel_rename(s);
-            s.sidebar.keys = false;
+            s.sidebar.keys = true;
             s.sidebar.marked.clear();
             s.sidebar.tree.select(&id);
             sidebar::open_node(s, &id)
@@ -1833,6 +1922,9 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::HistoryMenu(open) => {
+            if open {
+                s.popup_active = s.history.viewing().unwrap_or(0);
+            }
             s.history_menu = open && !s.history.is_empty();
             Vec::new()
         }
@@ -2156,6 +2248,13 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::AiModelMenu(open) => {
+            if open {
+                s.popup_active =
+                    s.ai.model_choice
+                        .as_deref()
+                        .and_then(|choice| AI_MODELS.iter().position(|(_, value)| *value == choice))
+                        .unwrap_or(0);
+            }
             s.ai.model_menu = open;
             Vec::new()
         }
@@ -2906,20 +3005,22 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         }
         CommandId::Find => {
             if s.find.open {
-                s.find.open = false;
-                s.find.query.focused = false;
+                s.find.refocus();
                 Vec::new()
             } else {
                 s.find.open = true;
                 s.find.source = find_source(s);
-                s.find.query.focused = true;
+                s.url.focused = false;
+                s.find.refocus();
                 s.find.invalidate_hits();
                 step_find(s, false)
             }
         }
+        CommandId::FindNext => step_find(s, false),
+        CommandId::FindPrevious => step_find(s, true),
         CommandId::Palette | CommandId::PaletteRequests => {
             let opening = s.palette.is_none();
-            s.cheat_sheet = false;
+            s.close_overlays();
             s.url.focused = false;
             s.palette_query = TextEdit::new("");
             s.palette_query.focused = opening;
@@ -2933,9 +3034,10 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             Vec::new()
         }
         CommandId::CheatSheet => {
-            s.palette = None;
+            let opening = !s.cheat_sheet;
+            s.close_overlays();
             s.url.focused = false;
-            s.cheat_sheet = !s.cheat_sheet;
+            s.cheat_sheet = opening;
             s.cheat_query = TextEdit::new("");
             s.cheat_query.focused = s.cheat_sheet;
             Vec::new()
@@ -3897,6 +3999,49 @@ mod tests {
         apply(&mut s, Action::Run(CommandId::CheatSheet));
         apply(&mut s, Action::Dismiss);
         assert!(!s.overlay_open());
+    }
+
+    #[test]
+    fn dismiss_closes_only_the_topmost_overlay() {
+        let mut s = State {
+            preferences: true,
+            palette: Some(Palette::new(PaletteScope::All)),
+            ..State::default()
+        };
+        apply(&mut s, Action::Dismiss);
+        assert!(!s.preferences, "the sheet painted on top goes first");
+        assert!(s.palette.is_some(), "the palette under it stays");
+        apply(&mut s, Action::Dismiss);
+        assert!(s.palette.is_none());
+    }
+
+    #[test]
+    fn opening_the_palette_closes_the_sheet_under_it() {
+        let mut s = State::default();
+        apply(&mut s, Action::Run(CommandId::Preferences));
+        assert!(s.preferences);
+        apply(&mut s, Action::Run(CommandId::Palette));
+        assert!(s.palette.is_some());
+        assert!(!s.preferences, "only one overlay is ever open");
+    }
+
+    #[test]
+    fn delete_and_rename_wait_for_the_sidebar_to_own_the_keys() {
+        let (_dir, mut s) = with_open_request();
+        s.sidebar.keys = false;
+        assert!(!commands::is_enabled(&s, CommandId::DeleteItem));
+        assert!(!commands::is_enabled(&s, CommandId::RenameItem));
+        s.sidebar.keys = true;
+        assert!(commands::is_enabled(&s, CommandId::DeleteItem));
+        assert!(commands::is_enabled(&s, CommandId::RenameItem));
+    }
+
+    #[test]
+    fn find_needs_a_body_to_search() {
+        assert!(!commands::is_enabled(&State::default(), CommandId::Find));
+        let mut s = State::default();
+        s.draft.body.raw = TextEdit::new("{}");
+        assert!(commands::is_enabled(&s, CommandId::Find));
     }
 
     /// A workspace with Scratch/ping.toml open, ready to send.
