@@ -278,12 +278,13 @@ fn tabs(s: &State, headers: &[(String, String)]) -> El {
     )
 }
 
-/// A warning tag in the status row: the body is shorter than the server sent.
+/// A warning tag in the status row: the body is shorter than the server sent. Hovering or
+/// pressing it opens the explanation.
 fn truncated_badge(s: &State) -> El {
     let t = &s.theme;
     row()
         .key("truncated-badge")
-        .role("status")
+        .role("button")
         .label("Truncated")
         .h(response_theme::TRUNCATION_BADGE_HEIGHT)
         .px(t.spacing.x_small)
@@ -291,15 +292,30 @@ fn truncated_badge(s: &State) -> El {
         .radius(t.radii.small)
         .fill(t.warn.alpha(0.16))
         .border(t.metrics.hairline_border_width, t.warn.alpha(0.4))
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
             effects::dispatch(s, Action::TruncatedHover(inside), tx)
+        })
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::TruncatedToggle, tx))
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if ev.key != rune::Key::Enter {
+                return false;
+            }
+            effects::dispatch(s, Action::TruncatedToggle, tx);
+            true
         })
         .child(text("Truncated").font(t.fonts.tag).color(t.warn))
 }
 
 /// The explanation under the "Truncated" badge: the cap, and where to raise it.
 pub fn truncation_layer(s: &State, layers: &mut Vec<El>) {
-    if !s.truncated_hover {
+    if !(s.truncated_hover || s.truncated_open) {
         return;
     }
     let t = &s.theme;

@@ -494,10 +494,14 @@ pub struct State {
     pub folds: crate::fold::FoldState,
     /// The pointer is over the inline timing bar, so its breakdown is open.
     pub timing_hover: bool,
+    /// The timing bar was pressed, so its breakdown stays open without the pointer.
+    pub timing_open: bool,
     /// Which pane the user last worked in; ⌘F follows it when no text field holds focus.
     pub body_focus: FindSource,
     /// The pointer is over the "Truncated" badge, so its explanation is open.
     pub truncated_hover: bool,
+    /// The "Truncated" badge was pressed, so its explanation stays open without the pointer.
+    pub truncated_open: bool,
     /// Selection, sort and keyboard cursor of the response Headers table.
     pub response_headers_table: rune_kit::TableState,
     /// The same for the response Cookies table.
@@ -567,6 +571,7 @@ impl State {
             history: History::default(),
             history_menu: false,
             truncated_hover: false,
+            truncated_open: false,
             request_history: crate::request_history::RequestHistory::default(),
             request_history_open: false,
             request_history_query: TextEdit::new(""),
@@ -597,6 +602,7 @@ impl State {
             closed_tabs: Vec::new(),
             folds: crate::fold::FoldState::default(),
             timing_hover: false,
+            timing_open: false,
             body_focus: FindSource::Response,
             response_headers_table: rune_kit::TableState::new().key("headers"),
             response_cookies_table: rune_kit::TableState::new().key("cookies"),
@@ -860,6 +866,10 @@ pub enum Action {
     ToastFocus(bool),
     /// The pointer entered or left the "Truncated" badge.
     TruncatedHover(bool),
+    /// A press on the "Truncated" badge: pins its explanation open or closed.
+    TruncatedToggle,
+    /// A press on the inline timing bar: pins its breakdown open or closed.
+    TimingToggle,
 }
 
 pub enum Effect {
@@ -2338,6 +2348,14 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.truncated_hover = hovered;
             Vec::new()
         }
+        Action::TruncatedToggle => {
+            s.truncated_open = !s.truncated_open;
+            Vec::new()
+        }
+        Action::TimingToggle => {
+            s.timing_open = !s.timing_open;
+            Vec::new()
+        }
     }
 }
 
@@ -3194,6 +3212,8 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         CommandId::AiCancel => apply(s, Action::AiCancel),
         CommandId::AiNewChat => apply(s, Action::AiNewChat),
         CommandId::ResetRequestEditorHeight => apply(s, Action::RequestEditorHeightReset),
+        CommandId::ResetSidebarWidth => apply(s, Action::SidebarWidthReset),
+        CommandId::ResetAiPanelWidth => apply(s, Action::AiWidthReset),
         CommandId::FoldAll => apply(s, Action::FoldAll),
         CommandId::UnfoldAll => apply(s, Action::UnfoldAll),
         CommandId::TogglePreviousResponse => apply(s, Action::TogglePreviousResponse),
@@ -3245,6 +3265,8 @@ fn send(s: &mut State) -> Vec<Effect> {
     s.next_request_id += 1;
     invalidate_response_find(s);
     s.truncated_hover = false;
+    s.truncated_open = false;
+    s.timing_open = false;
     let id = s.next_request_id;
     s.previous = match s.outcome.take() {
         Some(Outcome::Done(reply)) => Some(*reply),
@@ -3879,6 +3901,35 @@ mod tests {
         apply(&mut s, Action::RequestEditorHeightReset);
         assert_eq!(s.request_editor_height, None);
         assert_eq!(s.prefs.request_editor_height, None);
+    }
+
+    #[test]
+    fn pressing_the_inline_disclosures_pins_and_unpins_them() {
+        let mut s = State::default();
+        assert!(!s.timing_open && !s.truncated_open);
+        apply(&mut s, Action::TimingToggle);
+        apply(&mut s, Action::TruncatedToggle);
+        assert!(s.timing_open && s.truncated_open);
+        apply(&mut s, Action::TimingToggle);
+        apply(&mut s, Action::TruncatedToggle);
+        assert!(!s.timing_open && !s.truncated_open);
+    }
+
+    #[test]
+    fn the_width_reset_commands_restore_the_defaults() {
+        let mut s = State::default();
+        apply(&mut s, Action::SidebarWidth(320.0));
+        apply(&mut s, Action::AiWidth(420.0));
+        apply(
+            &mut s,
+            Action::Run(crate::commands::CommandId::ResetSidebarWidth),
+        );
+        assert_eq!(s.sidebar.pane.width(), s.sidebar.pane.default_width());
+        apply(
+            &mut s,
+            Action::Run(crate::commands::CommandId::ResetAiPanelWidth),
+        );
+        assert_eq!(s.ai.width, crate::theme::ai::PANEL_WIDTH);
     }
 
     #[test]

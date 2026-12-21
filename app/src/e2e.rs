@@ -1638,6 +1638,22 @@ fn double_clicking_the_grip_restores_auto_height() {
 }
 
 #[test]
+fn tab_to_the_request_grip_and_arrows_resize_then_enter_resets() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_editor_height = Some(260.0);
+    h.rt.invalidate();
+    h.settle();
+    let step = h.rt.state.theme.metrics.resize_step;
+    tab_to(&mut h, "request-response-resize-grip");
+    h.press(Key::Down, Mods::default());
+    assert_eq!(h.rt.state.request_editor_height, Some(260.0 + step));
+    h.press(Key::Up, Mods::default());
+    assert_eq!(h.rt.state.request_editor_height, Some(260.0));
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(h.rt.state.request_editor_height, None);
+}
+
+#[test]
 fn request_tabs_are_created_switched_and_closed_by_keyboard() {
     let mut h = Harness::with_ok_reply();
     h.rt.state.url = TextEdit::new("https://one.test");
@@ -2417,7 +2433,12 @@ fn ring_pixels(
 
 fn focus_by_tab(h: &mut Harness, key: &str) {
     h.chord('l');
-    for _ in 0..80 {
+    tab_to(h, key);
+}
+
+/// Tabs from wherever focus is until `key` holds it, wrapping around the window's order.
+fn tab_to(h: &mut Harness, key: &str) {
+    for _ in 0..600 {
         if h.focused_key().as_deref() == Some(key) {
             return;
         }
@@ -2529,6 +2550,23 @@ fn ai_panel_width_clamps_on_window_resize() {
         "resizing back restores"
     );
     assert!(h.has("sidebar"), "the sidebar comes back by itself");
+}
+
+#[test]
+fn tab_to_the_ai_grip_and_arrows_resize_then_enter_resets() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.ai.open = true;
+    h.rt.invalidate();
+    h.settle();
+    let before = h.rt.state.ai.width;
+    let step = h.rt.state.theme.metrics.resize_step;
+    tab_to(&mut h, "ai-grip");
+    h.press(Key::Left, Mods::default());
+    assert_eq!(h.rt.state.ai.width, before + step, "Left widens the panel");
+    h.press(Key::Right, Mods::default());
+    assert_eq!(h.rt.state.ai.width, before);
+    h.press(Key::Enter, Mods::default());
+    assert_eq!(h.rt.state.ai.width, theme::ai::PANEL_WIDTH);
 }
 
 #[test]
@@ -2682,6 +2720,40 @@ fn timing_breakdown_shows_on_hover() {
     h.rt.pointer_move(0.0, 0.0);
     h.run_frames(30);
     assert!(!h.has("timing-breakdown"), "leaving the bar closes it");
+}
+
+#[test]
+fn tab_to_the_timing_bar_and_space_toggles_the_breakdown() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    assert!(!h.has("timing-breakdown"));
+    tab_to(&mut h, "timing-bar");
+    h.press(Key::Text(" ".into()), Mods::default());
+    assert!(
+        h.has("timing-breakdown"),
+        "Space on the focused bar opens the breakdown without a pointer"
+    );
+    h.press(Key::Text(" ".into()), Mods::default());
+    assert!(!h.has("timing-breakdown"), "Space again closes it");
+}
+
+#[test]
+fn tab_to_the_truncated_badge_and_space_or_enter_toggles_the_card() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    if let Some(Outcome::Done(reply)) = &mut h.rt.state.outcome {
+        reply.response.body_truncated = true;
+    }
+    h.rt.invalidate();
+    h.settle();
+    assert!(!h.has("truncated-card"));
+    tab_to(&mut h, "truncated-badge");
+    h.press(Key::Text(" ".into()), Mods::default());
+    assert!(h.has("truncated-card"), "Space opens the explanation");
+    h.press(Key::Enter, Mods::default());
+    assert!(!h.has("truncated-card"), "Enter closes it again");
+    h.press(Key::Enter, Mods::default());
+    assert!(h.has("truncated-card"), "Enter reopens it");
 }
 
 #[test]
@@ -4572,6 +4644,28 @@ fn dragging_the_grip_resizes_the_sidebar_and_the_width_persists() {
 }
 
 #[test]
+fn tab_to_the_sidebar_grip_and_arrows_resize_then_enter_resets() {
+    let mut h = Harness::with_ok_reply();
+    let before = h.rt.state.sidebar.pane.width();
+    let step = h.rt.state.theme.metrics.resize_step;
+    tab_to(&mut h, "sidebar-grip");
+    let tree = h.rt.accessibility_json();
+    let grip = a11y_node(&tree, "sidebar-grip").expect("the grip is exposed");
+    assert_eq!(grip["role"], "splitter");
+    assert_eq!(grip["value"], format!("{before:.0} px"));
+    assert!(grip["range"].is_array(), "the grip reports a numeric value");
+    h.press(Key::Left, Mods::default());
+    assert_eq!(h.rt.state.sidebar.pane.width(), before - step);
+    h.press(Key::Right, Mods::default());
+    assert_eq!(h.rt.state.sidebar.pane.width(), before);
+    h.press(Key::Home, Mods::default());
+    assert_eq!(
+        h.rt.state.sidebar.pane.width(),
+        h.rt.state.sidebar.pane.default_width()
+    );
+}
+
+#[test]
 fn sidebar_open_collapsed_and_preferences_scenes_match_their_snapshots() {
     assert_snapshot("sidebar", scenes::sidebar);
     assert_snapshot("sidebar-collapsed", scenes::sidebar_collapsed);
@@ -5888,6 +5982,15 @@ fn the_palette_offers_showing_the_previous_response() {
         !h.any_text_contains("Show previous response"),
         "without a previous reply the command is not offered"
     );
+}
+
+#[test]
+fn the_palette_offers_both_panel_width_resets() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('k');
+    h.type_text("reset");
+    assert!(h.any_text_contains("Reset sidebar width"));
+    assert!(h.any_text_contains("Reset AI panel width"));
 }
 
 #[test]

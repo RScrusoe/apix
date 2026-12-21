@@ -24,7 +24,7 @@ mod toast;
 mod trash;
 mod url_bar;
 
-use rune::{Cursor, Cx, Drag, El, Phase, Tx, col, el, row, text};
+use rune::{Cursor, Cx, Drag, El, Key, KeyEvent, Phase, Tx, col, el, row, text};
 
 use apix_core::Method;
 use rune::{Align, Side};
@@ -268,14 +268,32 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn request_resize_grip(s: &State, height: f32) -> El {
+    let t = &s.theme;
+    let step = t.metrics.resize_step;
+    let min = crate::theme::request_editor::MIN_HEIGHT;
+    let max = crate::theme::request_editor::MAX_HEIGHT;
     row()
         .key("request-response-resize-grip")
         .role("separator")
         .label("Resize request and response panels")
+        .description("Up and Down resize; Enter or Home resets")
+        .a11y_value(format!("{:.0} px", height.clamp(min, max)))
+        .range_value(
+            f64::from(height.clamp(min, max)),
+            f64::from(min),
+            f64::from(max),
+        )
+        .range_step(f64::from(step))
         .w_full()
         .h(crate::theme::request_editor::RESIZE_GRIP_HEIGHT)
         .justify_center()
         .cursor(Cursor::ResizeRow)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(el().w_full().h(1.0).fill(s.theme.border))
         .on_drag(
             move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
@@ -293,6 +311,19 @@ fn request_resize_grip(s: &State, height: f32) -> El {
                 }
             },
         )
+        .on_step(move |s: &mut State, delta: i32, tx: &mut Tx| {
+            // Up moves the divider up, shrinking the request pane above it.
+            let next = height - delta as f32 * step;
+            effects::dispatch(s, Action::RequestEditorHeight(next), tx);
+            effects::dispatch(s, Action::RequestEditorHeightSettled, tx);
+        })
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if !matches!(ev.key, Key::Enter | Key::Home) {
+                return false;
+            }
+            effects::dispatch(s, Action::RequestEditorHeightReset, tx);
+            true
+        })
         .on_double_press_tx(|s, tx| effects::dispatch(s, Action::RequestEditorHeightReset, tx))
 }
 

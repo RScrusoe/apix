@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use apix_core::Timing;
-use rune::{Align, Color, El, Side, Tx, col, el, row, text};
+use rune::{Align, Color, Cursor, El, Key, KeyEvent, Side, Tx, col, el, row, text};
 
+use crate::effects;
 use crate::fmt;
-use crate::state::State;
+use crate::state::{Action, State};
 use crate::theme::{Theme, timing as timing_theme};
 
 #[derive(Debug, PartialEq)]
@@ -67,19 +68,36 @@ fn display_label(label: &str) -> &'static str {
     }
 }
 
-/// The 120 x 6 px waterfall that sits in the response status row. Hovering it opens the
-/// breakdown; the state flag is read by `breakdown_layer`.
+/// The 120 x 6 px waterfall that sits in the response status row. Hovering or pressing it
+/// opens the breakdown; the state flags are read by `breakdown_layer`.
 pub fn inline_bar(s: &State, timing: &Timing, secure: bool) -> El {
     let t = &s.theme;
     let mut bar = row()
         .key("timing-bar")
+        .role("button")
+        .label("Timing breakdown")
         .w(timing_theme::BAR_WIDTH)
         .h(timing_theme::BAR_HEIGHT)
         .gap(timing_theme::BAR_GAP)
         .shrink()
         .radius(t.radii.small)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .on_hover_change(|s: &mut State, inside, _: &mut Tx| {
             s.timing_hover = inside;
+        })
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::TimingToggle, tx))
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Enter {
+                return false;
+            }
+            effects::dispatch(s, Action::TimingToggle, tx);
+            true
         });
     for part in segments(timing, secure)
         .iter()
@@ -97,9 +115,9 @@ pub fn inline_bar(s: &State, timing: &Timing, secure: bool) -> El {
     bar
 }
 
-/// The hover breakdown, as a layer anchored under the inline bar.
+/// The hover or pinned breakdown, as a layer anchored under the inline bar.
 pub fn breakdown_layer(s: &State, layers: &mut Vec<El>) {
-    if !s.timing_hover {
+    if !(s.timing_hover || s.timing_open) {
         return;
     }
     let Some(reply) = s.reply() else {

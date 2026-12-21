@@ -64,6 +64,8 @@ pub enum CommandId {
     AiCancel,
     AiNewChat,
     ResetRequestEditorHeight,
+    ResetSidebarWidth,
+    ResetAiPanelWidth,
     FoldAll,
     UnfoldAll,
     TogglePreviousResponse,
@@ -75,7 +77,10 @@ impl CommandId {
     pub fn is_ai(self) -> bool {
         matches!(
             self,
-            CommandId::AiToggle | CommandId::AiCancel | CommandId::AiNewChat
+            CommandId::AiToggle
+                | CommandId::AiCancel
+                | CommandId::AiNewChat
+                | CommandId::ResetAiPanelWidth
         )
     }
 }
@@ -740,6 +745,24 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::ResetSidebarWidth,
+        group: CommandGroup::Navigation,
+        title: "Reset sidebar width",
+        keys: "alt+cmd+b",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ResetAiPanelWidth,
+        group: CommandGroup::Ai,
+        title: "Reset AI panel width",
+        keys: "alt+shift+j",
+        enabled: always,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::FoldAll,
         group: CommandGroup::Response,
         title: "Fold all blocks",
@@ -1108,6 +1131,8 @@ mod tests {
             CommandId::AiCancel,
             CommandId::AiNewChat,
             CommandId::ResetRequestEditorHeight,
+            CommandId::ResetSidebarWidth,
+            CommandId::ResetAiPanelWidth,
             CommandId::FoldAll,
             CommandId::UnfoldAll,
             CommandId::TogglePreviousResponse,

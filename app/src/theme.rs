@@ -376,6 +376,8 @@ pub struct Metrics {
     pub ai_composer_max_height: f32,
     /// Characters of a tool result the AI transcript shows.
     pub ai_tool_result_preview: f32,
+    /// How far one arrow key moves a resize grip.
+    pub resize_step: f32,
 }
 
 // Tokens the first milestone does not paint yet stay defined so the palette is complete.
@@ -476,6 +478,7 @@ impl Default for Metrics {
             ai_message_gap: 8.0,
             ai_composer_max_height: 120.0,
             ai_tool_result_preview: 600.0,
+            resize_step: 16.0,
         }
     }
 }

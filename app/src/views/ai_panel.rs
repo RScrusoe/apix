@@ -40,14 +40,30 @@ pub fn view(s: &State, width: f32) -> El {
 /// The draggable leading edge: dragging left widens the panel, like the sidebar's mirror.
 fn grip(s: &State, width: f32) -> El {
     let t = &s.theme;
+    let step = t.metrics.resize_step;
+    let clamped = width.clamp(ai::PANEL_MIN_WIDTH, ai::PANEL_MAX_WIDTH);
     row()
         .key("ai-grip")
         .role("separator")
         .label("Resize AI panel")
+        .description("Left and Right resize; Enter or Home resets")
+        .a11y_value(format!("{clamped:.0} px"))
+        .range_value(
+            f64::from(clamped),
+            f64::from(ai::PANEL_MIN_WIDTH),
+            f64::from(ai::PANEL_MAX_WIDTH),
+        )
+        .range_step(f64::from(step))
         .w(t.metrics.ai_grip_width)
         .h_full()
         .justify_center()
         .cursor(Cursor::ResizeColumn)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(el().w(1.0).h_full().fill(t.border))
         .on_drag(
             move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
@@ -67,6 +83,19 @@ fn grip(s: &State, width: f32) -> El {
                 }
             },
         )
+        .on_step(move |s: &mut State, delta: i32, tx: &mut Tx| {
+            // The grip is the panel's leading edge: Left widens it.
+            let next = width - delta as f32 * step;
+            effects::dispatch(s, Action::AiWidth(next), tx);
+            effects::dispatch(s, Action::AiWidthSettled, tx);
+        })
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if !matches!(ev.key, Key::Enter | Key::Home) {
+                return false;
+            }
+            effects::dispatch(s, Action::AiWidthReset, tx);
+            true
+        })
         .on_double_press_tx(|s, tx| effects::dispatch(s, Action::AiWidthReset, tx))
 }
 

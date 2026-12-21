@@ -332,14 +332,28 @@ pub fn drag_ghost(s: &State) -> Option<El> {
 
 fn grip(s: &State) -> El {
     let t = &s.theme;
+    let width = s.sidebar.pane.width();
+    let min = s.sidebar.pane.min_width();
+    let max = s.sidebar.pane.max_width();
+    let step = t.metrics.resize_step;
     row()
         .key("sidebar-grip")
         .role("separator")
         .label("Resize sidebar")
+        .description("Left and Right resize; Enter or Home resets")
+        .a11y_value(format!("{width:.0} px"))
+        .range_value(f64::from(width), f64::from(min), f64::from(max))
+        .range_step(f64::from(step))
         .w(t.metrics.sidebar_grip_width)
         .h_full()
         .justify_center()
         .cursor(Cursor::ResizeColumn)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(el().w(1.0).h_full().fill(t.border))
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => d.data = s.sidebar.pane.width(),
@@ -354,6 +368,18 @@ fn grip(s: &State) -> El {
                     effects::dispatch(s, Action::SidebarWidthSettled, tx);
                 }
             }
+        })
+        .on_step(move |s: &mut State, delta: i32, tx: &mut Tx| {
+            let next = s.sidebar.pane.width() + delta as f32 * step;
+            effects::dispatch(s, Action::SidebarWidth(next), tx);
+            effects::dispatch(s, Action::SidebarWidthSettled, tx);
+        })
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if !matches!(ev.key, Key::Enter | Key::Home) {
+                return false;
+            }
+            effects::dispatch(s, Action::SidebarWidthReset, tx);
+            true
         })
         .on_double_press_tx(|s, tx| effects::dispatch(s, Action::SidebarWidthReset, tx))
 }
