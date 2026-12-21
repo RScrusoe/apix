@@ -132,6 +132,8 @@ impl OpenRequest {
 
 pub struct PendingSave {
     seen: Request,
+    /// The state revision `seen` was read at, so an unchanged frame only checks the deadline.
+    revision: u64,
     due: f64,
 }
 
@@ -1172,6 +1174,7 @@ pub fn editor_request(s: &State) -> Option<Request> {
 
 pub fn flush_autosave(s: &mut State) {
     s.autosave = None;
+    s.autosave_checked = None;
     let Some(current) = editor_request(s) else {
         return;
     };
@@ -1203,31 +1206,55 @@ fn save_open(s: &mut State, request: Request) {
 /// Saves once typing has paused. Each change restarts the wait, and the wait is one
 /// scheduled wake, never a repeating timer.
 pub fn autosave_tick(s: &mut State, now: f64) -> Vec<Effect> {
+    if s.open.is_none() {
+        s.autosave = None;
+        s.autosave_checked = None;
+        return Vec::new();
+    }
+    let revision = s.revision;
+    // A pending save whose content has not changed since it was armed needs only its deadline
+    // checked: rebuilding the whole request every frame would be wasted work.
+    if let Some(pending) = &s.autosave
+        && pending.revision == revision
+    {
+        if now + 0.05 >= pending.due {
+            let Some(current) = editor_request(s) else {
+                s.autosave = None;
+                return Vec::new();
+            };
+            s.autosave = None;
+            save_open(s, current);
+        }
+        return Vec::new();
+    }
+    // The last full check covered this revision and found nothing to save.
+    if s.autosave_checked == Some(revision) {
+        return Vec::new();
+    }
     let Some(current) = editor_request(s) else {
         s.autosave = None;
+        s.autosave_checked = None;
         return Vec::new();
     };
     if s.open.as_ref().is_some_and(|open| open.saved == current) {
         s.autosave = None;
+        s.autosave_checked = Some(revision);
         return Vec::new();
     }
     let wait = AUTOSAVE_DELAY.as_secs_f64();
-    match &s.autosave {
-        Some(pending) if pending.seen == current => {
-            if now + 0.05 >= pending.due {
-                s.autosave = None;
-                save_open(s, current);
-            }
-            Vec::new()
-        }
-        _ => {
-            s.autosave = Some(PendingSave {
-                seen: current,
-                due: now + wait,
-            });
-            vec![Effect::WakeAfter(AUTOSAVE_DELAY)]
-        }
+    // Back to the content already queued: keep its deadline instead of restarting the wait.
+    if let Some(pending) = &mut s.autosave
+        && pending.seen == current
+    {
+        pending.revision = revision;
+        return Vec::new();
     }
+    s.autosave = Some(PendingSave {
+        seen: current,
+        revision,
+        due: now + wait,
+    });
+    vec![Effect::WakeAfter(AUTOSAVE_DELAY)]
 }
 
 /// Whether the tree has anything a person could open.
@@ -2090,6 +2117,7 @@ mod tests {
         assert!(autosave_tick(&mut s, 1.0).is_empty(), "nothing edited yet");
 
         s.url = TextEdit::new("https://a.test/changed");
+        s.touch();
         let effects = autosave_tick(&mut s, 2.0);
         assert!(matches!(effects.as_slice(), [Effect::WakeAfter(d)] if *d == AUTOSAVE_DELAY));
         assert!(autosave_tick(&mut s, 2.2).is_empty());
@@ -2098,6 +2126,7 @@ mod tests {
         assert!(!on_disk().contains("changed"));
 
         s.url = TextEdit::new("https://a.test/changed-again");
+        s.touch();
         autosave_tick(&mut s, 2.5);
         autosave_tick(&mut s, 2.9);
         assert!(
@@ -2107,6 +2136,28 @@ mod tests {
         autosave_tick(&mut s, 3.2);
         assert!(on_disk().contains("changed-again"));
         assert!(s.autosave.is_none());
+    }
+
+    #[test]
+    fn autosave_ticks_rebuild_the_request_once_per_edit_not_per_frame() {
+        let (_dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        open_node(&mut s, "Scratch/ping.toml");
+        s.draft.body.mode = crate::request_editor::BodyMode::Graphql;
+        s.draft.body.graphql_query = TextEdit::new("query { id }");
+        s.draft.body.graphql_variables =
+            TextEdit::new(format!("{{\"key\": \"{}\"}}", "value ".repeat(200_000)));
+        s.touch();
+        crate::request_editor::reset_to_request_calls();
+        for frame in 0..100 {
+            // All before the debounce deadline, so the count covers the per-frame check only.
+            autosave_tick(&mut s, f64::from(frame) * 0.001);
+        }
+        assert_eq!(
+            crate::request_editor::to_request_calls(),
+            1,
+            "the request is rebuilt once per edit, not once per tick"
+        );
     }
 
     #[test]

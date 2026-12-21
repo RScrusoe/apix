@@ -372,6 +372,14 @@ pub struct State {
     pub sidebar: Sidebar,
     pub open: Option<OpenRequest>,
     pub autosave: Option<PendingSave>,
+    /// Bumped by every action but the per-frame tick and by every text edit, so per-frame work
+    /// can skip what has not changed. A theme change is an action too, which is why caches of
+    /// themed output may key on it.
+    pub revision: u64,
+    /// The revision the autosave check last looked at: equal means nothing changed since.
+    pub autosave_checked: Option<u64>,
+    /// The request body's highlight spans, kept between frames.
+    pub body_spans: std::cell::RefCell<crate::request_editor::BodySpans>,
     pub history: History,
     pub history_menu: bool,
     pub request_history: crate::request_history::RequestHistory,
@@ -478,6 +486,9 @@ impl State {
             sidebar: Sidebar::new(prefs::DEFAULT_SIDEBAR_WIDTH),
             open: None,
             autosave: None,
+            revision: 0,
+            autosave_checked: None,
+            body_spans: std::cell::RefCell::default(),
             history: History::default(),
             history_menu: false,
             truncated_hover: false,
@@ -547,6 +558,12 @@ impl State {
             paths: Some(paths),
             ..Self::with_theme(theme)
         }
+    }
+
+    /// Records that the editor's inputs may have changed, so per-frame work keyed on
+    /// [`State::revision`] runs again. Wrapping is fine: a cache only compares equality.
+    pub fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -1153,6 +1170,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::Tick(_) | Action::ToastHover(_) | Action::ToastFocus(_) | Action::TruncatedHover(_)
     ) {
         s.notice = None;
+        s.touch();
     }
     match action {
         Action::Run(id) => run_command(s, id),

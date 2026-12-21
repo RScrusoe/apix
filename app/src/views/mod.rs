@@ -89,6 +89,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         - if sidebar_visible { sidebar_width } else { 0.0 }
         - if ai_open { ai_width } else { 0.0 };
     let compact_url_bar = main_width < layout::COMPACT_URL_BAR_WIDTH;
+    // The pane and its resize grip share one height: recomputing it would scan the body twice.
+    let request_editor_height = request_editor::height(s, frame_height, main_width);
     let main = col()
         .key("main")
         .grow(1.0)
@@ -97,11 +99,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(tabs::view(s, main_clearance))
         .child(url_bar::view(s, url_bar_clearance, compact_url_bar))
         .child(hairline(t))
-        .child(request_editor::view(s, frame_height, main_width))
-        .child(request_resize_grip(
-            s,
-            request_editor::height(s, frame_height, main_width),
-        ))
+        .child(request_editor::view(s, request_editor_height, main_width))
+        .child(request_resize_grip(s, request_editor_height))
         .child(response::view(s));
     let mut app = row().key("app").fill(t.bg);
     if !(s.sidebar.pane.is_open() && !sidebar_visible) {

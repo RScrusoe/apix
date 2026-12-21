@@ -904,6 +904,25 @@ fn format_body_pretty_prints_json() {
 }
 
 #[test]
+fn typing_in_the_body_editor_bumps_the_revision_autosave_keys_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.click("Scratch/ping.toml");
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.invalidate();
+    h.settle();
+    h.click("body-raw-field");
+    let before = h.rt.state.revision;
+    h.type_text("{\"a\": 1}");
+    assert!(
+        h.rt.state.revision > before,
+        "each edit bumps the revision the caches key on"
+    );
+    assert!(h.rt.state.autosave.is_some(), "the edit arms an autosave");
+}
+
+#[test]
 fn enter_inserts_a_newline_in_the_raw_body_editor_and_cmd_enter_still_sends() {
     let mut h = Harness::with_ok_reply();
     h.rt.state.url = TextEdit::new("https://example.test/items");

@@ -85,7 +85,10 @@ fn url_field(s: &State) -> El {
                 .grow(url_bar::FIELD_GROW)
                 .min_w(url_bar::FIELD_MIN_WIDTH)
                 .placeholder("Paste a URL or cURL command", t.text_faint)
-                .on_edit(|s: &mut State| &mut s.url)
+                .on_edit(|s: &mut State| {
+                    s.touch();
+                    &mut s.url
+                })
                 .on_submit(|s: &mut State, tx: &mut Tx| {
                     effects::dispatch(s, Action::Run(CommandId::Send), tx)
                 })

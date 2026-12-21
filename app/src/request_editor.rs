@@ -2,7 +2,52 @@
 //! keyboard-editable field, and converted to `apix_core::Request` only when sending or saving.
 
 use apix_core::{ApiKeyLocation, Auth, Body, JwtAuth, KeyValue, Method, Part, PartValue, Request};
-use rune::TextEdit;
+use rune::{Span, TextEdit};
+
+/// The request body's highlight spans, kept between frames: tokenizing a large body on every
+/// `view()` costs milliseconds. An entry is valid while the state revision (bumped by every
+/// edit and action) and the content type are unchanged.
+#[derive(Default)]
+pub struct BodySpans {
+    cached: Option<(u64, String)>,
+    spans: Vec<Span>,
+}
+
+impl BodySpans {
+    /// The spans for `content_type`, built by `build` only when the revision or the type changed.
+    pub fn get(
+        &mut self,
+        revision: u64,
+        content_type: &str,
+        build: impl FnOnce() -> Vec<Span>,
+    ) -> Vec<Span> {
+        let hit = self
+            .cached
+            .as_ref()
+            .is_some_and(|(cached, kind)| *cached == revision && kind == content_type);
+        if !hit {
+            self.spans = build();
+            self.cached = Some((revision, content_type.to_owned()));
+        }
+        self.spans.clone()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `to_request` runs once per autosave check; tests count it to prove checks are not per frame.
+    static TO_REQUEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn to_request_calls() -> usize {
+    TO_REQUEST_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub fn reset_to_request_calls() {
+    TO_REQUEST_CALLS.with(|calls| calls.set(0));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -383,6 +428,8 @@ impl Draft {
     }
 
     pub fn to_request(&self, base: &Request) -> Request {
+        #[cfg(test)]
+        TO_REQUEST_CALLS.with(|calls| calls.set(calls.get() + 1));
         let headers: Vec<KeyValue> = self
             .headers
             .iter()

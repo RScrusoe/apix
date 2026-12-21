@@ -14,9 +14,8 @@ use crate::theme::{Theme, request_editor as size};
 
 use super::{hairline, icons, tab_row};
 
-pub fn view(s: &State, window_height: f32, pane_width: f32) -> El {
+pub fn view(s: &State, pane_height: f32, pane_width: f32) -> El {
     let t = &s.theme;
-    let pane_height = height(s, window_height, pane_width);
     col()
         .key("request-editor")
         .h(pane_height)
@@ -130,14 +129,7 @@ fn body_content_height(s: &State, padding: f32, gap: f32, pane_width: f32) -> f3
     match s.draft.body.mode {
         BodyMode::None => blocks.push(size::TEXT_LINE_HEIGHT),
         BodyMode::Raw => {
-            let rows = s
-                .draft
-                .body
-                .raw
-                .text
-                .lines()
-                .count()
-                .max(size::RAW_BODY_MIN_ROWS) as f32;
+            let rows = line_count(&s.draft.body.raw.text).max(size::RAW_BODY_MIN_ROWS) as f32;
             blocks.push(t.spacing.medium * 2.0 + rows * size::RAW_BODY_LINE_HEIGHT);
         }
         BodyMode::Graphql => {
@@ -415,6 +407,17 @@ fn button(
         .on_press_tx(move |s, tx| effects::dispatch(s, action.clone(), tx))
 }
 
+/// Wraps an edit accessor so any edit through it bumps the state revision that the per-frame
+/// caches (autosave, body highlighting) key on.
+fn edited(
+    accessor: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + Copy + 'static,
+) -> impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + Copy + 'static {
+    move |s: &mut State| {
+        s.touch();
+        accessor(s)
+    }
+}
+
 fn field_input(
     t: &Theme,
     key: impl Into<String>,
@@ -447,7 +450,7 @@ fn field_input(
                 .grow(1.0)
                 .min_w(0.0)
                 .placeholder(placeholder, t.text_faint)
-                .on_edit(accessor)
+                .on_edit(edited(accessor))
                 .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                     text_nav::handle(accessor(s), ev) || commands::dispatch(s, ev, tx)
                 }),
@@ -863,7 +866,7 @@ fn secret_input(
                 .grow(1.0)
                 .min_w(0.0)
                 .placeholder(label, t.text_faint)
-                .on_edit(accessor)
+                .on_edit(edited(accessor))
                 .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                     text_nav::handle(accessor(s), ev) || commands::dispatch(s, ev, tx)
                 }),
@@ -987,7 +990,7 @@ fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
                                     .caret(t.text, t.selection)
                                     .spans(request_body_spans(s))
                                     .placeholder("Request body", t.text_faint)
-                                    .on_edit(|s: &mut State| &mut s.draft.body.raw)
+                                    .on_edit(edited(|s: &mut State| &mut s.draft.body.raw))
                                     .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                                         code_edit::handle(&mut s.draft.body.raw, ev)
                                             || text_nav::handle(&mut s.draft.body.raw, ev)
@@ -1219,7 +1222,7 @@ fn graphql_editor(
                         .min_w(0.0)
                         .spans(spans.unwrap_or_default())
                         .placeholder(field.label, t.text_faint)
-                        .on_edit(accessor)
+                        .on_edit(edited(accessor))
                         .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                             text_nav::handle(accessor(s), ev) || commands::dispatch(s, ev, tx)
                         }),
@@ -1231,16 +1234,22 @@ fn graphql_editor(
 
 /// How tall one GraphQL editor is: at least the minimum rows, growing with the longer text.
 fn graphql_editor_height(s: &State) -> f32 {
-    let rows = s
-        .draft
-        .body
-        .graphql_query
-        .text
-        .lines()
-        .count()
-        .max(s.draft.body.graphql_variables.text.lines().count())
+    let rows = line_count(&s.draft.body.graphql_query.text)
+        .max(line_count(&s.draft.body.graphql_variables.text))
         .clamp(size::GRAPHQL_MIN_ROWS, size::GRAPHQL_MAX_ROWS);
     s.theme.spacing.medium * 2.0 + rows as f32 * size::RAW_BODY_LINE_HEIGHT
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Height is computed once per frame; tests count the body scans that prove it.
+    static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn line_count(text: &str) -> usize {
+    #[cfg(test)]
+    ROW_SCANS.with(|scans| scans.set(scans.get() + 1));
+    text.lines().count()
 }
 
 /// Whether the body pane leaves each GraphQL editor room to sit side by side.
@@ -1282,6 +1291,23 @@ fn request_body_spans(s: &State) -> Vec<Span> {
 }
 
 fn request_text_spans(s: &State, source: &str, content_type: &str) -> Vec<Span> {
+    let revision = s.revision;
+    let theme = &s.theme;
+    s.body_spans.borrow_mut().get(revision, content_type, || {
+        body_spans(theme, source, content_type)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tokenizer runs per body revision; tests count it to prove frames reuse the cache.
+    static TOKENIZER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The highlighted spans of a body: empty past the size cap or for a type we don't highlight.
+fn body_spans(theme: &Theme, source: &str, content_type: &str) -> Vec<Span> {
+    #[cfg(test)]
+    TOKENIZER_CALLS.with(|calls| calls.set(calls.get() + 1));
     if source.len() > size::MAX_BODY_FORMAT_BYTES {
         return Vec::new();
     }
@@ -1303,7 +1329,7 @@ fn request_text_spans(s: &State, source: &str, content_type: &str) -> Vec<Span> 
             spans.push(Span {
                 start: (offset + token.range.start) as u32,
                 end: (offset + token.range.end) as u32,
-                color: Some(s.theme.token_color(token.token)),
+                color: Some(theme.token_color(token.token)),
                 ..Default::default()
             });
         }
@@ -1421,4 +1447,108 @@ fn add_row(t: &Theme, key: &'static str, label: &'static str, action: Action) ->
                 .color(t.text_muted),
         )
         .on_press_tx(move |s, tx| effects::dispatch(s, action.clone(), tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn raw_state(body: &str, content_type: &str) -> State {
+        let mut s = State {
+            request_tab: Tab::Body,
+            ..State::default()
+        };
+        s.draft.body.mode = BodyMode::Raw;
+        s.draft.body.raw = TextEdit::new(body);
+        s.draft.body.content_type = TextEdit::new(content_type);
+        s
+    }
+
+    fn one_megabyte_of_json() -> String {
+        let mut json = String::from("[");
+        let mut id = 0u64;
+        // Stay under the 1 MiB highlight cap: the editor drops spans past it.
+        while json.len() < 1024 * 1024 - 1024 {
+            if id > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                r#"{{"id":{id},"name":"user {id}","active":{},"tags":["a","b"]}}"#,
+                id.is_multiple_of(2)
+            ));
+            id += 1;
+        }
+        json.push(']');
+        json
+    }
+
+    #[test]
+    fn the_body_height_scans_the_body_once_per_frame() {
+        let s = raw_state("one\ntwo\nthree", "application/json");
+        ROW_SCANS.with(|scans| scans.set(0));
+        let pane_height = height(&s, 900.0, 1200.0);
+        let _ = view(&s, pane_height, 1200.0);
+        assert_eq!(
+            ROW_SCANS.with(Cell::get),
+            1,
+            "the pane and the grip share one height"
+        );
+    }
+
+    #[test]
+    fn the_graphql_height_scans_each_editor_once_per_frame() {
+        let mut s = raw_state("", "application/json");
+        s.draft.body.mode = BodyMode::Graphql;
+        s.draft.body.graphql_query = TextEdit::new("query { id }\n");
+        s.draft.body.graphql_variables = TextEdit::new("{}");
+        ROW_SCANS.with(|scans| scans.set(0));
+        let pane_height = height(&s, 900.0, 1200.0);
+        let _ = view(&s, pane_height, 1200.0);
+        assert_eq!(ROW_SCANS.with(Cell::get), 2);
+    }
+
+    #[test]
+    fn cached_body_spans_match_a_fresh_tokenization_after_edits_and_type_changes() {
+        let mut s = raw_state(r#"{"a":[1,2],"b":"x"}"#, "application/json");
+        s.touch();
+        let fresh = |s: &State, content_type: &str| {
+            body_spans(&s.theme, &s.draft.body.raw.text, content_type)
+        };
+        assert_eq!(request_body_spans(&s), fresh(&s, "application/json"));
+
+        s.draft.body.raw = TextEdit::new(r#"{"a":[1,2,3],"b":"xy","c":null}"#);
+        s.touch();
+        assert_eq!(request_body_spans(&s), fresh(&s, "application/json"));
+
+        // The content type is part of the cache key, so a change invalidates without a revision.
+        s.draft.body.content_type = TextEdit::new("text/html");
+        assert_eq!(request_body_spans(&s), fresh(&s, "text/html"));
+        assert_eq!(
+            request_body_spans(&s),
+            fresh(&s, "text/html"),
+            "a second call reuses the same spans"
+        );
+    }
+
+    /// Run with `cargo test -p apix --release --bin apix -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "perf: run with `cargo test -p apix --release --bin apix -- --ignored --nocapture`"]
+    fn one_megabyte_body_tokenizes_once_per_revision() {
+        let s = raw_state(&one_megabyte_of_json(), "application/json");
+        TOKENIZER_CALLS.with(|calls| calls.set(0));
+        let started = Instant::now();
+        for _ in 0..100 {
+            assert!(!request_body_spans(&s).is_empty());
+        }
+        let per_call = started.elapsed() / 100;
+        println!("cached 1 MB JSON body: {per_call:?} per call");
+        assert_eq!(
+            TOKENIZER_CALLS.with(Cell::get),
+            1,
+            "one tokenization per revision"
+        );
+    }
 }
