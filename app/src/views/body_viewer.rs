@@ -170,14 +170,12 @@ fn view_with(s: &State, document: &Arc<Document>, viewer: Viewer) -> El {
     };
     let selected = s.find.selected as u64;
     let find_generation = s.find.generation;
-    let collapsed = match viewer {
-        Viewer::Response => s.folds.collapsed_for(document).clone(),
-        Viewer::Request => s.draft.body.fold.collapsed(document),
+    let folds = match viewer {
+        Viewer::Response => s.folds.snapshot_for(document),
+        Viewer::Request => s.draft.body.fold.snapshot(document),
     };
-    let visible = count - fold::hidden(&collapsed);
-    let fold_version = collapsed
-        .keys()
-        .fold(0u64, |hash, line| hash.wrapping_mul(31) ^ *line as u64);
+    let visible = count - folds.hidden();
+    let fold_version = folds.version();
 
     let rows = col()
         .key(viewer.rows_key())
@@ -188,8 +186,8 @@ fn view_with(s: &State, document: &Arc<Document>, viewer: Viewer) -> El {
             ROW_HEIGHT,
             move |_: &State, i: usize| Cow::Owned(viewer.row_key(i)),
             move |_: &State, i: usize| {
-                let line = fold::source_line(i, &collapsed);
-                let closed = collapsed.get(&line).copied();
+                let line = folds.source_line(i);
+                let closed = folds.get(line);
                 let (shown, cap) = shown_line(shared.line(line));
                 let shown = match closed {
                     Some(end) => format!("{shown} … {}", shared.line(end).trim()),
@@ -324,6 +322,81 @@ mod tests {
              {touched} in {elapsed:?} ({:?}/frame)",
             document.line_count(),
             elapsed / frames as u32
+        );
+
+        // Fold all of a 200k-line document with thousands of outermost blocks, then time the
+        // per-frame row loop: the old algorithm cloned the map, summed and hashed it and
+        // scanned it per row; the new one clones a handle and binary-searches the prefix index.
+        let mut text = String::with_capacity(200_000 * 8);
+        for _ in 0..200_000 / 4 {
+            text.push_str("{\n  \"a\": 1,\n  \"b\": 2\n}\n");
+        }
+        let folded = Document::from_text_exact(Kind::Json, &text);
+        let mut folds = crate::fold::FoldState::default();
+        folds.fold_all(&folded);
+        let snapshot = folds.snapshot_for(&folded);
+        assert_eq!(folded.line_count(), 200_000);
+        let collapsed = snapshot.collapsed().clone();
+        let rows = folded.line_count() - snapshot.hidden();
+        let frames = 100;
+        let window = 60;
+
+        fn old_hidden(collapsed: &std::collections::BTreeMap<usize, usize>) -> usize {
+            collapsed
+                .iter()
+                .map(|(start, end)| end - start)
+                .sum::<usize>()
+        }
+        fn old_source_line(
+            index: usize,
+            collapsed: &std::collections::BTreeMap<usize, usize>,
+        ) -> usize {
+            let mut line = index;
+            for (start, end) in collapsed {
+                if line > *start {
+                    line += end - start;
+                } else {
+                    break;
+                }
+            }
+            line
+        }
+
+        let started = Instant::now();
+        let mut checksum = 0usize;
+        for frame in 0..frames {
+            let first = (frame * 977) % (rows - window);
+            let map = collapsed.clone();
+            checksum += old_hidden(&map);
+            checksum += map
+                .keys()
+                .fold(0u64, |hash, line| hash.wrapping_mul(31) ^ *line as u64)
+                as usize;
+            for row in 0..window {
+                let line = old_source_line(first + row, &map);
+                checksum += line + map.get(&line).copied().unwrap_or(0);
+            }
+        }
+        let before = started.elapsed();
+
+        let started = Instant::now();
+        for frame in 0..frames {
+            let first = (frame * 977) % (rows - window);
+            let view = folds.snapshot_for(&folded);
+            checksum += view.hidden() + view.version() as usize;
+            for row in 0..window {
+                let line = view.source_line(first + row);
+                checksum += line + view.get(line).unwrap_or(0);
+            }
+        }
+        let after = started.elapsed();
+        println!(
+            "fold all: {} blocks over {} rows; {frames} frames x {window} rows before \
+             {before:?} ({:?}/frame), after {after:?} ({:?}/frame), checksum {checksum}",
+            snapshot.len(),
+            rows,
+            before / frames as u32,
+            after / frames as u32
         );
 
         let giant = Document::from_text(

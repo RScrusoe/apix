@@ -205,6 +205,21 @@ impl Harness {
             }
             self.rt.frame(1.0 / 60.0);
         }
+        // A structural edit re-reads the workspace on a worker; its result must land before
+        // the test looks at the tree again.
+        let started = Instant::now();
+        while self.rt.state.sidebar.loading {
+            let jobs: Vec<Job> = std::mem::take(&mut *self.mailbox.lock().unwrap());
+            for job in jobs {
+                self.rt.update(|s, tx| job(s, tx));
+            }
+            self.rt.frame(1.0 / 60.0);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for the workspace read"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn run_frames(&mut self, count: usize) {
@@ -3286,6 +3301,26 @@ fn f2_renames_the_selected_request_in_place() {
 }
 
 #[test]
+fn a_worker_rename_lands_on_disk_and_in_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    h.press(Key::Command('1'), cmd_shift());
+    h.press(Key::Function(2), Mods::default());
+    h.press(Key::Command('a'), cmd());
+    h.type_text("pong");
+    h.press(Key::Enter, Mods::default());
+    assert!(dir.path().join("collections/Scratch/pong.toml").exists());
+    assert!(h.rt.state.sidebar.tree.contains("Scratch/pong.toml"));
+    assert!(!h.rt.state.sidebar.tree.contains("Scratch/ping.toml"));
+    assert_eq!(
+        h.rt.state.sidebar.cursor().unwrap().id(),
+        "Scratch/pong.toml",
+        "the renamed row stays selected once the worker read lands"
+    );
+}
+
+#[test]
 fn request_context_menu_duplicates_renames_and_confirms_delete() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
@@ -5033,10 +5068,7 @@ fn overlays_fit_inside_the_minimum_window() {
         });
     };
     check("palette", |s| {
-        s.palette = Some(crate::state::Palette {
-            selected: 0,
-            scope: crate::state::PaletteScope::All,
-        })
+        s.palette = Some(crate::state::Palette::new(crate::state::PaletteScope::All))
     });
     check("cheat-sheet", |s| s.cheat_sheet = true);
     check("preferences", |s| s.preferences = true);

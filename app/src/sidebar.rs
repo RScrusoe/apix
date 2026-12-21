@@ -2,6 +2,7 @@
 //! `apix-store`, opening a request into the editor, and debounced autosave. Everything here
 //! is a plain function of `State`, so it runs the same in the app and in tests.
 
+use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ pub struct Sidebar {
     pub loading: bool,
     /// Identifies the newest workspace read; a worker result with an older value is dropped.
     pub load_generation: u64,
+    /// The row to reveal once the newest worker read lands, with its generation.
+    reload_select: Option<(u64, String)>,
     /// Set once a frame has been drawn; the tree loads on the next one.
     pub armed: bool,
     /// Id of the row being renamed in place.
@@ -53,6 +56,9 @@ pub struct Sidebar {
     pub keys: bool,
     /// Narrows the tree by name; empty shows everything.
     pub filter: TextEdit,
+    /// Every request id in the tree, sorted, built on first use and dropped after a reload:
+    /// the palette filters this instead of walking the tree per frame and per arrow key.
+    request_ids: OnceCell<Vec<String>>,
 }
 
 impl Sidebar {
@@ -64,6 +70,7 @@ impl Sidebar {
             loaded: false,
             loading: false,
             load_generation: 0,
+            reload_select: None,
             armed: false,
             rename: None,
             rename_edit: TextEdit::new(""),
@@ -78,7 +85,30 @@ impl Sidebar {
             drag_point: None,
             keys: false,
             filter: TextEdit::new(""),
+            request_ids: OnceCell::new(),
         }
+    }
+
+    /// Every request id in the tree, depth first and sorted, whether or not its folder is
+    /// open. Cached until the tree is replaced.
+    pub fn request_ids(&self) -> &[String] {
+        self.request_ids.get_or_init(|| {
+            let mut ids: Vec<String> = self
+                .tree
+                .children(None)
+                .flat_map(|root| self.tree.subtree(root))
+                .filter(|node| node.is_request())
+                .map(|node| node.id())
+                .collect();
+            ids.sort();
+            ids
+        })
+    }
+
+    /// Swaps in a freshly read tree, dropping the cached request list with it.
+    pub fn replace_tree(&mut self, tree: TreeModel<Node>) {
+        self.tree = tree;
+        self.request_ids.take();
     }
 
     pub fn cursor(&self) -> Option<&Node> {
@@ -195,15 +225,34 @@ pub fn apply_workspace_result(
                 }
             }
             let cursor = s.sidebar.tree.cursor().map(str::to_string);
+            let cursor_row = cursor
+                .as_deref()
+                .and_then(|id| s.sidebar.tree.visible_row(id));
             match cursor {
                 Some(id) if tree.contains(&id) => tree.select(&id),
                 _ => {
-                    if let Some(first) = tree.visible_id(0).map(str::to_string) {
-                        tree.select(&first);
+                    // The row is gone (a delete): keep its place, now holding its neighbor.
+                    let row = cursor_row.map(|row| row.min(tree.visible_len().saturating_sub(1)));
+                    let fallback = row
+                        .and_then(|row| tree.visible_id(row))
+                        .or_else(|| tree.visible_id(0))
+                        .map(str::to_string);
+                    if let Some(id) = fallback {
+                        tree.select(&id);
                     }
                 }
             }
-            s.sidebar.tree = tree;
+            if let Some((at, id)) = s.sidebar.reload_select.clone()
+                && at == generation
+            {
+                s.sidebar.reload_select = None;
+                tree.expand_to(&id);
+                tree.select(&id);
+            }
+            s.sidebar.replace_tree(tree);
+            if s.palette.is_some() {
+                s.refresh_palette();
+            }
             s.touch();
         }
         Err(error) => s.notice = Some(format!("Could not open the workspace: {error}").into()),
@@ -355,7 +404,8 @@ pub fn new_request(s: &mut State) {
         name: NEW_REQUEST_NAME.into(),
         ..Request::default()
     };
-    create(s, |paths_dir, container| {
+    let node = Kind::Request(Box::new(draft.clone()));
+    create(s, node, |paths_dir, container| {
         apix_store::create_request(paths_dir, Path::new(container), &draft)
     });
 }
@@ -428,7 +478,7 @@ pub fn save_as_new(s: &mut State) {
 
 pub fn new_folder(s: &mut State) {
     s.sidebar.pane.set_open(true);
-    create(s, |dir, container| {
+    create(s, Kind::Folder, |dir, container| {
         apix_store::create_folder(dir, Path::new(container), NEW_FOLDER_NAME)
     });
 }
@@ -455,6 +505,7 @@ fn node_matches(node: &Node, query: &str) -> bool {
 
 fn create(
     s: &mut State,
+    kind: Kind,
     make: impl Fn(&Path, &str) -> Result<std::path::PathBuf, apix_store::StoreError>,
 ) {
     let Some(target) = creation_target(s) else {
@@ -468,9 +519,26 @@ fn create(
     s.sidebar.tree.clear_filter();
     match make(&paths.collection_dir(&target.collection), &target.container) {
         Ok(rel) => {
-            let id = node_id(&target.collection, &rel.to_string_lossy());
-            reload_tree(s, Some(&id));
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let id = node_id(&target.collection, &rel);
+            let parent = node_id(&target.collection, &target.container);
+            // The row is drawn from memory right away; the worker reload then reconciles it
+            // with the disk without dropping the row the burst opened.
+            let node = Node {
+                name: match &kind {
+                    Kind::Request(request) => request.name.clone(),
+                    _ => NEW_FOLDER_NAME.to_string(),
+                },
+                kind,
+                collection: target.collection.clone(),
+                rel,
+            };
+            if s.sidebar.tree.contains(&parent) {
+                s.sidebar.tree.insert(Some(&parent), id.clone(), node);
+            }
             s.sidebar.tree.expand_to(&id);
+            s.sidebar.tree.select(&id);
+            reload_tree(s, Some(&id));
             open_node(s, &id);
             begin_rename(s);
         }
@@ -1257,9 +1325,21 @@ pub(crate) fn reload_tree(s: &mut State, select: Option<&str>) {
 }
 
 fn reload_now(s: &mut State, select: Option<&str>) {
-    let Some(paths) = &s.paths else { return };
+    let Some(paths) = s.paths.clone() else {
+        return;
+    };
     // A read that started earlier is now stale: this one is newer.
     s.sidebar.load_generation += 1;
+    let generation = s.sidebar.load_generation;
+    if let Some(runner) = s.runner.clone() {
+        // The edit already hit the disk; the tree re-read is worker work, not UI work.
+        if let Some(id) = select {
+            s.sidebar.reload_select = Some((generation, id.to_string()));
+        }
+        s.sidebar.loading = true;
+        crate::effects::spawn_workspace_load(runner, generation, paths, (s.clock)());
+        return;
+    }
     let previous: Vec<(String, bool)> = all_ids(&s.sidebar.tree)
         .into_iter()
         .map(|id| {
@@ -1278,7 +1358,10 @@ fn reload_now(s: &mut State, select: Option<&str>) {
                 tree.expand_to(id);
                 tree.select(id);
             }
-            s.sidebar.tree = tree;
+            s.sidebar.replace_tree(tree);
+            if s.palette.is_some() {
+                s.refresh_palette();
+            }
             s.sidebar.loaded = true;
         }
         Err(error) => s.notice = Some(format!("Could not reload the workspace: {error}").into()),
@@ -1385,6 +1468,8 @@ pub fn is_empty(s: &State) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::commands::CommandId;
     use crate::paths::Paths;
@@ -1491,6 +1576,129 @@ mod tests {
         reload_tree(&mut s, Some("Scratch/users"));
         assert_eq!(cursor_id(&s), "Scratch/users");
         assert!(s.sidebar.pending_reload.is_none());
+    }
+
+    #[test]
+    fn the_request_id_cache_follows_tree_replacements() {
+        let (_dir, mut s) = loaded();
+        assert_eq!(s.sidebar.request_ids().len(), 2);
+        s.sidebar.replace_tree(workspace::new_tree());
+        assert!(
+            s.sidebar.request_ids().is_empty(),
+            "a replaced tree drops the cached ids"
+        );
+    }
+
+    #[test]
+    fn a_reload_refreshes_the_cached_palette_rows() {
+        let (_dir, mut s) = loaded();
+        s.palette = Some(crate::state::Palette::new(crate::state::PaletteScope::All));
+        s.refresh_palette();
+        let titles = |s: &State| -> Vec<String> {
+            s.palette
+                .as_ref()
+                .unwrap()
+                .matches
+                .iter()
+                .map(|entry| entry.title.clone())
+                .collect()
+        };
+        assert!(titles(&s).contains(&"ping".to_string()));
+        let scratch = s.paths.as_ref().unwrap().collection_dir("Scratch");
+        apix_store::rename(&scratch, Path::new("ping.toml"), "pong").unwrap();
+        reload_tree(&mut s, None);
+        assert!(titles(&s).contains(&"pong".to_string()));
+        assert!(!titles(&s).contains(&"ping".to_string()));
+    }
+
+    fn runner() -> crate::effects::Runner {
+        crate::effects::Runner {
+            transport: std::sync::Arc::new(crate::fake_transport::FakeTransport::default()),
+            deliver: std::sync::Arc::new(|_job| {}),
+            ai: std::sync::Arc::new(crate::ai::CliLauncher),
+        }
+    }
+
+    /// A structural edit used to re-read and re-parse every request file on the UI thread.
+    /// Run with `cargo test -p apix --release --bin apix -- --ignored --nocapture reload`.
+    #[test]
+    #[ignore = "perf: run with `cargo test -p apix --release --bin apix -- --ignored --nocapture reload`"]
+    fn reloading_five_hundred_requests_runs_off_the_ui_thread() {
+        let dir = TempDir::new().unwrap();
+        let paths = Paths::under(dir.path());
+        let scratch = paths.collection_dir("Scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        for at in 0..500 {
+            let request = draft(&format!("Request {at}"), Method::Get, "https://a.test/x");
+            apix_store::create_request(&scratch, Path::new(""), &request).unwrap();
+        }
+        let mut s = State::with_paths(paths);
+        load_workspace(&mut s);
+        let select = s.sidebar.request_ids()[0].clone();
+
+        // Before: no runner, so the edit path reads every request file on this thread.
+        let started = Instant::now();
+        reload_now(&mut s, Some(&select));
+        let before = started.elapsed();
+
+        // After: the app has a runner, so the same reload is handed to a worker and returns.
+        s.runner = Some(runner());
+        let started = Instant::now();
+        reload_tree(&mut s, Some(&select));
+        let after = started.elapsed();
+        assert!(s.sidebar.loading, "the read is on the worker");
+        println!("500 requests: reload before {before:?}, after {after:?}");
+        assert!(after < before);
+    }
+
+    /// The palette used to walk and sort every request on every frame and arrow key.
+    /// Run with `cargo test -p apix --release --bin apix -- --ignored --nocapture palette`.
+    #[test]
+    #[ignore = "perf: run with `cargo test -p apix --release --bin apix -- --ignored --nocapture palette`"]
+    fn palette_matching_a_thousand_requests_reuses_the_id_cache() {
+        let dir = TempDir::new().unwrap();
+        let paths = Paths::under(dir.path());
+        let scratch = paths.collection_dir("Scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        for at in 0..1000 {
+            let request = draft(&format!("Request {at}"), Method::Get, "https://a.test/x");
+            apix_store::create_request(&scratch, Path::new(""), &request).unwrap();
+        }
+        let mut s = State::with_paths(paths);
+        load_workspace(&mut s);
+        s.palette = Some(crate::state::Palette::new(crate::state::PaletteScope::All));
+        s.palette_query = TextEdit::new("request");
+
+        let calls = 200;
+        // Before: no cache, every call walked and sorted the whole tree.
+        let started = Instant::now();
+        for _ in 0..calls {
+            s.sidebar.request_ids.take();
+            std::hint::black_box(s.palette_matches());
+        }
+        let before = started.elapsed();
+        // After: the ids are cached; only the query filter walks them.
+        s.sidebar.request_ids.take();
+        s.palette_matches();
+        let started = Instant::now();
+        for _ in 0..calls {
+            std::hint::black_box(s.palette_matches());
+        }
+        let after = started.elapsed();
+        // An arrow key no longer matches at all: it reads the stored list's length.
+        s.refresh_palette();
+        let stored = s.palette.as_ref().unwrap().matches.len();
+        assert_eq!(
+            s.palette_matches().len(),
+            stored,
+            "the stored list is what a move reads"
+        );
+        println!(
+            "1000 requests x {calls} calls: before {before:?} ({:?}/call), after {after:?} \
+             ({:?}/call); an arrow key reads {stored} stored rows",
+            before / calls,
+            after / calls
+        );
     }
 
     #[test]

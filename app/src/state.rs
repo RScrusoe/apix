@@ -185,6 +185,19 @@ pub enum PaletteScope {
 pub struct Palette {
     pub selected: usize,
     pub scope: PaletteScope,
+    /// The rows for the current query and scope, rebuilt on open and on every input change
+    /// rather than on every frame and arrow key.
+    pub matches: Vec<PaletteEntry>,
+}
+
+impl Palette {
+    pub fn new(scope: PaletteScope) -> Self {
+        Self {
+            selected: 0,
+            scope,
+            matches: Vec::new(),
+        }
+    }
 }
 
 /// What running a palette row does.
@@ -1004,8 +1017,8 @@ impl State {
                 });
             }
         }
-        for id in self.request_ids() {
-            let Some(node) = self.sidebar.tree.get(&id) else {
+        for id in self.sidebar.request_ids() {
+            let Some(node) = self.sidebar.tree.get(id) else {
                 continue;
             };
             if !query.is_empty() && commands::match_score(&query, &node.name).is_none() {
@@ -1014,28 +1027,23 @@ impl State {
             entries.push(PaletteEntry {
                 group: "Requests".into(),
                 title: node.name.clone(),
-                item: PaletteItem::Request(id),
+                item: PaletteItem::Request(id.clone()),
             });
         }
         entries
     }
 
+    /// Rebuilds the open palette's rows after its query, scope or request list changed.
+    pub fn refresh_palette(&mut self) {
+        let matches = self.palette_matches();
+        if let Some(palette) = self.palette.as_mut() {
+            palette.matches = matches;
+        }
+    }
+
     /// Whether a command can run now and is not hidden by a disabled feature.
     fn command_available(&self, id: CommandId) -> bool {
         !(self.prefs.ai_disabled && id.is_ai()) && commands::is_enabled(self, id)
-    }
-
-    /// Every request in the workspace tree, depth first, whether or not its folder is open.
-    fn request_ids(&self) -> Vec<String> {
-        let tree = &self.sidebar.tree;
-        let mut ids: Vec<String> = tree
-            .children(None)
-            .flat_map(|root| tree.subtree(root))
-            .filter(|node| node.is_request())
-            .map(|node| node.id())
-            .collect();
-        ids.sort();
-        ids
     }
 
     /// The monospace style, scaled by the editor font size preference.
@@ -1614,7 +1622,10 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::PaletteMove(delta) => {
-            let count = s.palette_matches().len();
+            let count = s
+                .palette
+                .as_ref()
+                .map_or(0, |palette| palette.matches.len());
             if let Some(palette) = s.palette.as_mut().filter(|_| count > 0) {
                 palette.selected =
                     (palette.selected as isize + delta).rem_euclid(count as isize) as usize;
@@ -1625,13 +1636,18 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             if let Some(palette) = s.palette.as_mut() {
                 palette.selected = 0;
             }
+            s.refresh_palette();
             Vec::new()
         }
         Action::PaletteRunSelected => {
-            let matches = s.palette_matches();
             let selected = s.palette.as_ref().map_or(0, |palette| palette.selected);
-            match matches.get(selected) {
-                Some(entry) => match entry.item.clone() {
+            let entry = s
+                .palette
+                .as_ref()
+                .and_then(|palette| palette.matches.get(selected))
+                .cloned();
+            match entry {
+                Some(entry) => match entry.item {
                     PaletteItem::Command(id) => run_from_palette(s, id),
                     item => apply(s, Action::PaletteRunItem(item)),
                 },
@@ -2912,7 +2928,8 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             } else {
                 PaletteScope::All
             };
-            s.palette = opening.then_some(Palette { selected: 0, scope });
+            s.palette = opening.then_some(Palette::new(scope));
+            s.refresh_palette();
             Vec::new()
         }
         CommandId::CheatSheet => {
@@ -3824,10 +3841,7 @@ mod tests {
     fn the_palette_lists_recent_first_and_each_group_once() {
         let s = State {
             recent: vec![CommandId::ZoomIn],
-            palette: Some(Palette {
-                selected: 0,
-                scope: PaletteScope::All,
-            }),
+            palette: Some(Palette::new(PaletteScope::All)),
             ..State::default()
         };
         let entries = s.palette_matches();
@@ -3857,10 +3871,7 @@ mod tests {
     #[test]
     fn the_requests_scope_hides_commands_and_environments() {
         let s = State {
-            palette: Some(Palette {
-                selected: 0,
-                scope: PaletteScope::Requests,
-            }),
+            palette: Some(Palette::new(PaletteScope::Requests)),
             ..State::default()
         };
         assert!(

@@ -203,6 +203,16 @@ fn load_workspace(s: &mut State, generation: u64, paths: crate::paths::Paths, no
         crate::sidebar::apply_workspace_result(s, generation, result);
         return;
     };
+    spawn_workspace_load(runner, generation, paths, now);
+}
+
+/// The worker half of a workspace read, shared by startup and the reload after an edit.
+pub(crate) fn spawn_workspace_load(
+    runner: Runner,
+    generation: u64,
+    paths: crate::paths::Paths,
+    now: u64,
+) {
     let deliver = runner.deliver;
     std::thread::spawn(move || {
         let result = crate::sidebar::read_workspace(&paths, now);

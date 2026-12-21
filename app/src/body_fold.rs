@@ -3,7 +3,6 @@
 //! document + fold machinery instead. Toggling never touches the text.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use apix_format::{Document, Kind};
@@ -70,9 +69,9 @@ impl BodyFold {
         Some(stale)
     }
 
-    /// The closed blocks of `document`, empty for any other document.
-    pub fn collapsed(&self, document: &Document) -> BTreeMap<usize, usize> {
-        self.cache.borrow().folds.collapsed_for(document).clone()
+    /// A handle on `document`'s closed blocks, empty for any other document.
+    pub fn snapshot(&self, document: &Document) -> crate::fold::FoldSnapshot {
+        self.cache.borrow().folds.snapshot_for(document)
     }
 
     pub fn toggle(&self, document: &Document, line: usize) {
@@ -116,15 +115,15 @@ mod tests {
             .document("application/json", "{\n  \"a\": 1\n}")
             .unwrap();
         fold.toggle(&document, 0);
-        assert_eq!(fold.collapsed(&document).get(&0), Some(&2));
-        assert_eq!(fold.collapsed(&document).len(), 1, "still closed");
+        assert_eq!(fold.snapshot(&document).get(0), Some(2));
+        assert_eq!(fold.snapshot(&document).len(), 1, "still closed");
 
         fold.invalidate();
         let rebuilt = fold
             .document("application/json", "{\n  \"a\": 1\n}")
             .unwrap();
         assert!(
-            fold.collapsed(&rebuilt).is_empty(),
+            fold.snapshot(&rebuilt).is_empty(),
             "an edit reopens every block"
         );
     }
@@ -139,7 +138,7 @@ mod tests {
         let other = fold
             .document("application/problem+json", "{\n  \"a\": 1\n}")
             .unwrap();
-        assert!(fold.collapsed(&other).is_empty());
+        assert!(fold.snapshot(&other).is_empty());
         assert!(fold.document("text/plain", "{}").is_none());
     }
 
@@ -156,9 +155,9 @@ mod tests {
             Some(false),
             "an unchanged text (a focus sync) keeps the folds"
         );
-        assert_eq!(fold.collapsed(&document).len(), 1);
+        assert_eq!(fold.snapshot(&document).len(), 1);
         assert_eq!(fold.refresh("{\n  \"a\": 2\n}"), Some(true));
-        assert!(fold.collapsed(&document).is_empty());
+        assert!(fold.snapshot(&document).is_empty());
     }
 
     #[test]
@@ -168,8 +167,8 @@ mod tests {
             .document("application/json", "{\n  \"a\": [\n    1\n  ]\n}")
             .unwrap();
         fold.fold_all(&document);
-        assert_eq!(fold.collapsed(&document).len(), 1);
+        assert_eq!(fold.snapshot(&document).len(), 1);
         fold.unfold_all();
-        assert!(fold.collapsed(&document).is_empty());
+        assert!(fold.snapshot(&document).is_empty());
     }
 }

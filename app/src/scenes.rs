@@ -381,7 +381,7 @@ fn sample_workspace(s: &mut State) {
         ),
     );
     tree.expand_to("Scratch/users/list-users.toml");
-    s.sidebar.tree = tree;
+    s.sidebar.replace_tree(tree);
     s.sidebar.loaded = true;
     s.clock = scene_clock;
 }
@@ -448,7 +448,7 @@ pub fn sidebar_empty(s: &mut State) {
     );
     tree.set_expanded("Scratch", true);
     tree.select("Scratch");
-    s.sidebar.tree = tree;
+    s.sidebar.replace_tree(tree);
 }
 
 pub fn history_menu(s: &mut State) {
@@ -734,12 +734,10 @@ pub fn trash(s: &mut State) {
 
 pub fn palette(s: &mut State) {
     success(s);
-    s.palette = Some(crate::state::Palette {
-        selected: 0,
-        scope: crate::state::PaletteScope::All,
-    });
+    s.palette = Some(crate::state::Palette::new(crate::state::PaletteScope::All));
     s.palette_query = TextEdit::new("send");
     s.palette_query.focused = true;
+    s.refresh_palette();
     s.recent = vec![
         CommandId::Send,
         CommandId::NewTab,
@@ -753,18 +751,19 @@ pub fn palette(s: &mut State) {
 pub fn palette_recent(s: &mut State) {
     palette(s);
     s.palette_query = TextEdit::new("");
+    s.refresh_palette();
 }
 
 /// The palette scoped to the workspace's requests, as ⌘P opens it.
 pub fn palette_requests(s: &mut State) {
     sidebar(s);
     crate::sidebar::close_context_menu(s);
-    s.palette = Some(crate::state::Palette {
-        selected: 0,
-        scope: crate::state::PaletteScope::Requests,
-    });
+    s.palette = Some(crate::state::Palette::new(
+        crate::state::PaletteScope::Requests,
+    ));
     s.palette_query = TextEdit::new("user");
     s.palette_query.focused = true;
+    s.refresh_palette();
 }
 
 pub fn cheat_sheet(s: &mut State) {

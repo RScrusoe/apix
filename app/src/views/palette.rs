@@ -16,7 +16,10 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .palette
         .as_ref()
         .map_or(PaletteScope::All, |palette| palette.scope);
-    let matches = s.palette_matches();
+    let matches = s
+        .palette
+        .as_ref()
+        .map_or(&[][..], |palette| palette.matches.as_slice());
 
     let input = text_input(&s.palette_query, t.fonts.ui)
         .color(t.text)
@@ -72,7 +75,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
             .py(t.spacing.small),
         ]
     } else {
-        rows(s, &matches, selected)
+        rows(s, matches, selected)
     };
 
     let panel = col()
