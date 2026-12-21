@@ -8,7 +8,7 @@ use crate::effects;
 use crate::fmt;
 use crate::history::Entry;
 use crate::state::{Action, State};
-use crate::theme::{history as history_theme, response as response_theme};
+use crate::theme::{alpha, history as history_theme, response as response_theme};
 
 use super::{dismiss, icons};
 
@@ -29,7 +29,11 @@ pub fn strip(s: &State) -> El {
                 .size(24.0, 24.0)
                 .center()
                 .radius(t.radii.small)
-                .hover(if enabled { t.hover } else { t.bg.alpha(0.0) })
+                .hover(if enabled {
+                    t.hover
+                } else {
+                    t.bg.alpha(alpha::TRANSPARENT)
+                })
                 .focusable(enabled)
                 .focus_ring(2.0, 0.0, t.focus_ring)
                 .child(icon(glyph, response_theme::ACTION_ICON).color(if enabled {

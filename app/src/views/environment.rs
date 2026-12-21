@@ -10,7 +10,7 @@ use crate::commands::{self, CommandId};
 use crate::effects;
 use crate::state::{Action, State};
 use crate::text_nav;
-use crate::theme::{Theme, environment as size};
+use crate::theme::{Theme, alpha, environment as size};
 
 use super::{dismiss, hairline, overlay};
 
@@ -136,7 +136,11 @@ fn list_pane(s: &State) -> El {
                 .gap(t.spacing.small)
                 .center_y()
                 .radius(t.radii.small)
-                .fill(if active { t.selection } else { t.bg.alpha(0.0) })
+                .fill(if active {
+                    t.selection
+                } else {
+                    t.bg.alpha(alpha::TRANSPARENT)
+                })
                 .hover(t.hover)
                 .focusable(true)
                 .focus_ring(

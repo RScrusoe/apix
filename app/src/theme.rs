@@ -279,6 +279,40 @@ pub mod url_bar {
     pub const FOCUS_RING_FLUSH: f32 = 0.0;
 }
 
+pub mod alpha {
+    //! Opacities applied to a theme colour. Each name says what the layer means, so two
+    //! places that paint the same kind of layer share one token even in different views.
+
+    /// No fill at rest: the element only paints a background while hovered or active.
+    pub const TRANSPARENT: f32 = 0.0;
+    /// Hover on an accent-filled control: primary button, switch, Send.
+    pub const ACCENT_HOVER: f32 = 0.85;
+    /// A faint wash of a tone colour behind text in that same tone: status pill,
+    /// truncation badge, toast action.
+    pub const TONE_TINT: f32 = 0.16;
+    /// The same wash, a step stronger while hovered.
+    pub const TONE_TINT_HOVER: f32 = 0.28;
+    /// The drop-into target row in the sidebar.
+    pub const DROP_TARGET: f32 = 0.16;
+    /// A method pill or tag: its method colour, barely there.
+    pub const METHOD_TAG: f32 = 0.14;
+    /// Hover on a method pill or tag.
+    pub const METHOD_TAG_HOVER: f32 = 0.22;
+    /// A destructive button's fill, and its hover.
+    pub const DANGER: f32 = 0.14;
+    pub const DANGER_HOVER: f32 = 0.22;
+    /// A warning border around a warning-tinted badge.
+    pub const WARN_BORDER: f32 = 0.4;
+    /// The hairline border of a toast, in its tone.
+    pub const TOAST_BORDER: f32 = 0.5;
+    /// A row that is marked but not the active one: the selection, softened.
+    pub const MARKED_ROW: f32 = 0.55;
+    /// The selected match in a find result or body search.
+    pub const MATCH: f32 = 0.58;
+    /// A disabled control that keeps its accent identity, dimmed.
+    pub const DISABLED: f32 = 0.45;
+}
+
 #[derive(Clone, Copy)]
 pub struct MethodColors {
     pub get: Color,
@@ -717,6 +751,73 @@ mod tests {
         found
     }
 
+    /// Numeric literals handed to `.alpha(...)`, e.g. `.alpha(0.85)`.
+    fn alpha_literals(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut rest = source;
+        while let Some(at) = rest.find(".alpha(") {
+            let after = &rest[at + ".alpha(".len()..];
+            let literal: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect();
+            if literal.chars().any(|c| c.is_ascii_digit()) {
+                found.push(format!(".alpha({literal})"));
+            }
+            rest = after;
+        }
+        found
+    }
+
+    /// Colour constructors that bypass the theme's named tokens.
+    fn color_constructors(source: &str) -> Vec<String> {
+        let calls = [
+            "Color::hex",
+            "Color::rgb",
+            "Color::rgba",
+            "color::hex",
+            "color::rgb",
+            "color::rgba",
+        ];
+        let mut found = Vec::new();
+        for call in calls {
+            let mut rest = source;
+            while let Some(at) = rest.find(call) {
+                let next = rest[at + call.len()..].chars().next();
+                if next.is_none_or(|c| !c.is_alphanumeric() && c != '_') {
+                    found.push(call.to_string());
+                    break;
+                }
+                rest = &rest[at + call.len()..];
+            }
+        }
+        found
+    }
+
+    /// CSS colour functions written inside a string literal, e.g. `"rgba(0, 0, 0, 0.5)"`.
+    fn css_color_strings(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let chars: Vec<char> = source.chars().collect();
+        let (mut in_string, mut escaped) = (false, false);
+        for at in 0..chars.len() {
+            let c = chars[at];
+            if escaped {
+                escaped = false;
+            } else if in_string && c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = !in_string;
+            } else if in_string {
+                let tail: String = chars[at..].iter().take(5).collect();
+                if tail.starts_with("rgba(") {
+                    found.push("rgba(".to_string());
+                }
+            }
+        }
+        found
+    }
+
     #[test]
     fn hex_color_literals_live_only_in_theme_rs() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -743,6 +844,75 @@ mod tests {
         assert_eq!(hex_literals("fill(\"#1a2b3c\")"), vec!["#1a2b3c"]);
         assert!(hex_literals("#[derive(Clone)] #![deny(warnings)]").is_empty());
         assert!(hex_literals("see issue #123456789").is_empty());
+    }
+
+    #[test]
+    fn styling_literals_live_only_in_theme_rs() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        let mut offenders = Vec::new();
+        for path in &files {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if name == "theme.rs" {
+                continue;
+            }
+            let source = fs::read_to_string(path).expect("read source");
+            let hits = alpha_literals(&source)
+                .into_iter()
+                .chain(
+                    css_color_strings(&source)
+                        .into_iter()
+                        .map(|hit| format!("\"{hit}\"")),
+                )
+                .chain(
+                    // A user theme file parses its own colour values; nothing else may.
+                    (name != "theme_config.rs")
+                        .then(|| color_constructors(&source))
+                        .into_iter()
+                        .flatten(),
+                );
+            offenders.extend(hits.map(|hit| format!("{}: {hit}", path.display())));
+        }
+        assert!(
+            offenders.is_empty(),
+            "styling literals outside theme.rs: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn the_alpha_scanner_flags_numeric_literals_only() {
+        assert_eq!(
+            alpha_literals(".fill(t.accent.alpha(0.85))"),
+            vec![".alpha(0.85)"]
+        );
+        assert!(alpha_literals(".alpha(alpha::ACCENT_HOVER)").is_empty());
+        assert!(alpha_literals(".alpha(t.selection)").is_empty());
+    }
+
+    #[test]
+    fn the_constructor_scanner_flags_colour_calls() {
+        assert_eq!(
+            color_constructors("Color::hex(\"#fff\")"),
+            vec!["Color::hex"]
+        );
+        assert_eq!(
+            color_constructors("rune::color::hex(v)"),
+            vec!["color::hex"]
+        );
+        assert!(color_constructors("theme.accent").is_empty());
+    }
+
+    #[test]
+    fn the_css_scanner_flags_colour_functions_in_strings_only() {
+        assert_eq!(
+            css_color_strings("fill(\"rgba(0, 0, 0, 0.5)\")"),
+            vec!["rgba("]
+        );
+        assert!(css_color_strings("let rgba = 0;").is_empty());
     }
 
     #[test]

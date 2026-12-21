@@ -9,7 +9,7 @@ use rune::{Cursor, El, Span, TextHighlight, col, row, text};
 use crate::effects;
 use crate::fold;
 use crate::state::{Action, FindSource, State};
-use crate::theme::Theme;
+use crate::theme::{Theme, alpha};
 
 pub const ROW_HEIGHT: f32 = 18.0;
 
@@ -234,9 +234,12 @@ fn view_with(s: &State, document: &Arc<Document>, viewer: Viewer) -> El {
                                 }
                                 let index = start + offset;
                                 Some(if index == selected as usize {
-                                    TextHighlight::new(range.start..end, theme.accent.alpha(0.58))
-                                        .color(theme.on_accent)
-                                        .ring(theme.focus_ring, theme.metrics.focus_ring_width)
+                                    TextHighlight::new(
+                                        range.start..end,
+                                        theme.accent.alpha(alpha::MATCH),
+                                    )
+                                    .color(theme.on_accent)
+                                    .ring(theme.focus_ring, theme.metrics.focus_ring_width)
                                 } else {
                                     TextHighlight::new(range.start..end, theme.selection)
                                         .color(theme.text)

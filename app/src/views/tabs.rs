@@ -8,6 +8,7 @@ use crate::commands::CommandId;
 use crate::effects;
 use crate::state::{Action, State};
 use crate::tabs::{self, OpenTab, TabIdentity};
+use crate::theme::alpha;
 use crate::theme::request_editor as size;
 use crate::theme::tabs as tab_style;
 use crate::theme::url_bar as toggle_size;
@@ -146,7 +147,7 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
         .fill(if active {
             t.surface_raised
         } else {
-            t.bg.alpha(0.0)
+            t.bg.alpha(alpha::TRANSPARENT)
         })
         .hover(t.hover)
         // Descendants (the close glyph) reveal themselves while the chip is hovered.

@@ -12,7 +12,7 @@ use rune_kit::{MenuItem, TreeRow, context_menu as build_context_menu, glyphs};
 use crate::commands::CommandId;
 use crate::effects;
 use crate::state::{Action, State};
-use crate::theme::{layout, sidebar as sidebar_theme};
+use crate::theme::{alpha, layout, sidebar as sidebar_theme};
 
 use crate::sidebar::DropSide;
 use crate::workspace::{Node, TREE_KEY, label};
@@ -470,13 +470,13 @@ fn build_row(s: &State, i: usize) -> El {
     let fill = if active {
         t.selection
     } else if marked {
-        t.selection.alpha(0.55)
+        t.selection.alpha(alpha::MARKED_ROW)
     } else if into_target {
-        t.accent.alpha(0.16)
+        t.accent.alpha(alpha::DROP_TARGET)
     } else if drag_target || (r.cursor && s.sidebar.keys) {
         t.hover
     } else {
-        t.surface.alpha(0.0)
+        t.surface.alpha(alpha::TRANSPARENT)
     };
 
     let mut line = row()
@@ -649,7 +649,7 @@ fn lead(s: &State, node: &Node) -> El {
                 .h(18.0)
                 .center()
                 .radius(t.radii.small)
-                .fill(color.alpha(0.14))
+                .fill(color.alpha(alpha::METHOD_TAG))
                 .child(text(method.as_str()).font(t.fonts.tag).color(color))
         }
         None => el().w(0.0),

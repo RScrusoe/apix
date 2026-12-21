@@ -524,6 +524,27 @@ fn the_cancel_button_shows_its_keycaps_while_sending() {
 }
 
 #[test]
+fn a_disabled_send_keeps_its_accent_dimmed() {
+    let mut h = Harness::new(FakeTransport::deferred());
+    let send_fill = |h: &mut Harness| {
+        h.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("send"))
+            .expect("send button")
+            .fill
+    };
+    let accent = h.rt.state.theme.accent;
+    assert_eq!(send_fill(&mut h), accent.alpha(theme::alpha::DISABLED));
+
+    h.rt.state.url = rune::TextEdit::new("https://api.test/users");
+    h.rt.invalidate();
+    for _ in 0..60 {
+        h.rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(send_fill(&mut h), accent);
+}
+
+#[test]
 fn parameter_editor_replaces_path_values_and_omits_disabled_query_rows() {
     let mut h = Harness::with_ok_reply();
     let url = "https://api.test/users/{user_id}?active=true&limit=20#top";
@@ -4230,7 +4251,7 @@ fn assert_no_indicator(h: &mut Harness) {
 }
 
 fn assert_row_highlighted(h: &mut Harness, id: &str) {
-    let expected = h.rt.state.theme.accent.alpha(0.16);
+    let expected = h.rt.state.theme.accent.alpha(theme::alpha::DROP_TARGET);
     let element = h
         .elements()
         .into_iter()

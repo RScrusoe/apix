@@ -5,7 +5,7 @@ use rune::{El, col, el, row, text};
 
 use crate::effects;
 use crate::state::Action;
-use crate::theme::{Theme, tabs};
+use crate::theme::{Theme, alpha, tabs};
 
 /// One tab in a row: what it says, what it counts and where pressing it goes.
 pub struct TabSpec {
@@ -74,7 +74,7 @@ fn tab(t: &Theme, spec: TabSpec) -> El {
         .child(el().h(tabs::UNDERLINE).w_full().fill(if active {
             t.accent
         } else {
-            t.bg.alpha(0.0)
+            t.bg.alpha(alpha::TRANSPARENT)
         }))
         .on_press_tx(move |s, tx| effects::dispatch(s, action.clone(), tx))
 }

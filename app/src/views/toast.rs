@@ -6,6 +6,7 @@ use rune::{Color, El, Key, LiveRegion, Tx, col, el, row, text};
 use super::headers::{MAX_CELL_CHARS, capped};
 use crate::effects;
 use crate::state::{Action, State, ToastTone};
+use crate::theme::alpha;
 
 /// The notice as shown: a pathological message (an import error quoting a whole file) is
 /// capped so it cannot stall shaping; the full message stays in `State::notice`.
@@ -39,7 +40,10 @@ pub fn view(s: &State) -> El {
         .py(t.spacing.small)
         .radius(t.radii.medium)
         .fill(t.surface_raised)
-        .border(t.metrics.hairline_border_width, tone.alpha(0.5))
+        .border(
+            t.metrics.hairline_border_width,
+            tone.alpha(alpha::TOAST_BORDER),
+        )
         .on_hover_change(|s: &mut State, hovered: bool, tx: &mut Tx| {
             effects::dispatch(s, Action::ToastHover(hovered), tx)
         })
@@ -74,8 +78,8 @@ pub fn view(s: &State) -> El {
                 .py(t.spacing.x_small)
                 .center()
                 .radius(t.radii.small)
-                .fill(tone.alpha(0.16))
-                .hover(tone.alpha(0.28))
+                .fill(tone.alpha(alpha::TONE_TINT))
+                .hover(tone.alpha(alpha::TONE_TINT_HOVER))
                 .focusable(true)
                 .focus_ring(2.0, 0.0, t.focus_ring)
                 .child(text(label).font(t.fonts.small_medium).color(tone))

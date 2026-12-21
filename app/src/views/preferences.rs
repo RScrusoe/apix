@@ -8,7 +8,7 @@ use crate::prefs::{
     MIN_MAX_RESPONSE_MB, MIN_TIMEOUT_S,
 };
 use crate::state::{Action, State};
-use crate::theme::Theme;
+use crate::theme::{Theme, alpha};
 use crate::theme_config::ThemeEntry;
 
 use super::{dismiss, hairline, overlay};
@@ -74,7 +74,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                         .center()
                         .radius(t.radii.medium)
                         .fill(t.accent)
-                        .hover(t.accent.alpha(0.85))
+                        .hover(t.accent.alpha(alpha::ACCENT_HOVER))
                         .focusable(true)
                         .focus_ring(2.0, 1.0, t.focus_ring)
                         .default_button()
@@ -116,7 +116,11 @@ fn switch(s: &State, key: &str, on: bool, word: &str, action: Action) -> El {
         .items_center()
         .fill(if on { t.accent } else { t.bg })
         .border(1.0, if on { t.accent } else { t.border })
-        .hover(if on { t.accent.alpha(0.85) } else { t.hover })
+        .hover(if on {
+            t.accent.alpha(alpha::ACCENT_HOVER)
+        } else {
+            t.hover
+        })
         .focusable(true)
         .focus_ring(2.0, 0.0, t.focus_ring)
         .child(el().w(16.0).h(16.0).radius(t.radii.pill).fill(if on {
@@ -535,7 +539,7 @@ fn ai_setting(s: &State) -> El {
         .hover(if disabled {
             t.hover
         } else {
-            t.accent.alpha(0.85)
+            t.accent.alpha(alpha::ACCENT_HOVER)
         })
         .focusable(true)
         .focus_ring(2.0, 0.0, t.focus_ring)
@@ -658,7 +662,11 @@ fn theme_row(s: &State, entry: &ThemeEntry) -> El {
         .px(t.spacing.small)
         .radius(t.radii.medium)
         .border(1.0, if active { t.accent } else { t.border })
-        .fill(if active { t.selection } else { t.bg.alpha(0.0) })
+        .fill(if active {
+            t.selection
+        } else {
+            t.bg.alpha(alpha::TRANSPARENT)
+        })
         .hover(t.hover)
         .focusable(true)
         .focus_ring(2.0, 0.0, t.focus_ring)

@@ -7,7 +7,7 @@ use crate::commands::{self, CommandId};
 use crate::effects;
 use crate::fmt;
 use crate::state::{Action, State};
-use crate::theme::{layout, url_bar};
+use crate::theme::{alpha, layout, url_bar};
 
 use super::{Clearance, keycaps};
 
@@ -43,8 +43,8 @@ fn method_pill(s: &State) -> El {
         .px(t.spacing.small)
         .center()
         .radius(t.radii.medium)
-        .fill(color.alpha(0.14))
-        .hover(color.alpha(0.22))
+        .fill(color.alpha(alpha::METHOD_TAG))
+        .hover(color.alpha(alpha::METHOD_TAG_HOVER))
         .focusable(true)
         .focus_ring(
             t.metrics.focus_ring_width,
@@ -154,6 +154,18 @@ fn send_button(s: &State, compact: bool) -> El {
         }
     };
     let fill = if sending { t.error } else { t.accent };
+    // A disabled Send keeps the accent (dimmed) so it still reads as the primary action;
+    // hovering it does not brighten it back toward an enabled look.
+    let resting = if enabled {
+        fill
+    } else {
+        fill.alpha(alpha::DISABLED)
+    };
+    let hovered = if enabled {
+        fill.alpha(alpha::ACCENT_HOVER)
+    } else {
+        resting
+    };
     row()
         .key("send")
         .role("button")
@@ -171,8 +183,8 @@ fn send_button(s: &State, compact: bool) -> El {
         .px(t.spacing.medium)
         .center()
         .radius(t.radii.medium)
-        .fill(if enabled { fill } else { t.surface_raised })
-        .hover(fill.alpha(0.85))
+        .fill(resting)
+        .hover(hovered)
         .focusable(true)
         .focus_ring(
             t.metrics.focus_ring_width,

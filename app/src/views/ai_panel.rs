@@ -11,7 +11,7 @@ use crate::effects;
 use crate::markdown::{self, Block, Inline, Style};
 use crate::redact;
 use crate::state::{Action, State};
-use crate::theme::{Theme, ai};
+use crate::theme::{Theme, ai, alpha};
 
 use super::icons;
 
@@ -509,7 +509,7 @@ fn send_button(s: &State) -> El {
         .hover(if thinking {
             t.hover
         } else {
-            t.accent.alpha(0.85)
+            t.accent.alpha(alpha::ACCENT_HOVER)
         })
         .focusable(true)
         .focus_ring(2.0, 1.0, t.focus_ring)

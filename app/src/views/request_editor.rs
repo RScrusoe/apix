@@ -10,7 +10,7 @@ use crate::effects;
 use crate::request_editor::{AuthKind, BodyMode, Field, Tab};
 use crate::state::{Action, FindSource, State};
 use crate::text_nav;
-use crate::theme::{Theme, request_editor as size};
+use crate::theme::{Theme, alpha, request_editor as size};
 
 use super::{body_viewer, hairline, icons, tab_row};
 
@@ -1471,7 +1471,7 @@ fn request_match_spans(s: &State) -> Vec<Span> {
                 end: range.end as u32,
                 color: Some(if selected { t.on_accent } else { t.text }),
                 bg: Some(if selected {
-                    t.accent.alpha(0.58)
+                    t.accent.alpha(alpha::MATCH)
                 } else {
                     t.selection
                 }),
@@ -1546,7 +1546,11 @@ fn part_kind(t: &Theme, index: usize, file: bool) -> El {
                 t.metrics.hairline_border_width,
                 if active { t.accent } else { t.border },
             )
-            .fill(if active { t.selection } else { t.bg.alpha(0.0) })
+            .fill(if active {
+                t.selection
+            } else {
+                t.bg.alpha(alpha::TRANSPARENT)
+            })
             .hover(t.hover)
             .focusable(true)
             .focus_ring(
@@ -1739,7 +1743,7 @@ mod tests {
             .collect();
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].bg, Some(s.theme.selection));
-        assert_eq!(matches[1].bg, Some(s.theme.accent.alpha(0.58)));
+        assert_eq!(matches[1].bg, Some(s.theme.accent.alpha(alpha::MATCH)));
         assert_eq!((matches[1].start, matches[1].end), (6, 9));
 
         s.find.source = FindSource::Response;

@@ -5,7 +5,7 @@ use rune::{El, Key, KeyEvent, Tx, col, row, text, text_input};
 use crate::commands;
 use crate::effects;
 use crate::state::{Action, PaletteEntry, PaletteItem, PaletteScope, State};
-use crate::theme::palette;
+use crate::theme::{alpha, palette};
 
 use super::{dismiss, keycaps, overlay};
 
@@ -159,7 +159,7 @@ fn row_view(s: &State, index: usize, entry: &PaletteEntry, selected: bool) -> El
         .fill(if selected {
             t.hover
         } else {
-            t.surface_raised.alpha(0.0)
+            t.surface_raised.alpha(alpha::TRANSPARENT)
         })
         .hover(t.hover)
         .child(

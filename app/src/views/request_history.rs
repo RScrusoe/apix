@@ -7,6 +7,7 @@ use crate::effects;
 use crate::fmt;
 use crate::request_history::{cursor, matches};
 use crate::state::{Action, State};
+use crate::theme::alpha;
 
 use super::{dismiss, hairline, overlay};
 
@@ -89,7 +90,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                 .fill(if selected {
                     t.selection
                 } else {
-                    t.bg.alpha(0.0)
+                    t.bg.alpha(alpha::TRANSPARENT)
                 })
                 .hover(t.hover)
                 .child(
@@ -229,8 +230,8 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                         .px(t.spacing.large)
                         .center()
                         .radius(t.radii.medium)
-                        .fill(t.error.alpha(0.14))
-                        .hover(t.error.alpha(0.22))
+                        .fill(t.error.alpha(alpha::DANGER))
+                        .hover(t.error.alpha(alpha::DANGER_HOVER))
                         .focusable(true)
                         .focus_ring(2.0, 1.0, t.focus_ring)
                         .child(text("Clear").font(t.fonts.ui_medium).color(t.error))
@@ -247,7 +248,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                         .center()
                         .radius(t.radii.medium)
                         .fill(t.accent)
-                        .hover(t.accent.alpha(0.85))
+                        .hover(t.accent.alpha(alpha::ACCENT_HOVER))
                         .focusable(true)
                         .focus_ring(2.0, 1.0, t.focus_ring)
                         .child(text("Done").font(t.fonts.ui_medium).color(t.on_accent))

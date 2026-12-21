@@ -8,7 +8,7 @@ use crate::commands::{self, CommandId};
 use crate::effects;
 use crate::fmt;
 use crate::state::{Action, Outcome, State, Tab, response_cookie_count, response_header_count};
-use crate::theme::{response as response_theme, timing as timing_theme};
+use crate::theme::{alpha, response as response_theme, timing as timing_theme};
 use crate::transport::Reply;
 
 use super::{
@@ -151,7 +151,7 @@ fn success(s: &State, reply: &Reply) -> El {
         .h(timing_theme::PILL_HEIGHT)
         .center()
         .radius(t.radii.pill)
-        .fill(color.alpha(0.16))
+        .fill(color.alpha(alpha::TONE_TINT))
         .child(
             text(response.status.to_string())
                 .font(t.fonts.pill)
@@ -290,8 +290,11 @@ fn truncated_badge(s: &State) -> El {
         .px(t.spacing.x_small)
         .center()
         .radius(t.radii.small)
-        .fill(t.warn.alpha(0.16))
-        .border(t.metrics.hairline_border_width, t.warn.alpha(0.4))
+        .fill(t.warn.alpha(alpha::TONE_TINT))
+        .border(
+            t.metrics.hairline_border_width,
+            t.warn.alpha(alpha::WARN_BORDER),
+        )
         .cursor(Cursor::Pointer)
         .focusable(true)
         .focus_ring(
