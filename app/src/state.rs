@@ -207,8 +207,12 @@ pub struct PaletteEntry {
 
 pub struct ResponseFind {
     pub open: bool,
+    /// Which body this search reads: chosen by what has focus when ⌘F opens.
+    pub source: FindSource,
     pub query: TextEdit,
     pub hits: Arc<Vec<(usize, Range<usize>)>>,
+    /// The request body hits as absolute ranges, for highlighting and selecting in the editor.
+    pub request_hits: Arc<Vec<Range<usize>>>,
     pub selected: usize,
     pub results_query: Option<String>,
     pub generation: u64,
@@ -216,8 +220,26 @@ pub struct ResponseFind {
     pub pending: Option<PendingFind>,
 }
 
+/// The body a find searches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FindSource {
+    #[default]
+    Response,
+    Request,
+}
+
+impl FindSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Response => "response",
+            Self::Request => "request body",
+        }
+    }
+}
+
 pub struct PendingFind {
     pub query: String,
+    pub source: FindSource,
     /// When to run it; `None` once sent, while its results are on the way.
     pub due: Option<f64>,
 }
@@ -317,13 +339,27 @@ impl Default for ResponseFind {
     fn default() -> Self {
         Self {
             open: false,
+            source: FindSource::Response,
             query: TextEdit::new(""),
             hits: Arc::new(Vec::new()),
+            request_hits: Arc::new(Vec::new()),
             selected: 0,
             results_query: None,
             generation: 0,
             pending: None,
         }
+    }
+}
+
+impl ResponseFind {
+    /// Drops the hits and any queued query; an in-flight search's result is then stale.
+    pub fn invalidate_hits(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.hits = Arc::new(Vec::new());
+        self.request_hits = Arc::new(Vec::new());
+        self.results_query = None;
+        self.selected = 0;
+        self.pending = None;
     }
 }
 
@@ -428,6 +464,8 @@ pub struct State {
     pub folds: crate::fold::FoldState,
     /// The pointer is over the inline timing bar, so its breakdown is open.
     pub timing_hover: bool,
+    /// Which pane the user last worked in; ⌘F follows it when no text field holds focus.
+    pub body_focus: FindSource,
     /// The pointer is over the "Truncated" badge, so its explanation is open.
     pub truncated_hover: bool,
     /// Selection, sort and keyboard cursor of the response Headers table.
@@ -528,6 +566,7 @@ impl State {
             closed_tabs: Vec::new(),
             folds: crate::fold::FoldState::default(),
             timing_hover: false,
+            body_focus: FindSource::Response,
             response_headers_table: rune_kit::TableState::new().key("headers"),
             response_cookies_table: rune_kit::TableState::new().key("cookies"),
             response_table_menu: None,
@@ -582,9 +621,12 @@ pub enum Action {
     FindPrevious,
     FindClose,
     FindResultsReady {
+        source: FindSource,
         query: String,
         generation: u64,
         hits: Vec<(usize, Range<usize>)>,
+        /// The exact request text that was searched, so results from before an edit are dropped.
+        text: Option<String>,
     },
     Completed {
         id: u64,
@@ -595,6 +637,11 @@ pub enum Action {
     ToggleFold(usize),
     FoldAll,
     UnfoldAll,
+    /// The request body's folded view: show it or go back to editing.
+    ToggleBodyFold,
+    ToggleRequestFold(usize),
+    RequestFoldAll,
+    RequestFoldUnfoldAll,
     TogglePreviousResponse,
     SelectRequestTab(RequestTab),
     OpenTabNew,
@@ -810,6 +857,12 @@ pub enum Effect {
         query: String,
         generation: u64,
         lines: Arc<Document>,
+    },
+    /// Search the request body off the UI thread; it is plain text, not a prepared document.
+    FindRequest {
+        query: String,
+        generation: u64,
+        text: String,
     },
     ScrollToResponseLine(usize),
     AiSend {
@@ -1205,27 +1258,52 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
     }
     match action {
         Action::Run(id) => run_command(s, id),
-        Action::FindNext => step_response_find(s, false),
-        Action::FindPrevious => step_response_find(s, true),
+        Action::FindNext => step_find(s, false),
+        Action::FindPrevious => step_find(s, true),
         Action::FindClose => {
             s.find.open = false;
             s.find.query.focused = false;
             Vec::new()
         }
         Action::FindResultsReady {
+            source,
             query,
             generation,
             hits,
+            text,
         } => {
-            if s.find.open && s.find.generation == generation && s.find.query.text == query {
+            let text_matches = match (&text, source) {
+                (Some(searched), FindSource::Request) => *searched == s.draft.body.raw.text,
+                (None, FindSource::Response) => true,
+                _ => false,
+            };
+            if s.find.open
+                && s.find.generation == generation
+                && s.find.query.text == query
+                && s.find.source == source
+                && text_matches
+            {
                 s.find.pending = None;
                 s.find.results_query = Some(query);
                 s.find.hits = Arc::new(hits);
-                s.find.selected = 0;
-                if let Some((line, _)) = s.find.hits.first() {
-                    vec![Effect::ScrollToResponseLine(*line)]
+                s.find.request_hits = if source == FindSource::Request {
+                    Arc::new(crate::find_text::absolute_ranges(
+                        text.as_deref().unwrap_or_default(),
+                        &s.find.hits,
+                    ))
                 } else {
-                    Vec::new()
+                    Arc::new(Vec::new())
+                };
+                s.find.selected = 0;
+                match source {
+                    FindSource::Response => match s.find.hits.first() {
+                        Some((line, _)) => vec![Effect::ScrollToResponseLine(*line)],
+                        None => Vec::new(),
+                    },
+                    FindSource::Request => {
+                        select_request_hit(s);
+                        Vec::new()
+                    }
                 }
             } else {
                 Vec::new()
@@ -1236,6 +1314,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::SelectTab(tab) => {
             s.tab = tab;
             s.response_table_menu = None;
+            s.body_focus = FindSource::Response;
             Vec::new()
         }
         Action::ToggleFold(line) => {
@@ -1254,6 +1333,41 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         }
         Action::UnfoldAll => {
             s.folds.unfold_all();
+            Vec::new()
+        }
+        Action::ToggleBodyFold => {
+            let body = &mut s.draft.body;
+            if body.fold.open {
+                body.fold.open = false;
+            } else if body.mode == BodyMode::Raw
+                && crate::body_fold::is_json(&body.content_type.text)
+                && !body.raw.text.trim().is_empty()
+                && body.raw.text.len() <= crate::theme::request_editor::MAX_BODY_FORMAT_BYTES
+            {
+                body.fold.open = true;
+                body.raw.focused = false;
+                s.body_focus = FindSource::Request;
+            } else {
+                s.notice = Some(
+                    "Folding needs a JSON body under the size cap; the body stays editable".into(),
+                );
+            }
+            Vec::new()
+        }
+        Action::ToggleRequestFold(line) => {
+            if let Some(document) = request_fold_document(s) {
+                s.draft.body.fold.toggle(&document, line);
+            }
+            Vec::new()
+        }
+        Action::RequestFoldAll => {
+            if let Some(document) = request_fold_document(s) {
+                s.draft.body.fold.fold_all(&document);
+            }
+            Vec::new()
+        }
+        Action::RequestFoldUnfoldAll => {
+            s.draft.body.fold.unfold_all();
             Vec::new()
         }
         Action::TogglePreviousResponse => {
@@ -2581,11 +2695,9 @@ fn step_history(s: &mut State, older: bool) {
 }
 
 fn invalidate_response_find(s: &mut State) {
-    s.find.generation = s.find.generation.wrapping_add(1);
-    s.find.hits = Arc::new(Vec::new());
-    s.find.results_query = None;
-    s.find.selected = 0;
-    s.find.pending = None;
+    if s.find.source == FindSource::Response {
+        s.find.invalidate_hits();
+    }
 }
 
 fn run_from_palette(s: &mut State, id: CommandId) -> Vec<Effect> {
@@ -2597,29 +2709,58 @@ fn run_from_palette(s: &mut State, id: CommandId) -> Vec<Effect> {
     }
 }
 
-fn step_response_find(s: &mut State, previous: bool) -> Vec<Effect> {
+/// Which body ⌘F searches: the request while its editor (or folded view) has focus, else the
+/// response.
+fn find_source(s: &State) -> FindSource {
+    let editing = s.draft.body.raw.focused
+        || s.draft.body.graphql_query.focused
+        || s.draft.body.graphql_variables.focused;
+    let folded = s.draft.body.fold.open
+        && s.request_tab == RequestTab::Body
+        && s.body_focus == FindSource::Request;
+    if editing || folded {
+        FindSource::Request
+    } else {
+        FindSource::Response
+    }
+}
+
+/// Searches or steps the body find. The source was chosen when ⌘F opened; a query with no
+/// results yet is sent to the worker (the response) or scanned off the UI thread (the request).
+fn step_find(s: &mut State, previous: bool) -> Vec<Effect> {
     let query = s.find.query.text.clone();
     if query.is_empty() || !s.find.open {
         return Vec::new();
     }
     if s.find.results_query.as_deref() != Some(query.as_str()) {
-        let Some(lines) = s.reply().map(|reply| reply.lines.clone()) else {
-            return Vec::new();
-        };
         s.find.generation = s.find.generation.wrapping_add(1);
         s.find.results_query = None;
         s.find.hits = Arc::new(Vec::new());
+        s.find.request_hits = Arc::new(Vec::new());
         s.find.selected = 0;
         // Marks the query as sent so the debounce waits for its results instead of re-sending.
         s.find.pending = Some(PendingFind {
             query: query.clone(),
+            source: s.find.source,
             due: None,
         });
-        return vec![Effect::FindResponse {
-            query,
-            generation: s.find.generation,
-            lines,
-        }];
+        let generation = s.find.generation;
+        return match s.find.source {
+            FindSource::Response => s
+                .reply()
+                .map(|reply| Effect::FindResponse {
+                    query,
+                    generation,
+                    lines: reply.lines.clone(),
+                })
+                .into_iter()
+                .collect(),
+            FindSource::Request => vec![Effect::FindRequest {
+                query,
+                generation,
+                text: s.draft.body.raw.text.clone(),
+            }],
+        };
     }
     if s.find.hits.is_empty() {
         return Vec::new();
@@ -2630,7 +2771,28 @@ fn step_response_find(s: &mut State, previous: bool) -> Vec<Effect> {
     } else {
         (s.find.selected + 1) % count
     };
-    vec![Effect::ScrollToResponseLine(s.find.hits[s.find.selected].0)]
+    match s.find.source {
+        FindSource::Response => vec![Effect::ScrollToResponseLine(s.find.hits[s.find.selected].0)],
+        FindSource::Request => {
+            select_request_hit(s);
+            Vec::new()
+        }
+    }
+}
+
+/// Selects the current request-body hit in the editable body, so Enter lands on a match.
+fn select_request_hit(s: &mut State) {
+    if let Some(range) = s.find.request_hits.get(s.find.selected).cloned() {
+        s.draft.body.raw.set_selection(range.start, range.end);
+    }
+}
+
+/// The folded document of the current body, if it can be folded right now.
+fn request_fold_document(s: &State) -> Option<Arc<Document>> {
+    s.draft
+        .body
+        .fold
+        .document(&s.draft.body.content_type.text, &s.draft.body.raw.text)
 }
 
 /// Switches tabs, saying why when a send holds the current one.
@@ -2733,9 +2895,10 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
                 Vec::new()
             } else {
                 s.find.open = true;
+                s.find.source = find_source(s);
                 s.find.query.focused = true;
-                s.find.results_query = None;
-                step_response_find(s, false)
+                s.find.invalidate_hits();
+                step_find(s, false)
             }
         }
         CommandId::Palette | CommandId::PaletteRequests => {
@@ -3075,19 +3238,23 @@ fn find_tick(s: &mut State, now: f64) -> Vec<Effect> {
         return Vec::new();
     }
     match &s.find.pending {
-        Some(pending) if pending.query == query => match pending.due {
-            Some(due) if now >= due => {
-                s.find.pending = Some(PendingFind {
-                    query: query.clone(),
-                    due: None,
-                });
-                step_response_find(s, false)
+        Some(pending) if pending.query == query && pending.source == s.find.source => {
+            match pending.due {
+                Some(due) if now >= due => {
+                    s.find.pending = Some(PendingFind {
+                        query: query.clone(),
+                        source: s.find.source,
+                        due: None,
+                    });
+                    step_find(s, false)
+                }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
-        },
+        }
         _ => {
             s.find.pending = Some(PendingFind {
                 query,
+                source: s.find.source,
                 due: Some(now + FIND_DEBOUNCE.as_secs_f64()),
             });
             vec![Effect::WakeAfter(FIND_DEBOUNCE)]
@@ -3512,9 +3679,11 @@ mod tests {
         let effects = apply(
             &mut s,
             Action::FindResultsReady {
+                source: FindSource::Response,
                 query: query.clone(),
                 generation: *generation,
                 hits,
+                text: None,
             },
         );
         assert!(matches!(
@@ -3550,9 +3719,11 @@ mod tests {
         let effects = apply(
             &mut s,
             Action::FindResultsReady {
+                source: FindSource::Response,
                 query: "first".into(),
                 generation: 0,
                 hits: vec![(0, 0..5)],
+                text: None,
             },
         );
         assert!(effects.is_empty());
@@ -3875,9 +4046,11 @@ mod tests {
         apply(
             &mut s,
             Action::FindResultsReady {
+                source: FindSource::Response,
                 query: "alphab".into(),
                 generation,
                 hits: Vec::new(),
+                text: None,
             },
         );
         assert!(

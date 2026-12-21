@@ -20,7 +20,7 @@ use crate::effects::{self, Deliver, Job, Runner};
 use crate::fake_transport::FakeTransport;
 use crate::paths::Paths;
 use crate::scenes;
-use crate::state::{Outcome, State};
+use crate::state::{FindSource, Outcome, State};
 use crate::test_server::TestServer;
 use crate::theme;
 use crate::transport::{HttpTransport, Transport};
@@ -1372,6 +1372,133 @@ fn a_long_body_scrolls_inside_the_editor_instead_of_overflowing_the_pane() {
 }
 
 #[test]
+fn folding_the_request_body_hides_lines_and_editing_opens_it_again() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.state.draft.body.content_type = TextEdit::new("application/json");
+    let body = "{\n  \"name\": \"Ada\",\n  \"tags\": [\n    \"math\",\n    \"code\"\n  ]\n}";
+    h.rt.state.draft.body.raw = TextEdit::new(body);
+    h.rt.invalidate();
+    h.settle();
+
+    h.click("body-fold-toggle");
+    assert!(h.rt.state.draft.body.fold.open);
+    assert!(
+        h.has("body-fold-hint"),
+        "the folded view says it is read-only"
+    );
+    assert!(!h.has("body-raw-field"), "the editable field gives way");
+
+    h.click("request-fold-2");
+    assert!(
+        !h.any_text_contains("\"math\""),
+        "the array's lines are hidden"
+    );
+    h.click("body-unfold-all");
+    assert!(h.any_text_contains("\"math\""), "unfold all reopens them");
+    h.click("body-fold-all");
+    assert!(
+        !h.any_text_contains("\"math\""),
+        "fold all closes the outermost block"
+    );
+
+    h.chord('f');
+    assert_eq!(
+        h.rt.state.find.source,
+        FindSource::Request,
+        "⌘F in the folded view searches the request body"
+    );
+    h.press(Key::Escape, Mods::default());
+
+    h.click("body-fold-toggle");
+    assert!(!h.rt.state.draft.body.fold.open);
+    assert!(h.has("body-raw-field"));
+    assert_eq!(h.rt.state.draft.body.raw.text, body, "the text survived");
+
+    h.click("body-raw-field");
+    h.type_text(" ");
+    h.click("body-fold-toggle");
+    assert!(
+        h.any_text_contains("\"math\""),
+        "an edit reopens every block"
+    );
+}
+
+#[test]
+fn cmd_f_searches_the_focused_body_and_switches_back_to_the_response() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.state.draft.body.raw = TextEdit::new("{\n  \"first\": \"Ada\",\n  \"second\": \"Ada\"\n}");
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.rt.invalidate();
+    h.settle();
+
+    h.click("body-raw-field");
+    assert!(h.rt.state.draft.body.raw.focused);
+    h.chord('f');
+    assert_eq!(
+        h.rt.state.find.source,
+        FindSource::Request,
+        "⌘F follows the body editor"
+    );
+    h.type_text("Ada");
+    h.press(Key::Enter, Mods::default());
+    wait_for(&mut h, |h| {
+        h.rt.state.find.results_query.as_deref() == Some("Ada")
+    });
+    assert_eq!(h.rt.state.find.hits.len(), 2);
+    assert_eq!(h.text_of("response-find-count"), "1/2");
+
+    h.press(Key::Enter, Mods::default());
+    let selected = h.rt.state.find.selected;
+    let range = h.rt.state.find.request_hits[selected].clone();
+    assert_eq!(
+        (
+            h.rt.state.draft.body.raw.anchor,
+            h.rt.state.draft.body.raw.focus
+        ),
+        (range.start, range.end),
+        "Enter selects the match in the body"
+    );
+
+    h.press(
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    let back = h.rt.state.find.selected;
+    let range = h.rt.state.find.request_hits[back].clone();
+    assert_eq!(
+        (
+            h.rt.state.draft.body.raw.anchor,
+            h.rt.state.draft.body.raw.focus
+        ),
+        (range.start, range.end),
+        "Shift-Enter steps back and selects that match"
+    );
+    assert_ne!(back, selected, "it moved");
+
+    h.press(Key::Escape, Mods::default());
+    h.click("body");
+    h.chord('f');
+    assert_eq!(
+        h.rt.state.find.source,
+        FindSource::Response,
+        "with the response focused, ⌘F is the response's"
+    );
+    h.press(Key::Enter, Mods::default());
+    wait_for(&mut h, |h| {
+        h.rt.state.find.results_query.as_deref() == Some("Ada")
+            && h.rt.state.find.source == FindSource::Response
+    });
+    assert_eq!(h.rt.state.find.hits.len(), 2);
+}
+
+#[test]
 fn request_editor_auto_height_hugs_content() {
     let mut h = Harness::with_ok_reply();
     h.rt.state.draft.headers.clear();
@@ -1407,6 +1534,65 @@ fn response_keeps_min_height_in_short_windows() {
     assert!(
         height >= theme::response::MIN_HEIGHT,
         "response is {height} tall"
+    );
+}
+
+#[test]
+fn the_divider_drags_the_request_pane_past_the_old_fixed_cap() {
+    let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+    let mut h = Harness::with_size(
+        State::default(),
+        Arc::new(fake.clone()),
+        fake,
+        (1280.0, 1200.0),
+    );
+    h.run_frames(90);
+    let (x, y) = h.rt.find("request-response-resize-grip").unwrap();
+    h.rt.pointer_move(x, y);
+    h.rt.pointer_down(x, y);
+    h.rt.pointer_move(x, y + 2000.0);
+    h.rt.pointer_up(x, y + 2000.0);
+    h.settle();
+    h.run_frames(90);
+    let pane = rect_of(&mut h, "request-editor")[3];
+    let response = rect_of(&mut h, "response")[3];
+    assert!(
+        pane > 520.0,
+        "the pane no longer stops at the fixed cap: {pane}"
+    );
+    assert!(
+        response >= theme::response::MIN_HEIGHT - 0.5,
+        "the response keeps its minimum: {response}"
+    );
+}
+
+#[test]
+fn the_request_pane_stays_in_bounds_at_the_minimum_window() {
+    let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+    let mut h = Harness::with_size(
+        State::default(),
+        Arc::new(fake.clone()),
+        fake,
+        (900.0, 560.0),
+    );
+    h.rt.state.request_editor_height = Some(theme::request_editor::MAX_HEIGHT);
+    h.rt.invalidate();
+    h.settle();
+    let pane = rect_of(&mut h, "request-editor")[3];
+    let response = rect_of(&mut h, "response")[3];
+    let available = 560.0
+        - theme::request_editor::TAB_STRIP_HEIGHT
+        - theme::layout::TITLEBAR
+        - theme::request_editor::HAIRLINE_HEIGHT
+        - theme::request_editor::RESIZE_GRIP_HEIGHT
+        - theme::response::MIN_HEIGHT;
+    assert!(
+        pane > 0.0 && pane <= available + 0.5,
+        "the pane stays inside its window: {pane} <= {available}"
+    );
+    assert!(
+        response >= theme::response::MIN_HEIGHT - 0.5,
+        "the response keeps its minimum: {response}"
     );
 }
 
@@ -1778,6 +1964,11 @@ fn sidebar_drag_scene_snapshot() {
 #[test]
 fn body_folded_scene_snapshot() {
     assert_snapshot("body-folded", scenes::body_folded);
+}
+
+#[test]
+fn request_body_folded_scene_snapshot() {
+    assert_snapshot("request-body-folded", scenes::request_body_folded);
 }
 
 #[test]

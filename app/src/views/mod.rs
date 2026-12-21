@@ -113,6 +113,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let base = app;
 
     let mut layers = Vec::new();
+    if s.find.open {
+        layers.push(find::view(s));
+    }
     if s.palette.is_some() {
         layers.extend(palette::view(s, panel_height));
     }

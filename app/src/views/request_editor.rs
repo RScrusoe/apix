@@ -8,11 +8,11 @@ use crate::code_edit;
 use crate::commands;
 use crate::effects;
 use crate::request_editor::{AuthKind, BodyMode, Field, Tab};
-use crate::state::{Action, State};
+use crate::state::{Action, FindSource, State};
 use crate::text_nav;
 use crate::theme::{Theme, request_editor as size};
 
-use super::{hairline, icons, tab_row};
+use super::{body_viewer, hairline, icons, tab_row};
 
 pub fn view(s: &State, pane_height: f32, pane_width: f32) -> El {
     let t = &s.theme;
@@ -33,7 +33,8 @@ pub fn view(s: &State, pane_height: f32, pane_width: f32) -> El {
 }
 
 /// The pane's height this frame: content-sized, never past the user's dragged maximum or 40% of
-/// the window, and never squeezing the response below its minimum.
+/// the window, and never squeezing the response below its minimum. A dragged height may use the
+/// whole available height: the fixed `MAX_HEIGHT` only bounds what is stored.
 pub fn height(s: &State, window_height: f32, pane_width: f32) -> f32 {
     let available = (window_height
         - size::TAB_STRIP_HEIGHT
@@ -47,7 +48,7 @@ pub fn height(s: &State, window_height: f32, pane_width: f32) -> f32 {
         // A dragged height is the user's own choice: honour it even when the content is
         // shorter, so pulling the divider down actually enlarges the pane. The editor scrolls
         // inside when the content outgrows it.
-        Some(dragged) => dragged.clamp(size::MIN_HEIGHT, size::MAX_HEIGHT),
+        Some(dragged) => dragged.clamp(size::MIN_HEIGHT, available.max(size::MIN_HEIGHT)),
         // Content-sized height never takes more than this share of the window.
         None => content.clamp(
             size::AUTO_MIN_HEIGHT,
@@ -416,6 +417,31 @@ fn edited(
         s.touch();
         accessor(s)
     }
+}
+
+/// The raw body edit: drops the folded view's document when the text really changed (Rune also
+/// reports focus changes here), so folds never point at moved lines and request find results
+/// are never shown against a different body.
+fn edited_body(s: &mut State) -> &mut TextEdit {
+    s.touch();
+    match s.draft.body.fold.refresh(&s.draft.body.raw.text) {
+        // The text changed: the folded document is gone and stale find hits must go too.
+        Some(true) => {
+            if s.find.source == FindSource::Request {
+                s.find.invalidate_hits();
+            }
+        }
+        // The cached text is unchanged: this is a focus sync, not an edit.
+        Some(false) => {}
+        // Nothing cached to compare with; a real edit still invalidates the find results, but
+        // handing focus to the find field must not.
+        None => {
+            if s.find.source == FindSource::Request && !s.find.query.focused {
+                s.find.invalidate_hits();
+            }
+        }
+    }
+    &mut s.draft.body.raw
 }
 
 fn field_input(
@@ -907,6 +933,8 @@ fn secret_input(
 
 fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
     let t = &s.theme;
+    let json = crate::body_fold::is_json(&s.draft.body.content_type.text);
+    let folded = s.draft.body.mode == BodyMode::Raw && s.draft.body.fold.open && json;
     let mut toolbar = row()
         .key("body-toolbar")
         .w_full()
@@ -923,18 +951,51 @@ fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
             .shrink(),
         );
     if s.draft.body.mode == BodyMode::Raw {
-        toolbar = toolbar.child(
-            select_button(
-                t,
-                "body-content-type-select",
-                &s.draft.body.content_type.text,
-                Action::ContentTypeMenu(!s.content_type_menu),
+        toolbar = toolbar
+            .child(
+                select_button(
+                    t,
+                    "body-content-type-select",
+                    &s.draft.body.content_type.text,
+                    Action::ContentTypeMenu(!s.content_type_menu),
+                )
+                .w(size::CONTENT_TYPE_SELECT_WIDTH)
+                .shrink(),
             )
-            .w(size::CONTENT_TYPE_SELECT_WIDTH)
-            .shrink(),
-        );
+            .child(el().grow(1.0));
+        if json {
+            toolbar = toolbar.child(fold_toggle(s));
+        }
     }
     let mut rows = vec![toolbar];
+
+    if folded {
+        rows.push(fold_controls(s));
+        if let Some(document) = s
+            .draft
+            .body
+            .fold
+            .document(&s.draft.body.content_type.text, &s.draft.body.raw.text)
+        {
+            rows.push(
+                row()
+                    .key("request-body-folded")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(body_viewer::request_view(s, &document)),
+            );
+        }
+        return col()
+            .key("request-body")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .px(t.spacing.large)
+            .py(t.spacing.small)
+            .gap(t.spacing.x_small)
+            .children(rows);
+    }
 
     match s.draft.body.mode {
         BodyMode::None => rows.push(
@@ -990,7 +1051,7 @@ fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
                                     .caret(t.text, t.selection)
                                     .spans(request_body_spans(s))
                                     .placeholder("Request body", t.text_faint)
-                                    .on_edit(edited(|s: &mut State| &mut s.draft.body.raw))
+                                    .on_edit(edited_body)
                                     .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                                         code_edit::handle(&mut s.draft.body.raw, ev)
                                             || text_nav::handle(&mut s.draft.body.raw, ev)
@@ -1184,6 +1245,104 @@ struct GraphqlField {
     key: &'static str,
 }
 
+/// The one-click switch between editing the body and reading it folded. Reversible, and the
+/// folded view itself says it is read-only and offers Edit, so editing is never lost.
+fn fold_toggle(s: &State) -> El {
+    let t = &s.theme;
+    let open = s.draft.body.fold.open;
+    row()
+        .key("body-fold-toggle")
+        .role("button")
+        .label(if open { "Edit body" } else { "Fold body" })
+        .help(if open {
+            "Back to the editable body"
+        } else {
+            "Read the body with collapsible blocks"
+        })
+        .size(size::ICON_BUTTON, size::ICON_BUTTON)
+        .center()
+        .radius(t.radii.small)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
+        .child(
+            icon(
+                if open {
+                    &glyphs::CURSOR_TEXT
+                } else {
+                    &glyphs::TRIANGLE_DOWN
+                },
+                size::TAB_ACTION_ICON,
+            )
+            .color(t.text_muted),
+        )
+        .on_press_tx(|s, tx| effects::dispatch(s, Action::ToggleBodyFold, tx))
+}
+
+/// The folded view's own row: what it is, and the same fold controls the response has.
+fn fold_controls(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("body-fold-controls")
+        .w_full()
+        .gap(t.spacing.small)
+        .center_y()
+        .child(
+            text("Folded view · read-only")
+                .key("body-fold-hint")
+                .font(t.fonts.small)
+                .color(t.text_muted),
+        )
+        .child(
+            text("Folds reset when the body changes")
+                .font(t.fonts.small)
+                .color(t.text_faint),
+        )
+        .child(el().grow(1.0))
+        .child(fold_button(
+            t,
+            "body-fold-all",
+            "Fold all",
+            Action::RequestFoldAll,
+        ))
+        .child(fold_button(
+            t,
+            "body-unfold-all",
+            "Unfold all",
+            Action::RequestFoldUnfoldAll,
+        ))
+        .child(fold_button(
+            t,
+            "body-fold-edit",
+            "Edit",
+            Action::ToggleBodyFold,
+        ))
+}
+
+fn fold_button(t: &Theme, key: &'static str, label: &'static str, action: Action) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(size::ICON_BUTTON)
+        .px(t.spacing.small)
+        .center_y()
+        .radius(t.radii.small)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
+        .child(text(label).font(t.fonts.small).color(t.text_muted))
+        .on_press_tx(move |s, tx| effects::dispatch(s, action.clone(), tx))
+}
+
 fn graphql_editor(
     s: &State,
     field: GraphqlField,
@@ -1287,7 +1446,40 @@ fn select_button(t: &Theme, key: impl Into<String>, value: &str, action: Action)
 }
 
 fn request_body_spans(s: &State) -> Vec<Span> {
-    request_text_spans(s, &s.draft.body.raw.text, &s.draft.body.content_type.text)
+    let mut spans = request_text_spans(s, &s.draft.body.raw.text, &s.draft.body.content_type.text);
+    spans.extend(request_match_spans(s));
+    spans
+}
+
+/// The find hits painted over the syntax spans, the selected one in the accent.
+fn request_match_spans(s: &State) -> Vec<Span> {
+    let showing = s.find.open
+        && s.find.source == FindSource::Request
+        && s.find.results_query.as_deref() == Some(s.find.query.text.as_str());
+    if !showing {
+        return Vec::new();
+    }
+    let t = &s.theme;
+    s.find
+        .request_hits
+        .iter()
+        .enumerate()
+        .map(|(index, range)| {
+            let selected = index == s.find.selected;
+            Span {
+                start: range.start as u32,
+                end: range.end as u32,
+                color: Some(if selected { t.on_accent } else { t.text }),
+                bg: Some(if selected {
+                    t.accent.alpha(0.58)
+                } else {
+                    t.selection
+                }),
+                bg_pad: t.metrics.hairline_border_width,
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 fn request_text_spans(s: &State, source: &str, content_type: &str) -> Vec<Span> {
@@ -1486,6 +1678,27 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_pane_uses_the_window_not_the_stored_ceiling() {
+        let mut s = raw_state("one\ntwo", "application/json");
+        s.request_editor_height = Some(crate::theme::request_editor::MAX_HEIGHT);
+        let available = 1200.0
+            - crate::theme::request_editor::TAB_STRIP_HEIGHT
+            - crate::theme::layout::TITLEBAR
+            - crate::theme::request_editor::HAIRLINE_HEIGHT
+            - crate::theme::request_editor::RESIZE_GRIP_HEIGHT
+            - crate::theme::response::MIN_HEIGHT;
+        let tall = height(&s, 1200.0, 1200.0);
+        assert!(tall > 520.0, "the old fixed cap no longer limits: {tall}");
+        assert!((tall - available).abs() < 0.5, "{tall} vs {available}");
+
+        let short = height(&s, 560.0, 1200.0);
+        assert!(
+            short >= crate::theme::request_editor::MIN_HEIGHT,
+            "the pane keeps its minimum: {short}"
+        );
+    }
+
+    #[test]
     fn the_body_height_scans_the_body_once_per_frame() {
         let s = raw_state("one\ntwo\nthree", "application/json");
         ROW_SCANS.with(|scans| scans.set(0));
@@ -1508,6 +1721,32 @@ mod tests {
         let pane_height = height(&s, 900.0, 1200.0);
         let _ = view(&s, pane_height, 1200.0);
         assert_eq!(ROW_SCANS.with(Cell::get), 2);
+    }
+
+    #[test]
+    fn request_find_matches_paint_over_the_body_spans() {
+        let mut s = raw_state("Ada x Ada", "application/json");
+        s.find.open = true;
+        s.find.source = FindSource::Request;
+        s.find.query = TextEdit::new("Ada");
+        s.find.results_query = Some("Ada".into());
+        s.find.request_hits = std::sync::Arc::new(vec![0..3, 6..9]);
+        s.find.selected = 1;
+
+        let matches: Vec<Span> = request_body_spans(&s)
+            .into_iter()
+            .filter(|span| span.bg.is_some())
+            .collect();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].bg, Some(s.theme.selection));
+        assert_eq!(matches[1].bg, Some(s.theme.accent.alpha(0.58)));
+        assert_eq!((matches[1].start, matches[1].end), (6, 9));
+
+        s.find.source = FindSource::Response;
+        assert!(
+            request_body_spans(&s).iter().all(|span| span.bg.is_none()),
+            "response hits never paint on the request"
+        );
     }
 
     #[test]

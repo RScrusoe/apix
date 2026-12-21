@@ -59,7 +59,9 @@ pub mod sidebar {
 
 pub mod request_editor {
     pub const MIN_HEIGHT: f32 = 160.0;
-    pub const MAX_HEIGHT: f32 = 520.0;
+    /// Ceiling for a stored height. The live pane is capped by the window instead (the
+    /// divider can drag it nearly full-window), so this only keeps saved values sane.
+    pub const MAX_HEIGHT: f32 = 4_000.0;
     /// Content-sized height never takes more than this share of the window.
     pub const AUTO_MAX_FRACTION: f32 = 0.40;
     /// Content-sized floor: the tab bar plus one input row, so an empty tab hugs its "+ Add" row.

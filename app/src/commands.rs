@@ -302,9 +302,9 @@ pub const REGISTRY: &[Command] = &[
     Command {
         id: CommandId::Find,
         group: CommandGroup::Response,
-        title: "Find in response",
+        title: "Find",
         keys: "mod+f",
-        enabled: has_response,
+        enabled: always,
         works_in_overlay: false,
         sidebar_only: false,
     },

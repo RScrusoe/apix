@@ -1,4 +1,4 @@
-//! Keyboard-first search controls for the active response body, floating over it.
+//! Keyboard-first search controls for the body in focus, floating over it.
 
 use rune::{Align, El, Key, KeyEvent, Side, Tx, icon, row, text, text_input};
 
@@ -11,6 +11,7 @@ use super::icons;
 
 pub fn view(s: &State) -> El {
     let t = &s.theme;
+    let target = s.find.source.label();
     let label = if s.find.results_query.as_deref() == Some(s.find.query.text.as_str()) {
         if s.find.hits.is_empty() {
             "No matches".to_string()
@@ -36,7 +37,7 @@ pub fn view(s: &State) -> El {
                 .color(t.text)
                 .caret(t.text, t.selection)
                 .key("response-find-input")
-                .label("Find in response")
+                .label(format!("Find in {target}"))
                 .single_line()
                 .h(size::INPUT_HEIGHT)
                 .px(t.spacing.small)
@@ -44,7 +45,7 @@ pub fn view(s: &State) -> El {
                 .fill(t.surface)
                 .border(t.metrics.hairline_border_width, t.border)
                 .grow(1.0)
-                .placeholder("Find in response", t.text_faint)
+                .placeholder(format!("Find in {target}"), t.text_faint)
                 .on_edit(|s: &mut State| &mut s.find.query)
                 .on_input_key(
                     |s: &mut State, event: &KeyEvent, tx: &mut Tx| match event.key {
@@ -98,7 +99,15 @@ pub fn view(s: &State) -> El {
     row()
         .w(size::BAR_WIDTH + t.spacing.small)
         .pr(t.spacing.small)
-        .anchored("tabs", Side::Bottom, Align::End, t.spacing.x_small)
+        .anchored(
+            match s.find.source {
+                crate::state::FindSource::Request => "request-tabs",
+                crate::state::FindSource::Response => "tabs",
+            },
+            Side::Bottom,
+            Align::End,
+            t.spacing.x_small,
+        )
         .child(bar)
 }
 

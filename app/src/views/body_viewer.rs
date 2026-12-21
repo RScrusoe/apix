@@ -8,10 +8,62 @@ use rune::{Cursor, El, Span, TextHighlight, col, row, text};
 
 use crate::effects;
 use crate::fold;
-use crate::state::{Action, State};
+use crate::state::{Action, FindSource, State};
 use crate::theme::Theme;
 
 pub const ROW_HEIGHT: f32 = 18.0;
+
+/// Which body a viewer draws: the response or the folded request body. It picks the fold
+/// state, the find results and the element keys, so the two viewers never collide.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Viewer {
+    Response,
+    Request,
+}
+
+impl Viewer {
+    fn source(self) -> FindSource {
+        match self {
+            Self::Response => FindSource::Response,
+            Self::Request => FindSource::Request,
+        }
+    }
+
+    fn row_key(self, index: usize) -> String {
+        match self {
+            Self::Response => format!("l{index}"),
+            Self::Request => format!("request-l{index}"),
+        }
+    }
+
+    fn fold_key(self, line: usize) -> String {
+        match self {
+            Self::Response => format!("fold-{line}"),
+            Self::Request => format!("request-fold-{line}"),
+        }
+    }
+
+    fn scroll_key(self) -> &'static str {
+        match self {
+            Self::Response => "body",
+            Self::Request => "request-body-view",
+        }
+    }
+
+    fn rows_key(self) -> &'static str {
+        match self {
+            Self::Response => "body-rows",
+            Self::Request => "request-body-rows",
+        }
+    }
+
+    fn fold_action(self, line: usize) -> Action {
+        match self {
+            Self::Response => Action::ToggleFold(line),
+            Self::Request => Action::ToggleRequestFold(line),
+        }
+    }
+}
 const MAX_ROW_WIDTH: f32 = 60_000.0;
 /// Longest line shaped in a row. Text is shaped in full before any clipping, so one
 /// pathological line (a base64 blob, a minified body served as text/plain) would stall the
@@ -29,12 +81,12 @@ fn gutter_width(t: &Theme, mono_size: f32, count: usize) -> f32 {
 }
 
 /// The chevron that closes or reopens a block; an empty lane for lines that open nothing.
-fn fold_marker(t: &Theme, line: usize, foldable: bool, closed: bool) -> El {
+fn fold_marker(t: &Theme, viewer: Viewer, line: usize, foldable: bool, closed: bool) -> El {
     let lane = row().w(FOLD_LANE).shrink().center().a11y_hidden();
     if !foldable {
         return lane;
     }
-    lane.key(format!("fold-{line}"))
+    lane.key(viewer.fold_key(line))
         .role("button")
         .label(if closed {
             "Expand block"
@@ -49,7 +101,7 @@ fn fold_marker(t: &Theme, line: usize, foldable: bool, closed: bool) -> El {
                 .font(t.fonts.small)
                 .color(t.text_faint),
         )
-        .on_press_tx(move |s, tx| effects::dispatch(s, Action::ToggleFold(line), tx))
+        .on_press_tx(move |s, tx| effects::dispatch(s, viewer.fold_action(line), tx))
 }
 
 /// The row's text and, when it was cut, the byte length of the prefix it shows.
@@ -90,6 +142,15 @@ fn line_spans(theme: &Theme, document: &Document, index: usize, cap: Option<usiz
 }
 
 pub fn view(s: &State, document: &Arc<Document>) -> El {
+    view_with(s, document, Viewer::Response)
+}
+
+/// The folded request body, drawn read-only with the response's folding and find machinery.
+pub fn request_view(s: &State, document: &Arc<Document>) -> El {
+    view_with(s, document, Viewer::Request)
+}
+
+fn view_with(s: &State, document: &Arc<Document>, viewer: Viewer) -> El {
     let count = document.line_count();
     let t = &s.theme;
     let mono = s.mono_font();
@@ -99,28 +160,33 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
     let content_width = (gutter + longest + t.spacing.x_large).min(MAX_ROW_WIDTH);
     let shared = document.clone();
     let theme = s.theme;
-    let matches =
-        if s.find.open && s.find.results_query.as_deref() == Some(s.find.query.text.as_str()) {
-            s.find.hits.clone()
-        } else {
-            Arc::new(Vec::new())
-        };
+    let matches = if s.find.open
+        && s.find.source == viewer.source()
+        && s.find.results_query.as_deref() == Some(s.find.query.text.as_str())
+    {
+        s.find.hits.clone()
+    } else {
+        Arc::new(Vec::new())
+    };
     let selected = s.find.selected as u64;
     let find_generation = s.find.generation;
-    let collapsed = s.folds.collapsed_for(document).clone();
+    let collapsed = match viewer {
+        Viewer::Response => s.folds.collapsed_for(document).clone(),
+        Viewer::Request => s.draft.body.fold.collapsed(document),
+    };
     let visible = count - fold::hidden(&collapsed);
     let fold_version = collapsed
         .keys()
         .fold(0u64, |hash, line| hash.wrapping_mul(31) ^ *line as u64);
 
     let rows = col()
-        .key("body-rows")
+        .key(viewer.rows_key())
         .w_full()
         .selection_group(true)
         .virtual_rows(
             visible,
             ROW_HEIGHT,
-            |_: &State, i: usize| Cow::Owned(format!("l{i}")),
+            move |_: &State, i: usize| Cow::Owned(viewer.row_key(i)),
             move |_: &State, i: usize| {
                 let line = fold::source_line(i, &collapsed);
                 let closed = collapsed.get(&line).copied();
@@ -134,7 +200,13 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
                     .w(gutter)
                     .shrink()
                     .pr(theme.spacing.medium)
-                    .child(fold_marker(&theme, line, foldable, closed.is_some()))
+                    .child(fold_marker(
+                        &theme,
+                        viewer,
+                        line,
+                        foldable,
+                        closed.is_some(),
+                    ))
                     .child(
                         row().grow(1.0).justify_end().child(
                             text((line + 1).to_string())
@@ -185,8 +257,10 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
         )
         .growth(rune::GrowthSpec::default())
         .virtual_rows_version(
-            s.next_request_id.wrapping_mul(2)
-                ^ u64::from(wrap)
+            match viewer {
+                Viewer::Response => s.next_request_id.wrapping_mul(2),
+                Viewer::Request => s.revision.rotate_left(7),
+            } ^ u64::from(wrap)
                 ^ selected.rotate_left(11)
                 ^ find_generation.rotate_left(23)
                 ^ fold_version.rotate_left(29),
@@ -200,7 +274,7 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
         col().scroll_xy()
     };
     scroller
-        .key("body")
+        .key(viewer.scroll_key())
         .grow(1.0)
         .min_h(0.0)
         .w_full()

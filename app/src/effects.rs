@@ -53,6 +53,11 @@ pub fn run(s: &mut State, effects: Vec<Effect>, tx: &mut Tx) {
                 generation,
                 lines,
             } => find_response(s, query, generation, lines),
+            Effect::FindRequest {
+                query,
+                generation,
+                text,
+            } => find_request(s, query, generation, text),
             Effect::ScrollToResponseLine(line) => tx.scroll_center(format!("l{line}")),
             Effect::AiSend { text } => send_ai(s, text),
             Effect::AiCancel => cancel_ai(s),
@@ -218,9 +223,36 @@ fn find_response(s: &mut State, query: String, generation: u64, lines: Arc<apix_
             dispatch(
                 s,
                 Action::FindResultsReady {
+                    source: crate::state::FindSource::Response,
                     query,
                     generation,
                     hits,
+                    text: None,
+                },
+                tx,
+            );
+        }));
+    });
+}
+
+/// The request body is searched as exact text, so its line numbers match the editable field.
+fn find_request(s: &mut State, query: String, generation: u64, text: String) {
+    let Some(runner) = s.runner.clone() else {
+        return;
+    };
+    let deliver = runner.deliver;
+    std::thread::spawn(move || {
+        let document = apix_format::Document::from_text_exact(apix_format::Kind::Text, &text);
+        let hits = document.find(&query, true);
+        deliver(Box::new(move |s, tx| {
+            dispatch(
+                s,
+                Action::FindResultsReady {
+                    source: crate::state::FindSource::Request,
+                    query,
+                    generation,
+                    hits,
+                    text: Some(text),
                 },
                 tx,
             );

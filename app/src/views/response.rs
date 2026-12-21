@@ -12,7 +12,7 @@ use crate::theme::{response as response_theme, timing as timing_theme};
 use crate::transport::Reply;
 
 use super::{
-    body_viewer, empty, error, find, hairline, headers, history, icons, keycaps, tab_row, timing,
+    body_viewer, empty, error, hairline, headers, history, icons, keycaps, tab_row, timing,
 };
 
 pub fn view(s: &State) -> El {
@@ -189,7 +189,7 @@ fn success(s: &State, reply: &Reply) -> El {
         Tab::Headers => headers::view(s),
         Tab::Cookies => headers::cookies(s),
     };
-    let mut content = col()
+    col()
         .key("success")
         .grow(1.0)
         .min_h(0.0)
@@ -198,11 +198,7 @@ fn success(s: &State, reply: &Reply) -> El {
         .child(hairline(t))
         .child(tabs(s, &response.headers))
         .child(hairline(t))
-        .child(body);
-    if s.find.open {
-        content = content.child(find::view(s));
-    }
-    content
+        .child(body)
 }
 
 fn tabs(s: &State, headers: &[(String, String)]) -> El {

@@ -1,9 +1,11 @@
 mod ai;
+mod body_fold;
 mod cli;
 mod code_edit;
 mod commands;
 mod effects;
 mod environment;
+mod find_text;
 mod fmt;
 mod fold;
 mod history;
@@ -82,6 +84,7 @@ fn main() {
             ("request-headers", scenes::request_headers),
             ("request-auth", scenes::request_auth),
             ("request-body", scenes::request_body),
+            ("request-body-folded", scenes::request_body_folded),
             ("graphql-body", scenes::graphql_body),
             ("request-params", scenes::request_params),
             ("request-tabs", scenes::request_tabs),

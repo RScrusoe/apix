@@ -234,6 +234,23 @@ pub fn request_body(s: &mut State) {
     });
 }
 
+/// The request body read folded: its toolbar toggle on, one nested block closed.
+pub fn request_body_folded(s: &mut State) {
+    request_body(s);
+    s.draft.body.raw = TextEdit::new(
+        "{\n  \"name\": \"Ada\",\n  \"tags\": [\n    \"math\",\n    \"code\"\n  ]\n}",
+    );
+    s.draft.body.fold.open = true;
+    if let Some(document) = s
+        .draft
+        .body
+        .fold
+        .document(&s.draft.body.content_type.text, &s.draft.body.raw.text)
+    {
+        s.draft.body.fold.toggle(&document, 2);
+    }
+}
+
 pub fn graphql_body(s: &mut State) {
     empty(s);
     s.url = TextEdit::new("https://api.example.com/graphql");

@@ -262,6 +262,8 @@ pub struct BodyDraft {
     pub parts: Vec<PartField>,
     pub binary_path: TextEdit,
     pub binary_type: TextEdit,
+    /// Read-only folded view of the raw body: the toggle and its cached folds.
+    pub fold: crate::body_fold::BodyFold,
 }
 
 impl Default for BodyDraft {
@@ -278,6 +280,7 @@ impl Default for BodyDraft {
             parts: Vec::new(),
             binary_path: TextEdit::new(""),
             binary_type: TextEdit::new("application/octet-stream"),
+            fold: crate::body_fold::BodyFold::default(),
         }
     }
 }
@@ -624,6 +627,7 @@ impl Draft {
             *text = TextEdit::new(&formatted);
             self.body.raw_original = None;
             self.body.raw_formatted = None;
+            self.body.fold.invalidate();
         }
     }
 }

@@ -8,7 +8,7 @@ use apix_format::Document;
 
 static EMPTY: BTreeMap<usize, usize> = BTreeMap::new();
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct FoldState {
     /// The document the stored blocks belong to: its address and line count, so a new
     /// response never inherits the closed blocks of the previous one.
