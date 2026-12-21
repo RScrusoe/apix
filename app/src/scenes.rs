@@ -391,11 +391,7 @@ fn sample_history(s: &mut State) {
         (300, "{\"v\": 2}"),
         (20, SAMPLE_BODY),
     ] {
-        let entry = Entry {
-            at: SCENE_NOW - age,
-            reply: reply_with_body(body),
-            truncated: false,
-        };
+        let entry = Entry::new(SCENE_NOW - age, reply_with_body(body), false);
         s.history.push(entry, 5);
     }
     s.outcome = Some(Outcome::Done(Box::new(sample_reply())));

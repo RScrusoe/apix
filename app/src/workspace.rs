@@ -327,4 +327,24 @@ mod tests {
         };
         assert_eq!(top.container_rel(), "");
     }
+
+    /// Reads 500 request files, the shape a real workspace grows into. Run with
+    /// `cargo test -p apix --release -- --ignored workspace_load`.
+    #[test]
+    #[ignore]
+    fn workspace_load_of_five_hundred_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path()).unwrap();
+        let scratch = dir.path().join("Scratch");
+        let folder = create_folder(&scratch, Path::new(""), "bulk").unwrap();
+        for at in 0..500 {
+            let request = named(&format!("Request {at}"), Method::Get);
+            create_request(&scratch, &folder, &request).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let tree = load(dir.path()).unwrap();
+        let elapsed = started.elapsed();
+        println!("workspace::load of 500 requests took {elapsed:?}");
+        assert_eq!(tree.children(Some("Scratch/bulk")).count(), 500);
+    }
 }

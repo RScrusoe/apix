@@ -136,25 +136,22 @@ pub fn menu(s: &State, max_height: f32) -> Vec<El> {
 /// One history row: status, duration, size and how long ago, as the popup's leading/label/
 /// description/trailing.
 fn menu_item(t: &crate::theme::Theme, at: usize, entry: &Entry, now: u64) -> PopupItem {
-    let status = entry.reply.response.status;
-    let size = fmt::size_summary(&entry.reply.response.size);
-    PopupItem::new(
-        at.to_string(),
-        fmt::duration(entry.reply.response.timing.total),
-    )
-    .leading(
-        text(status.to_string())
-            .font(t.fonts.pill)
-            .color(t.status_color(status)),
-    )
-    .description(if entry.truncated {
-        format!("{size} · truncated")
-    } else {
-        size
-    })
-    .trailing(
-        text(fmt::ago(now, entry.at))
-            .font(t.fonts.small)
-            .color(t.text_faint),
-    )
+    let status = entry.status();
+    let size = fmt::size_summary(&entry.size());
+    PopupItem::new(at.to_string(), fmt::duration(entry.total()))
+        .leading(
+            text(status.to_string())
+                .font(t.fonts.pill)
+                .color(t.status_color(status)),
+        )
+        .description(if entry.truncated {
+            format!("{size} · truncated")
+        } else {
+            size
+        })
+        .trailing(
+            text(fmt::ago(now, entry.at))
+                .font(t.fonts.small)
+                .color(t.text_faint),
+        )
 }

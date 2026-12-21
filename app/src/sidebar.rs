@@ -13,7 +13,7 @@ use crate::environment::EnvironmentSet;
 use crate::history;
 use crate::prefs::DEFAULT_SIDEBAR_WIDTH;
 use crate::request_editor;
-use crate::state::{Effect, Outcome, State, Toast};
+use crate::state::{Effect, State, Toast};
 use crate::workspace::{self, Kind, Node, node_id};
 
 pub const AUTOSAVE_DELAY: Duration = Duration::from_millis(600);
@@ -27,6 +27,10 @@ pub struct Sidebar {
     /// once, and the first requested selection wins so the row a burst opened stays selected.
     pending_reload: Option<Option<String>>,
     pub loaded: bool,
+    /// A workspace read is running on a worker; the frame hook must not start another.
+    pub loading: bool,
+    /// Identifies the newest workspace read; a worker result with an older value is dropped.
+    pub load_generation: u64,
     /// Set once a frame has been drawn; the tree loads on the next one.
     pub armed: bool,
     /// Id of the row being renamed in place.
@@ -58,6 +62,8 @@ impl Sidebar {
             tree: workspace::new_tree(),
             pending_reload: None,
             loaded: false,
+            loading: false,
+            load_generation: 0,
             armed: false,
             rename: None,
             rename_edit: TextEdit::new(""),
@@ -137,15 +143,68 @@ pub struct PendingSave {
     due: f64,
 }
 
-pub fn load_workspace(s: &mut State) {
-    let Some(paths) = &s.paths else { return };
-    crate::trash::purge(paths, (s.clock)());
-    match workspace::load(paths.workspace()) {
-        Ok(tree) => {
-            s.sidebar.tree = tree;
-            if let Some(first) = s.sidebar.tree.visible_id(0).map(str::to_string) {
-                s.sidebar.tree.select(&first);
+/// Reads the workspace on a worker; the tree arrives through the delivery hook. Without a
+/// runner (unit tests, scenes) the read happens here, exactly as before.
+pub fn load_workspace(s: &mut State) -> Vec<Effect> {
+    let Some(paths) = s.paths.clone() else {
+        return Vec::new();
+    };
+    s.sidebar.load_generation += 1;
+    let generation = s.sidebar.load_generation;
+    if s.runner.is_some() {
+        s.sidebar.loading = true;
+        return vec![Effect::LoadWorkspace {
+            generation,
+            paths,
+            now: (s.clock)(),
+        }];
+    }
+    let result = read_workspace(&paths, (s.clock)());
+    apply_workspace_result(s, generation, result);
+    Vec::new()
+}
+
+/// The worker half of [`load_workspace`]: purge the trash, then read every collection.
+pub fn read_workspace(paths: &crate::paths::Paths, now: u64) -> Result<TreeModel<Node>, String> {
+    crate::trash::purge(paths, now);
+    workspace::load(paths.workspace()).map_err(|error| error.to_string())
+}
+
+/// Lands a read only if it is still the newest one; an edit or reload since then wins.
+pub fn apply_workspace_result(
+    s: &mut State,
+    generation: u64,
+    result: Result<TreeModel<Node>, String>,
+) {
+    if generation != s.sidebar.load_generation {
+        return;
+    }
+    s.sidebar.loading = false;
+    match result {
+        Ok(mut tree) => {
+            for (id, open) in all_ids(&s.sidebar.tree)
+                .into_iter()
+                .map(|id| {
+                    let open = s.sidebar.tree.is_expanded(&id);
+                    (id, open)
+                })
+                .collect::<Vec<_>>()
+            {
+                if tree.contains(&id) {
+                    tree.set_expanded(&id, open);
+                }
             }
+            let cursor = s.sidebar.tree.cursor().map(str::to_string);
+            match cursor {
+                Some(id) if tree.contains(&id) => tree.select(&id),
+                _ => {
+                    if let Some(first) = tree.visible_id(0).map(str::to_string) {
+                        tree.select(&first);
+                    }
+                }
+            }
+            s.sidebar.tree = tree;
+            s.touch();
         }
         Err(error) => s.notice = Some(format!("Could not open the workspace: {error}").into()),
     }
@@ -202,16 +261,18 @@ fn open_request(s: &mut State, node: &Node, request: &Request) -> Vec<Effect> {
     }
     s.method = request.method.clone();
     s.url = TextEdit::new(&request.url);
-    s.draft = request_editor::Draft::from_request(request);
-    let env_path = s
+    // The body is shown as stored until the worker delivers its pretty-printed version.
+    s.draft = request_editor::Draft::from_request_unformatted(request);
+    let environment_path = s
         .paths
         .as_ref()
         .map(|paths| paths.environments_file(&node.collection));
-    s.environments = env_path
+    let history_path = s
+        .paths
         .as_ref()
-        .and_then(|path| EnvironmentSet::load(path).ok())
-        .unwrap_or_default();
-    s.environment_path = env_path;
+        .map(|paths| paths.history_file(&node.collection, &node.rel));
+    s.environments = EnvironmentSet::default();
+    s.environment_path = environment_path.clone();
     s.environment_rows.clear();
     s.open = Some(OpenRequest {
         collection: node.collection.clone(),
@@ -221,15 +282,71 @@ fn open_request(s: &mut State, node: &Node, request: &Request) -> Vec<Effect> {
     s.sidebar.tree.select(&node.id());
     s.autosave = None;
     s.outcome = None;
-    s.history = s
-        .paths
-        .as_ref()
-        .map(|paths| history::load(&paths.history_file(&node.collection, &node.rel)))
-        .unwrap_or_default();
-    if let Some(entry) = s.history.show_newest() {
-        s.outcome = Some(Outcome::Done(Box::new(entry.reply.clone())));
+    s.history = history::History::default();
+    s.open_generation = s.next_open_generation;
+    s.next_open_generation += 1;
+    let load = OpenLoad {
+        generation: s.open_generation,
+        request: request.clone(),
+        environment_path,
+        history_path,
+    };
+    if s.runner.is_some() {
+        effects.push(Effect::LoadRequest(load));
+    } else {
+        // No worker (plain unit tests): read it here, exactly as before.
+        let loaded = read_open(&load);
+        crate::state::deliver_request_loaded(s, loaded);
     }
     effects
+}
+
+/// What a worker needs to finish opening a request, and the generation its result belongs to.
+pub struct OpenLoad {
+    pub generation: u64,
+    pub request: Request,
+    pub environment_path: Option<std::path::PathBuf>,
+    pub history_path: Option<std::path::PathBuf>,
+}
+
+/// The finished part of an open: draft, environments and history, ready to apply.
+#[derive(Clone)]
+pub struct LoadedRequest {
+    pub generation: u64,
+    pub draft: request_editor::Draft,
+    /// The body as it was before formatting, so an edit made meanwhile is never overwritten.
+    pub baseline_body: request_editor::BodyDraft,
+    pub environments: EnvironmentSet,
+    pub environment_path: Option<std::path::PathBuf>,
+    pub history: history::History,
+}
+
+/// Reads everything opening a request needs. Runs on a worker in the app; the newest history
+/// entry is warmed there so showing it costs nothing on the UI thread.
+pub fn read_open(load: &OpenLoad) -> LoadedRequest {
+    let baseline_body = request_editor::Draft::from_request_unformatted(&load.request).body;
+    let draft = request_editor::Draft::from_request(&load.request);
+    let environments = load
+        .environment_path
+        .as_ref()
+        .and_then(|path| EnvironmentSet::load(path).ok())
+        .unwrap_or_default();
+    let mut history = load
+        .history_path
+        .as_ref()
+        .map(|path| history::load(path))
+        .unwrap_or_default();
+    if let Some(entry) = history.show_newest() {
+        entry.warm();
+    }
+    LoadedRequest {
+        generation: load.generation,
+        draft,
+        baseline_body,
+        environments,
+        environment_path: load.environment_path.clone(),
+        history,
+    }
 }
 
 pub fn new_request(s: &mut State) {
@@ -1141,6 +1258,8 @@ pub(crate) fn reload_tree(s: &mut State, select: Option<&str>) {
 
 fn reload_now(s: &mut State, select: Option<&str>) {
     let Some(paths) = &s.paths else { return };
+    // A read that started earlier is now stale: this one is newer.
+    s.sidebar.load_generation += 1;
     let previous: Vec<(String, bool)> = all_ids(&s.sidebar.tree)
         .into_iter()
         .map(|id| {
@@ -1160,9 +1279,11 @@ fn reload_now(s: &mut State, select: Option<&str>) {
                 tree.select(id);
             }
             s.sidebar.tree = tree;
+            s.sidebar.loaded = true;
         }
         Err(error) => s.notice = Some(format!("Could not reload the workspace: {error}").into()),
     }
+    s.sidebar.loading = false;
 }
 
 /// What the editor holds, as the request it would save.
@@ -1649,11 +1770,7 @@ mod tests {
         s.sidebar.tree.set_expanded("Scratch", true);
         open_node(&mut s, "Scratch/ping.toml");
         s.history.push(
-            crate::history::Entry {
-                at: 1,
-                reply: scenes::sample_reply(),
-                truncated: false,
-            },
+            crate::history::Entry::new(1, scenes::sample_reply(), false),
             5,
         );
         crate::history::save(&paths.history_file("Scratch", "ping.toml"), &s.history).unwrap();
@@ -1836,11 +1953,7 @@ mod tests {
         s.sidebar.tree.set_expanded("Scratch", true);
         open_node(&mut s, "Scratch/ping.toml");
         s.history.push(
-            crate::history::Entry {
-                at: 1,
-                reply: scenes::sample_reply(),
-                truncated: false,
-            },
+            crate::history::Entry::new(1, scenes::sample_reply(), false),
             5,
         );
         crate::history::save(&paths.history_file("Scratch", "ping.toml"), &s.history).unwrap();
@@ -1894,11 +2007,7 @@ mod tests {
         s.sidebar.tree.set_expanded("Scratch", true);
         open_node(&mut s, "Scratch/ping.toml");
         s.history.push(
-            crate::history::Entry {
-                at: 1,
-                reply: scenes::sample_reply(),
-                truncated: false,
-            },
+            crate::history::Entry::new(1, scenes::sample_reply(), false),
             5,
         );
         crate::history::save(&paths.history_file("Scratch", "ping.toml"), &s.history).unwrap();
@@ -2181,11 +2290,7 @@ mod tests {
         let mut saved = crate::history::History::default();
         for at in [10, 20] {
             saved.push(
-                crate::history::Entry {
-                    at,
-                    reply: scenes::sample_reply(),
-                    truncated: false,
-                },
+                crate::history::Entry::new(at, scenes::sample_reply(), false),
                 5,
             );
         }
@@ -2196,5 +2301,51 @@ mod tests {
         assert_eq!(s.history.len(), 2);
         assert_eq!(s.history.viewing(), Some(0));
         assert!(s.reply().is_some());
+    }
+
+    fn loaded_request(generation: u64, at: u64) -> LoadedRequest {
+        let mut history = crate::history::History::default();
+        history.push(
+            crate::history::Entry::new(at, scenes::sample_reply(), false),
+            5,
+        );
+        LoadedRequest {
+            generation,
+            draft: request_editor::Draft::default(),
+            baseline_body: request_editor::BodyDraft::default(),
+            environments: EnvironmentSet::default(),
+            environment_path: None,
+            history,
+        }
+    }
+
+    #[test]
+    fn a_stale_open_result_never_replaces_a_newer_open() {
+        let (_dir, mut s) = loaded();
+        s.sidebar.tree.set_expanded("Scratch", true);
+        open_node(&mut s, "Scratch/ping.toml");
+        let generation = s.open_generation;
+        assert!(generation > 0);
+
+        crate::state::deliver_request_loaded(&mut s, loaded_request(generation - 1, 99));
+        assert!(
+            s.history.entries().iter().all(|entry| entry.at != 99),
+            "an older read must not land on the request opened after it"
+        );
+
+        crate::state::deliver_request_loaded(&mut s, loaded_request(generation, 42));
+        assert_eq!(s.history.entries()[0].at, 42, "the matching one lands");
+    }
+
+    #[test]
+    fn a_stale_workspace_read_does_not_replace_a_newer_tree() {
+        let (_dir, mut s) = loaded();
+        assert!(s.sidebar.load_generation > 0);
+        let stale = s.sidebar.load_generation - 1;
+        apply_workspace_result(&mut s, stale, Ok(workspace::new_tree()));
+        assert!(
+            s.sidebar.tree.contains("Scratch"),
+            "a read that started before the newest one is dropped"
+        );
     }
 }

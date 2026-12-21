@@ -294,6 +294,16 @@ pub struct Draft {
 
 impl Draft {
     pub fn from_request(request: &Request) -> Self {
+        Self::build(request, true)
+    }
+
+    /// The same draft with the body left as it is: cheap enough for the UI thread while a
+    /// worker pretty-prints a big body.
+    pub fn from_request_unformatted(request: &Request) -> Self {
+        Self::build(request, false)
+    }
+
+    fn build(request: &Request, format: bool) -> Self {
         let headers = request
             .headers
             .iter()
@@ -348,7 +358,11 @@ impl Draft {
         match &request.body {
             Body::None => {}
             Body::Raw { text, content_type } => {
-                let formatted = crate::fmt::format_body(text, content_type);
+                let formatted = if format {
+                    crate::fmt::format_body(text, content_type)
+                } else {
+                    text.clone()
+                };
                 if content_type.eq_ignore_ascii_case("application/json")
                     && let Some((query, variables)) = parse_graphql_payload(&formatted)
                 {
@@ -561,6 +575,39 @@ fn parse_graphql_payload(raw: &str) -> Option<(String, String)> {
         })
         .unwrap_or_else(|| "{}".into());
     Some((query, variables))
+}
+
+impl BodyDraft {
+    /// Whether both hold the same body content, ignoring caret, selection and focus: a
+    /// worker's formatted copy may replace this one only when nothing was typed meanwhile.
+    pub fn same_content(&self, other: &Self) -> bool {
+        let fields = |a: &[Field], b: &[Field]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.enabled == b.enabled
+                        && a.name.text == b.name.text
+                        && a.value.text == b.value.text
+                })
+        };
+        let parts = |a: &[PartField], b: &[PartField]| {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.file == b.file
+                        && a.enabled == b.enabled
+                        && a.name.text == b.name.text
+                        && a.value.text == b.value.text
+                })
+        };
+        self.mode == other.mode
+            && self.raw.text == other.raw.text
+            && self.graphql_query.text == other.graphql_query.text
+            && self.graphql_variables.text == other.graphql_variables.text
+            && self.content_type.text == other.content_type.text
+            && self.binary_path.text == other.binary_path.text
+            && self.binary_type.text == other.binary_type.text
+            && fields(&self.form, &other.form)
+            && parts(&self.parts, &other.parts)
+    }
 }
 
 impl Draft {

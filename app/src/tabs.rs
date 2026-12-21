@@ -8,7 +8,7 @@ use rune::TextEdit;
 use crate::environment::EnvironmentSet;
 use crate::history::History;
 use crate::request_editor::{self, Draft, Tab as RequestTab};
-use crate::sidebar::{self, OpenRequest};
+use crate::sidebar::{self, LoadedRequest, OpenRequest};
 use crate::state::{Action, Outcome, ResponseFind, State, Tab, Toast};
 use crate::transport::Reply;
 
@@ -26,6 +26,8 @@ pub struct OpenTab {
     previous: Option<Reply>,
     find: ResponseFind,
     open: Option<OpenRequest>,
+    /// The open-request load this tab is waiting for; a delivery with another value is stale.
+    generation: u64,
     history: History,
     environments: EnvironmentSet,
     environment_path: Option<std::path::PathBuf>,
@@ -43,6 +45,7 @@ impl Default for OpenTab {
             previous: None,
             find: ResponseFind::default(),
             open: None,
+            generation: 0,
             history: History::default(),
             environments: EnvironmentSet::default(),
             environment_path: None,
@@ -341,6 +344,7 @@ fn save_active(s: &mut State) {
     tab.previous = s.previous.take();
     tab.find = std::mem::take(&mut s.find);
     tab.open = s.open.take();
+    tab.generation = s.open_generation;
     tab.history = std::mem::take(&mut s.history);
     tab.environments = std::mem::take(&mut s.environments);
     tab.environment_path = s.environment_path.take();
@@ -358,10 +362,35 @@ fn load_active(s: &mut State) {
     s.previous_open = false;
     s.find = std::mem::take(&mut tab.find);
     s.open = tab.open.take();
+    s.open_generation = tab.generation;
     s.history = std::mem::take(&mut tab.history);
     s.environments = std::mem::take(&mut tab.environments);
     s.environment_path = tab.environment_path.take();
     s.autosave = None;
+}
+
+/// Applies an open-request load to the tab that asked for it while it is parked. The tab's
+/// fields were moved out of `State` when it was parked, so the delivery lands here instead.
+pub fn deliver_parked_request_loaded(s: &mut State, loaded: LoadedRequest) -> bool {
+    let Some(tab) = s
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.generation == loaded.generation && tab.open.is_some())
+    else {
+        return false;
+    };
+    if tab.draft.body.same_content(&loaded.baseline_body) {
+        tab.draft.body = loaded.draft.body;
+    }
+    if tab.environments.active.is_none() && tab.environments.environments.is_empty() {
+        tab.environments = loaded.environments;
+        tab.environment_path = loaded.environment_path;
+    }
+    tab.history = loaded.history;
+    if let Some(entry) = tab.history.show_newest() {
+        tab.outcome = Some(Outcome::Done(Box::new(entry.reply())));
+    }
+    true
 }
 
 /// Opens a fresh tab next to the active one. The old session is parked, pending edits included.
@@ -389,6 +418,7 @@ pub fn duplicate(s: &mut State) {
         previous: None,
         find: ResponseFind::default(),
         open: None,
+        generation: 0,
         history: History::default(),
         environments: s.environments.clone(),
         environment_path: s.environment_path.clone(),

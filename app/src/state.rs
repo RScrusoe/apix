@@ -19,7 +19,7 @@ use crate::paths::Paths;
 use crate::prefs::{self, Preferences};
 use crate::redact;
 use crate::request_editor::{self, AuthKind, BodyMode, Draft, Tab as RequestTab};
-use crate::sidebar::{self, OpenRequest, PendingSave, Sidebar};
+use crate::sidebar::{self, LoadedRequest, OpenRequest, PendingSave, Sidebar};
 use crate::tabs::{self, OpenTab};
 use crate::theme::Theme;
 use crate::transport::{Cancel, Reply};
@@ -371,6 +371,10 @@ pub struct State {
     pub prefs: Preferences,
     pub sidebar: Sidebar,
     pub open: Option<OpenRequest>,
+    /// The open-request load the active session is waiting for; results with an older value
+    /// belong to a request that is no longer open here and are dropped.
+    pub open_generation: u64,
+    pub next_open_generation: u64,
     pub autosave: Option<PendingSave>,
     /// Bumped by every action but the per-frame tick and by every text edit, so per-frame work
     /// can skip what has not changed. A theme change is an action too, which is why caches of
@@ -485,6 +489,8 @@ impl State {
             prefs: Preferences::default(),
             sidebar: Sidebar::new(prefs::DEFAULT_SIDEBAR_WIDTH),
             open: None,
+            open_generation: 0,
+            next_open_generation: 1,
             autosave: None,
             revision: 0,
             autosave_checked: None,
@@ -652,6 +658,8 @@ pub enum Action {
     /// The window is closing: flush anything still waiting to reach disk.
     Quit,
     LoadWorkspace,
+    /// A worker finished opening a request: formatted draft, environments and history.
+    RequestLoaded(crate::sidebar::LoadedRequest),
     OpenNode(String),
     ClickNode(String),
     RenameCommit,
@@ -812,6 +820,25 @@ pub enum Effect {
     LoadThemes,
     DeleteTheme {
         path: std::path::PathBuf,
+    },
+    /// Serialize and write a history snapshot off the UI thread.
+    SaveHistory {
+        path: std::path::PathBuf,
+        entries: Vec<crate::history::Entry>,
+        ticket: crate::history::SaveTicket,
+    },
+    /// Read a request's environments and history and format its body off the UI thread.
+    LoadRequest(crate::sidebar::OpenLoad),
+    /// Read the whole workspace off the UI thread.
+    LoadWorkspace {
+        generation: u64,
+        paths: crate::paths::Paths,
+        now: u64,
+    },
+    /// Apply a smaller retention limit to every stored history off the UI thread.
+    TrimHistories {
+        root: std::path::PathBuf,
+        keep: usize,
     },
 }
 
@@ -1167,7 +1194,11 @@ fn import_postman(s: &mut State, result: Result<String, String>) -> Vec<Effect> 
 pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
     if !matches!(
         action,
-        Action::Tick(_) | Action::ToastHover(_) | Action::ToastFocus(_) | Action::TruncatedHover(_)
+        Action::Tick(_)
+            | Action::ToastHover(_)
+            | Action::ToastFocus(_)
+            | Action::TruncatedHover(_)
+            | Action::RequestLoaded(_)
     ) {
         s.notice = None;
         s.touch();
@@ -1540,8 +1571,9 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             sidebar::flush_autosave(s);
             Vec::new()
         }
-        Action::LoadWorkspace => {
-            sidebar::load_workspace(s);
+        Action::LoadWorkspace => sidebar::load_workspace(s),
+        Action::RequestLoaded(loaded) => {
+            deliver_request_loaded(s, loaded);
             Vec::new()
         }
         Action::OpenNode(id) => sidebar::open_node(s, &id),
@@ -1621,10 +1653,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             save_sidebar_width(s);
             Vec::new()
         }
-        Action::SetKept(n) => {
-            set_kept(s, n);
-            Vec::new()
-        }
+        Action::SetKept(n) => set_kept(s, n),
         Action::SetMaxResponseMb(mb) => {
             s.prefs.max_response_mb = mb.clamp(prefs::MIN_MAX_RESPONSE_MB, prefs::MAX_RESPONSE_MB);
             save_prefs(s);
@@ -2083,6 +2112,33 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
     }
 }
 
+/// Applies a finished open to the active session, or to the parked tab that asked for it.
+/// The body is only replaced while it still holds what the open put there.
+pub(crate) fn deliver_request_loaded(s: &mut State, loaded: LoadedRequest) -> bool {
+    if s.open_generation != loaded.generation || s.open.is_none() {
+        return crate::tabs::deliver_parked_request_loaded(s, loaded);
+    }
+    if s.draft.body.same_content(&loaded.baseline_body) {
+        s.draft.body = loaded.draft.body;
+    }
+    // An environment picked or edited while the file was read is newer than the read.
+    if s.environments.active.is_none() && s.environments.environments.is_empty() {
+        s.environments = loaded.environments;
+        s.environment_path = loaded.environment_path;
+        s.environment_rows.clear();
+        sync_environment_rows(s);
+    }
+    // A response that landed while the history was read is newer than everything on disk:
+    // keep it on screen and let the next open pick the stored entries up again.
+    if s.history.is_empty() {
+        s.history = loaded.history;
+        if let Some(entry) = s.history.show_newest() {
+            s.outcome = Some(Outcome::Done(Box::new(entry.reply())));
+        }
+    }
+    true
+}
+
 /// Freezes the toast countdown while the pointer is over it or keyboard focus is inside
 /// it, and resumes it with the time that was left. Nothing is scheduled while it is
 /// paused, so a hovered or focused toast costs no wakes.
@@ -2466,27 +2522,47 @@ fn persist_environments(s: &mut State) {
 }
 
 /// Applies a new limit, trimming what is kept in memory and on disk.
-fn set_kept(s: &mut State, n: u32) {
+fn set_kept(s: &mut State, n: u32) -> Vec<Effect> {
     let n = n.min(prefs::MAX_KEPT);
     s.prefs.responses_kept = n;
     s.history.trim(n as usize);
-    persist_history(s);
+    let mut effects: Vec<Effect> = persist_history(s).into_iter().collect();
     if let Some(paths) = s.paths.clone() {
-        history::trim_all(&paths.history_root(), n as usize);
+        let root = paths.history_root();
+        if s.runner.is_some() {
+            effects.push(Effect::TrimHistories {
+                root,
+                keep: n as usize,
+            });
+        } else {
+            history::trim_all(&root, n as usize);
+        }
     }
     save_prefs(s);
+    effects
 }
 
-fn persist_history(s: &State) {
+fn persist_history(s: &State) -> Option<Effect> {
     let (Some(paths), Some(open)) = (&s.paths, &s.open) else {
-        return;
+        return None;
     };
-    let _ = history::save(&paths.history_file(&open.collection, &open.rel), &s.history);
+    let path = paths.history_file(&open.collection, &open.rel);
+    if s.runner.is_none() {
+        // No worker (plain unit tests): write it here, exactly as before.
+        let _ = history::save(&path, &s.history);
+        return None;
+    }
+    let (entries, ticket) = history::stage(&path, &s.history);
+    Some(Effect::SaveHistory {
+        path,
+        entries,
+        ticket,
+    })
 }
 
 pub fn show_history(s: &mut State, at: usize) {
     if let Some(entry) = s.history.select(at) {
-        let reply = entry.reply.clone();
+        let reply = entry.reply();
         invalidate_response_find(s);
         s.previous = None;
         s.previous_open = false;
@@ -2496,7 +2572,7 @@ pub fn show_history(s: &mut State, at: usize) {
 
 fn step_history(s: &mut State, older: bool) {
     if let Some(entry) = s.history.step(older) {
-        let reply = entry.reply.clone();
+        let reply = entry.reply();
         invalidate_response_find(s);
         s.previous = None;
         s.previous_open = false;
@@ -2932,9 +3008,10 @@ fn complete(s: &mut State, id: u64, result: Result<Reply, SendError>) -> Vec<Eff
     }
     s.flight = Flight::Idle;
     s.cancel = None;
+    let mut effects = Vec::new();
     match result {
         Ok(reply) => {
-            remember(s, &reply);
+            effects = remember(s, &reply);
             record_request_history(s, sent, &reply);
             s.previous = None;
             s.previous_open = false;
@@ -2955,20 +3032,16 @@ fn complete(s: &mut State, id: u64, result: Result<Reply, SendError>) -> Vec<Eff
             s.outcome = Some(Outcome::Failed(error));
         }
     }
-    Vec::new()
+    effects
 }
 
-fn remember(s: &mut State, reply: &Reply) {
+fn remember(s: &mut State, reply: &Reply) -> Vec<Effect> {
     if s.open.is_none() || s.prefs.responses_kept == 0 {
-        return;
+        return Vec::new();
     }
-    let entry = Entry {
-        at: (s.clock)(),
-        reply: reply.clone(),
-        truncated: false,
-    };
+    let entry = Entry::new((s.clock)(), reply.clone(), false);
     s.history.push(entry, s.prefs.responses_kept as usize);
-    persist_history(s);
+    persist_history(s).into_iter().collect()
 }
 
 fn tick(s: &mut State, now: f64) -> Vec<Effect> {
@@ -3751,14 +3824,7 @@ mod tests {
         let other = Paths::under(dir.path()).history_file("Scratch", "other.toml");
         let mut elsewhere = History::default();
         for at in 1..=4 {
-            elsewhere.push(
-                Entry {
-                    at,
-                    reply: reply("x"),
-                    truncated: false,
-                },
-                5,
-            );
+            elsewhere.push(Entry::new(at, reply("x"), false), 5);
         }
         history::save(&other, &elsewhere).unwrap();
 

@@ -1,10 +1,15 @@
 //! The last few responses of one request: kept in memory newest first, persisted as JSON
 //! outside the collection, and loaded only when the request is opened.
+//!
+//! Entries loaded from disk keep the stored text and build their `Document` on first use, so
+//! opening a request with a full history never highlights every old response.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use apix_core::{Response, Size, Timing};
@@ -19,12 +24,101 @@ pub const MAX_STORED_BODY: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Entry {
     pub at: u64,
-    pub reply: Reply,
-    /// The stored body was cut at `MAX_STORED_BODY`.
     pub truncated: bool,
+    data: EntryData,
+    /// Built once, shared by every clone: the strip, the menu and the response area all hold
+    /// the same entry.
+    document: Arc<OnceLock<Arc<Document>>>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+enum EntryData {
+    Live(Arc<Reply>),
+    Stored(Arc<Stored>),
+}
+
+impl Entry {
+    pub fn new(at: u64, reply: Reply, truncated: bool) -> Self {
+        Self {
+            at,
+            truncated,
+            data: EntryData::Live(Arc::new(reply)),
+            document: Arc::default(),
+        }
+    }
+
+    fn from_stored(stored: Stored) -> Self {
+        Self {
+            at: stored.at,
+            truncated: stored.truncated,
+            data: EntryData::Stored(Arc::new(stored)),
+            document: Arc::default(),
+        }
+    }
+
+    /// The entry as the response area shows it. A stored entry pays for its `Document` here,
+    /// the first time it is actually looked at.
+    pub fn reply(&self) -> Reply {
+        match &self.data {
+            EntryData::Live(reply) => reply.as_ref().clone(),
+            EntryData::Stored(stored) => {
+                let lines = self.document(stored);
+                stored.to_reply(lines)
+            }
+        }
+    }
+
+    /// Builds the `Document` ahead of the first view, on whichever thread has time for it.
+    pub fn warm(&self) {
+        if let EntryData::Stored(stored) = &self.data {
+            let _ = self.document(stored);
+        }
+    }
+
+    fn document(&self, stored: &Stored) -> Arc<Document> {
+        self.document
+            .get_or_init(|| Arc::new(Document::from_text(kind_from(&stored.kind), &stored.body)))
+            .clone()
+    }
+
+    pub fn status(&self) -> u16 {
+        match &self.data {
+            EntryData::Live(reply) => reply.response.status,
+            EntryData::Stored(stored) => stored.status,
+        }
+    }
+
+    pub fn size(&self) -> Size {
+        match &self.data {
+            EntryData::Live(reply) => reply.response.size,
+            EntryData::Stored(stored) => Size {
+                headers: stored.size[0],
+                body_wire: stored.size[1],
+                body_decoded: stored.size[2],
+            },
+        }
+    }
+
+    pub fn total(&self) -> Duration {
+        match &self.data {
+            EntryData::Live(reply) => reply.response.timing.total,
+            EntryData::Stored(stored) => {
+                Duration::from_micros(stored.timing_micros[5].unwrap_or(0))
+            }
+        }
+    }
+
+    fn stored(&self) -> Cow<'_, Stored> {
+        match &self.data {
+            EntryData::Stored(stored) => Cow::Borrowed(stored.as_ref()),
+            EntryData::Live(reply) => {
+                Cow::Owned(Stored::from_reply(self.at, reply, self.truncated))
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone)]
 pub struct History {
     /// Newest first.
     entries: Vec<Entry>,
@@ -97,7 +191,7 @@ impl History {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Stored {
     at: u64,
     secure: bool,
@@ -144,22 +238,22 @@ fn cut_at_char_boundary(text: &str, limit: usize) -> &str {
 }
 
 impl Stored {
-    fn from_entry(entry: &Entry) -> Self {
-        let response = &entry.reply.response;
-        let text = entry.reply.lines.text();
+    fn from_reply(at: u64, reply: &Reply, truncated: bool) -> Self {
+        let response = &reply.response;
+        let text = reply.lines.text();
         let cut = cut_at_char_boundary(text, MAX_STORED_BODY);
         let timing = &response.timing;
         Self {
-            at: entry.at,
-            secure: entry.reply.secure,
+            at,
+            secure: reply.secure,
             status: response.status,
             reason: response.reason.clone(),
             http_version: response.http_version.clone(),
             headers: response.headers.clone(),
-            kind: kind_name(entry.reply.lines.kind()).into(),
+            kind: kind_name(reply.lines.kind()).into(),
             body: cut.to_string(),
             body_truncated: response.body_truncated,
-            truncated: entry.truncated || cut.len() < text.len(),
+            truncated: truncated || cut.len() < text.len(),
             timing_micros: [
                 timing.dns.map(micros),
                 timing.connect.map(micros),
@@ -176,52 +270,92 @@ impl Stored {
         }
     }
 
-    fn into_entry(self) -> Entry {
+    fn to_reply(&self, lines: Arc<Document>) -> Reply {
         let [dns, connect, tls, ttfb, download, total] = self.timing_micros;
         let duration = |value: Option<u64>| value.map(Duration::from_micros);
-        let response = Response {
-            status: self.status,
-            reason: self.reason,
-            http_version: self.http_version,
-            headers: self.headers,
-            body: Vec::new(),
-            body_truncated: self.body_truncated || self.truncated,
-            timing: Timing {
-                dns: duration(dns),
-                connect: duration(connect),
-                tls: duration(tls),
-                ttfb: duration(ttfb).unwrap_or_default(),
-                download: duration(download).unwrap_or_default(),
-                total: duration(total).unwrap_or_default(),
+        Reply {
+            response: Response {
+                status: self.status,
+                reason: self.reason.clone(),
+                http_version: self.http_version.clone(),
+                headers: self.headers.clone(),
+                body: Vec::new(),
+                body_truncated: self.body_truncated || self.truncated,
+                timing: Timing {
+                    dns: duration(dns),
+                    connect: duration(connect),
+                    tls: duration(tls),
+                    ttfb: duration(ttfb).unwrap_or_default(),
+                    download: duration(download).unwrap_or_default(),
+                    total: duration(total).unwrap_or_default(),
+                },
+                size: Size {
+                    headers: self.size[0],
+                    body_wire: self.size[1],
+                    body_decoded: self.size[2],
+                },
             },
-            size: Size {
-                headers: self.size[0],
-                body_wire: self.size[1],
-                body_decoded: self.size[2],
-            },
-        };
-        let lines = Document::from_text(kind_from(&self.kind), &self.body);
-        Entry {
-            at: self.at,
-            truncated: self.truncated,
-            reply: Reply {
-                response,
-                secure: self.secure,
-                lines: Arc::new(lines),
-            },
+            secure: self.secure,
+            lines,
         }
     }
 }
 
+/// Orders writes to one history file. A slow write of an old snapshot must never land on top
+/// of a newer one, whichever thread finishes first.
+pub struct SaveTicket {
+    latest: Arc<Mutex<u64>>,
+    writing: Arc<Mutex<()>>,
+    seq: u64,
+}
+
+#[derive(Clone, Default)]
+struct Gate {
+    latest: Arc<Mutex<u64>>,
+    writing: Arc<Mutex<()>>,
+}
+
+fn gate_for(path: &Path) -> Gate {
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Gate>>> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    gates.entry(path.to_path_buf()).or_default().clone()
+}
+
+/// Claims the next write of `path`: cheap, safe to call on the UI thread.
+pub fn claim(path: &Path) -> SaveTicket {
+    let gate = gate_for(path);
+    let seq = {
+        let mut latest = gate
+            .latest
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *latest += 1;
+        *latest
+    };
+    SaveTicket {
+        latest: gate.latest,
+        writing: gate.writing,
+        seq,
+    }
+}
+
+/// The UI-thread part of persisting a history: a cheap snapshot plus the right to write it.
+pub fn stage(path: &Path, history: &History) -> (Vec<Entry>, SaveTicket) {
+    (history.entries.clone(), claim(path))
+}
+
 /// A missing or damaged file is an empty history: losing old responses must never block
-/// opening a request.
+/// opening a request. Building the documents waits until an entry is shown.
 pub fn load(path: &Path) -> History {
     let entries = fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<Stored>>(&bytes).ok())
         .unwrap_or_default()
         .into_iter()
-        .map(Stored::into_entry)
+        .map(Entry::from_stored)
         .collect();
     History {
         entries,
@@ -229,15 +363,46 @@ pub fn load(path: &Path) -> History {
     }
 }
 
+/// Writes one history atomically, replacing the file only once the new content is complete.
 pub fn save(path: &Path, history: &History) -> io::Result<()> {
-    if history.is_empty() {
+    save_entries(path, &history.entries)
+}
+
+pub fn save_entries(path: &Path, entries: &[Entry]) -> io::Result<()> {
+    save_ticketed(path, entries, claim(path))
+}
+
+/// The worker half: serializes and writes only if no newer write claimed the file meanwhile.
+pub fn save_ticketed(path: &Path, entries: &[Entry], ticket: SaveTicket) -> io::Result<()> {
+    let _writing = ticket
+        .writing
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if *ticket
+        .latest
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        != ticket.seq
+    {
+        return Ok(());
+    }
+    if entries.is_empty() {
         return remove(path);
     }
+    let stored: Vec<Cow<'_, Stored>> = entries.iter().map(Entry::stored).collect();
+    write_atomic(
+        path,
+        &serde_json::to_vec(&stored).map_err(io::Error::other)?,
+    )
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let stored: Vec<Stored> = history.entries.iter().map(Stored::from_entry).collect();
-    fs::write(path, serde_json::to_vec(&stored).map_err(io::Error::other)?)
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, bytes)?;
+    fs::rename(&temp, path)
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {
@@ -266,11 +431,21 @@ pub fn trim_all(root: &Path, keep: usize) {
     }
 }
 
-/// Moves a request's history to follow a rename. Nothing to move is fine.
+/// Moves a request's history to follow a rename. Nothing to move is fine. Any queued write of
+/// the old path is invalidated first, so it can never resurrect the file after the rename.
 pub fn relocate(from: &Path, to: &Path) -> io::Result<()> {
     if !from.exists() {
         return Ok(());
     }
+    let gate = gate_for(from);
+    let _writing = gate
+        .writing
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *gate
+        .latest
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) += 1;
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -281,13 +456,10 @@ pub fn relocate(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::scenes;
+    use std::time::Instant;
 
     fn entry(at: u64, body: &str) -> Entry {
-        Entry {
-            at,
-            reply: scenes::reply_with_body(body),
-            truncated: false,
-        }
+        Entry::new(at, scenes::reply_with_body(body), false)
     }
 
     fn times(history: &History) -> Vec<u64> {
@@ -359,7 +531,7 @@ mod tests {
 
         let loaded = load(&file);
         assert_eq!(times(&loaded), vec![20, 10]);
-        let reply = &loaded.entries()[0].reply;
+        let reply = loaded.entries()[0].reply();
         assert_eq!(reply.response.status, 200);
         assert_eq!(reply.response.timing.total, Duration::from_millis(170));
         assert_eq!(reply.response.timing.dns, Some(Duration::from_millis(8)));
@@ -369,28 +541,56 @@ mod tests {
     }
 
     #[test]
+    fn loading_keeps_entries_raw_and_builds_a_document_only_when_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        let mut history = History::default();
+        history.push(entry(1, r#"{"a":1}"#), 5);
+        save(&file, &history).unwrap();
+
+        let loaded = load(&file);
+        let stored = &loaded.entries()[0];
+        assert!(
+            stored.document.get().is_none(),
+            "opening a request must not build every stored document"
+        );
+        assert_eq!(stored.status(), 200);
+        assert_eq!(stored.size().body_decoded, 7);
+        assert!(stored.total() >= Duration::from_millis(170));
+        let shown = stored.reply();
+        assert_eq!(shown.response.http_version, "HTTP/2");
+        assert!(!shown.response.body_truncated);
+        assert_eq!(shown.response.headers.len(), 4);
+        let first = stored.reply().lines;
+        assert!(stored.document.get().is_some(), "showing builds it once");
+        let second = stored.reply().lines;
+        assert!(Arc::ptr_eq(&first, &second), "and every view shares it");
+    }
+
+    #[test]
     fn bodies_over_the_cap_are_stored_cut_and_flagged() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("r.json");
         let mut history = History::default();
         let big = "é".repeat(MAX_STORED_BODY);
         history.push(
-            Entry {
-                at: 1,
-                reply: Reply {
+            Entry::new(
+                1,
+                Reply {
                     lines: Arc::new(Document::from_text(Kind::Text, &big)),
                     ..scenes::reply_with_body("")
                 },
-                truncated: false,
-            },
+                false,
+            ),
             5,
         );
         save(&file, &history).unwrap();
         let loaded = load(&file);
         let stored = &loaded.entries()[0];
         assert!(stored.truncated);
-        assert!(stored.reply.lines.text().len() <= MAX_STORED_BODY);
-        assert!(stored.reply.lines.text().len() > MAX_STORED_BODY - 4);
+        let text = stored.reply().lines.text().to_string();
+        assert!(text.len() <= MAX_STORED_BODY);
+        assert!(text.len() > MAX_STORED_BODY - 4);
     }
 
     #[test]
@@ -448,15 +648,16 @@ mod tests {
         history.push(entry(1, "hello"), 5);
         save(&file, &history).unwrap();
         let loaded = load(&file);
-        let response = &loaded.entries()[0].reply.response;
+        let entry = &loaded.entries()[0];
+        let shown = entry.reply();
         assert_eq!(
-            response.headers,
-            history.entries()[0].reply.response.headers
+            shown.response.headers,
+            history.entries()[0].reply().response.headers
         );
-        assert_eq!(response.size, history.entries()[0].reply.response.size);
+        assert_eq!(shown.response.size, history.entries()[0].size());
         assert_eq!(
-            response.http_version,
-            history.entries()[0].reply.response.http_version
+            shown.response.http_version,
+            history.entries()[0].reply().response.http_version
         );
     }
 
@@ -491,5 +692,103 @@ mod tests {
         fs::write(&from, "[]").unwrap();
         relocate(&from, &to).unwrap();
         assert!(to.exists() && !from.exists());
+    }
+
+    #[test]
+    fn an_older_write_never_lands_on_top_of_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        let mut old = History::default();
+        old.push(entry(1, r#"{"old":true}"#), 5);
+        let mut new = History::default();
+        new.push(entry(2, r#"{"new":true}"#), 5);
+        let old_ticket = claim(&file);
+        let new_ticket = claim(&file);
+        // The old write runs last, as a slow worker could.
+        save_ticketed(&file, &new.entries, new_ticket).unwrap();
+        save_ticketed(&file, &old.entries, old_ticket).unwrap();
+        assert_eq!(times(&load(&file)), vec![2]);
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_atomically_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        let mut history = History::default();
+        history.push(entry(1, "{}"), 5);
+        save(&file, &history).unwrap();
+        assert!(!dir.path().join("r.json.tmp").exists());
+        assert_eq!(times(&load(&file)), vec![1]);
+    }
+
+    /// Loading five 2 MB entries must not build their documents: that is what makes opening
+    /// a request with a full history cheap. Run with
+    /// `cargo test -p apix --release -- --ignored history_load`.
+    #[test]
+    #[ignore]
+    fn history_load_of_five_large_entries_builds_no_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        let body = "x".repeat(MAX_STORED_BODY);
+        let mut history = History::default();
+        for at in 1..=5 {
+            history.push(entry(at, &body), 5);
+        }
+        save(&file, &history).unwrap();
+        let started = Instant::now();
+        let loaded = load(&file);
+        let elapsed = started.elapsed();
+        println!("history::load of 5x2MB took {elapsed:?}");
+        assert_eq!(loaded.len(), 5);
+        assert!(loaded.entries().iter().all(|e| e.document.get().is_none()));
+        // What the old eager load paid up front, for comparison.
+        let started = Instant::now();
+        for entry in loaded.entries() {
+            entry.warm();
+        }
+        println!("warming all 5 documents took {:?}", started.elapsed());
+    }
+
+    /// Stages a write of five 2 MB entries: the cost that lands on the UI thread per response
+    /// must stay tiny. Run with `cargo test -p apix --release -- --ignored history_`.
+    #[test]
+    #[ignore]
+    fn history_save_staging_stays_under_five_milliseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        let body = "x".repeat(MAX_STORED_BODY);
+        let mut history = History::default();
+        for at in 1..=5 {
+            history.push(entry(at, &body), 5);
+        }
+        let started = Instant::now();
+        let (entries, ticket) = stage(&file, &history);
+        let elapsed = started.elapsed();
+        println!("history::stage of 5x2MB took {elapsed:?}");
+        assert_eq!(entries.len(), 5);
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "staging took {elapsed:?}"
+        );
+        save_ticketed(&file, &entries, ticket).unwrap();
+        assert_eq!(load(&file).len(), 5);
+    }
+
+    /// The whole write of five 2 MB entries off the UI thread.
+    #[test]
+    #[ignore]
+    fn history_save_of_five_large_entries_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.json");
+        let body = "x".repeat(MAX_STORED_BODY);
+        let mut history = History::default();
+        for at in 1..=5 {
+            history.push(entry(at, &body), 5);
+        }
+        let (entries, ticket) = stage(&file, &history);
+        let started = Instant::now();
+        save_ticketed(&file, &entries, ticket).unwrap();
+        println!("save of 5x2MB took {:?}", started.elapsed());
+        assert_eq!(load(&file).len(), 5);
     }
 }

@@ -6,7 +6,6 @@ use rune::{Color, El, Key, LiveRegion, Tx, col, el, row, text};
 use super::headers::{MAX_CELL_CHARS, capped};
 use crate::effects;
 use crate::state::{Action, State, ToastTone};
-use crate::theme::layout;
 
 /// The notice as shown: a pathological message (an import error quoting a whole file) is
 /// capped so it cannot stall shaping; the full message stays in `State::notice`.
@@ -97,9 +96,9 @@ pub fn view(s: &State) -> El {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .pt(layout::TITLEBAR + t.spacing.medium)
+        .pb(t.spacing.large)
         .pr(t.spacing.large)
-        .justify_start()
+        .justify_end()
         .items_end()
         .child(panel.live_region(LiveRegion::Polite))
 }

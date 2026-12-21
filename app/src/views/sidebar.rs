@@ -124,10 +124,29 @@ fn panel(s: &State, clearance: Clearance) -> El {
         body = body.child(filter_field(s));
     }
     body = body.child(tree(s));
-    if crate::sidebar::is_empty(s) && s.sidebar.loaded {
+    if !s.sidebar.loaded && s.paths.is_some() {
+        body = body.child(loading_hint(s));
+    } else if crate::sidebar::is_empty(s) && s.sidebar.loaded {
         body = body.child(empty_hint(s));
     }
     body
+}
+
+/// The first frame or two, while the workspace is read on a worker: never a blank panel.
+fn loading_hint(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("sidebar-loading")
+        .w_full()
+        .px(t.spacing.large)
+        .py(t.spacing.large)
+        .gap(t.spacing.small)
+        .center_y()
+        .child(
+            text("Loading collections…")
+                .font(t.fonts.small)
+                .color(t.text_faint),
+        )
 }
 
 fn filter_field(s: &State) -> El {

@@ -184,8 +184,17 @@ impl Harness {
         let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
         let mut h = Self::with_state(State::with_paths(paths), Arc::new(fake.clone()), fake);
         h.run_frames(3);
+        wait_for(&mut h, |h| h.rt.state.sidebar.loaded);
         h.settle();
         h
+    }
+
+    /// Re-reads the workspace through the worker and waits until it lands.
+    fn reload_workspace(&mut self) {
+        self.rt
+            .update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
+        wait_for(self, |h| !h.rt.state.sidebar.loading);
+        self.settle();
     }
 
     fn settle(&mut self) {
@@ -2906,6 +2915,7 @@ fn the_workspace_loads_after_the_first_frame_not_at_startup() {
         FakeTransport::default(),
     );
     h.run_frames(3);
+    wait_for(&mut h, |h| h.rt.state.sidebar.loaded);
     assert!(h.rt.state.sidebar.loaded);
     assert!(h.has("Scratch"));
 }
@@ -2920,6 +2930,7 @@ fn an_empty_workspace_shows_the_hint_with_its_chords() {
         FakeTransport::default(),
     );
     h.run_frames(3);
+    wait_for(&mut h, |h| h.rt.state.sidebar.loaded);
     assert!(h.has("sidebar-empty"));
 }
 
@@ -3434,8 +3445,7 @@ fn dragging_a_request_onto_a_sibling_reorders_the_sidebar_and_store() {
         },
     )
     .unwrap();
-    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
-    h.settle();
+    h.reload_workspace();
 
     let (x, y) = h.rt.find("Scratch/zulu.toml").unwrap();
     let target_y = h.rt.find("Scratch/ping.toml").unwrap().1;
@@ -3467,8 +3477,7 @@ fn dragging_a_folder_onto_another_folder_nests_it_and_moves_the_files() {
     let mut h = Harness::in_workspace(dir.path());
     let collection = dir.path().join("collections/Scratch");
     apix_store::create_folder(&collection, std::path::Path::new(""), "archive").unwrap();
-    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
-    h.settle();
+    h.reload_workspace();
     drag_row(&mut h, "Scratch/users", "Scratch/archive");
     h.settle();
 
@@ -3481,8 +3490,7 @@ fn dragging_a_folder_into_another_collection_moves_it_across() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
     std::fs::create_dir_all(dir.path().join("collections/Other")).unwrap();
-    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
-    h.settle();
+    h.reload_workspace();
     drag_row(&mut h, "Scratch/users", "Other");
     h.settle();
 
@@ -3501,8 +3509,7 @@ fn dragging_a_folder_between_siblings_reorders_it() {
     let mut h = Harness::in_workspace(dir.path());
     let collection = dir.path().join("collections/Scratch");
     apix_store::create_folder(&collection, std::path::Path::new(""), "zebra").unwrap();
-    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
-    h.settle();
+    h.reload_workspace();
     drag_row_zone(&mut h, "Scratch/zebra", "Scratch/ping.toml", 0.1);
     h.settle();
 
@@ -3826,8 +3833,7 @@ fn moving_a_folder_keeps_an_open_request_saving_to_the_new_path() {
     let mut h = Harness::in_workspace(dir.path());
     let collection = dir.path().join("collections/Scratch");
     apix_store::create_folder(&collection, std::path::Path::new(""), "archive").unwrap();
-    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
-    h.settle();
+    h.reload_workspace();
     h.click("Scratch/users");
     h.click("Scratch/users/list.toml");
     assert_eq!(
@@ -3920,8 +3926,7 @@ fn assert_row_highlighted(h: &mut Harness, id: &str) {
 }
 
 fn reload_workspace(h: &mut Harness) {
-    h.rt.update(|s, tx| effects::dispatch(s, crate::state::Action::LoadWorkspace, tx));
-    h.settle();
+    h.reload_workspace();
 }
 
 fn add_request(collection: &std::path::Path, parent: &str, name: &str) {
@@ -4155,7 +4160,7 @@ fn history_survives_reopening_the_request_and_loads_only_then() {
     h.chord('l');
     h.press(Key::Enter, cmd());
     let history_file = Paths::under(dir.path()).history_file("Scratch", "ping.toml");
-    assert!(history_file.exists());
+    wait_for(&mut h, |_| history_file.exists());
     assert!(!dir.path().join("collections/Scratch/ping.json").exists());
 
     let mut again = Harness::with_state(
@@ -4164,13 +4169,87 @@ fn history_survives_reopening_the_request_and_loads_only_then() {
         FakeTransport::default(),
     );
     again.run_frames(3);
+    wait_for(&mut again, |h| h.rt.state.sidebar.loaded);
     assert!(
         again.rt.state.history.is_empty(),
         "nothing loads at startup"
     );
     open_ping_by_keyboard(&mut again);
-    assert_eq!(again.rt.state.history.len(), 1);
+    wait_for(&mut again, |h| h.rt.state.history.len() == 1);
     assert_eq!(again.text_of("status"), "200");
+}
+
+#[test]
+fn opening_a_request_delivers_its_formatted_body_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    let request = Request {
+        name: "ping".into(),
+        method: Method::Post,
+        url: "https://a.test/ping".into(),
+        body: apix_core::Body::Raw {
+            text: r#"{"a":1}"#.into(),
+            content_type: "application/json".into(),
+        },
+        ..Request::default()
+    };
+    apix_store::save_request(&collection, std::path::Path::new("ping.toml"), &request).unwrap();
+    let mut saved = crate::history::History::default();
+    saved.push(
+        crate::history::Entry::new(7, scenes::sample_reply(), false),
+        5,
+    );
+    crate::history::save(
+        &Paths::under(dir.path()).history_file("Scratch", "ping.toml"),
+        &saved,
+    )
+    .unwrap();
+    h.reload_workspace();
+
+    open_ping_by_keyboard(&mut h);
+    wait_for(&mut h, |h| {
+        h.rt.state.history.len() == 1 && h.has("history-chip")
+    });
+    assert_eq!(h.rt.state.draft.body.raw.text, "{\n  \"a\": 1\n}");
+    assert_eq!(h.text_of("status"), "200");
+    assert_eq!(h.rt.state.history.entries()[0].at, 7);
+}
+
+#[test]
+fn a_burst_of_responses_keeps_the_newest_entries_and_persists_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    for _ in 0..7 {
+        h.chord('l');
+        h.press(Key::Enter, cmd());
+    }
+    let kept = h.rt.state.prefs.responses_kept as usize;
+    assert_eq!(h.rt.state.history.len(), kept);
+    assert_eq!(h.rt.state.history.viewing(), Some(0));
+    let newest = h.rt.state.history.entries()[0].at;
+    let file = Paths::under(dir.path()).history_file("Scratch", "ping.toml");
+    wait_for(&mut h, |_| {
+        crate::history::load(&file)
+            .entries()
+            .first()
+            .is_some_and(|entry| entry.at == newest)
+    });
+    assert_eq!(crate::history::load(&file).len(), kept);
+}
+
+#[test]
+fn a_worker_workspace_reload_keeps_expansion_and_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.click("Scratch/users");
+    h.rt.state.sidebar.tree.select("Scratch/ping.toml");
+    assert!(h.rt.state.sidebar.tree.is_expanded("Scratch/users"));
+
+    h.reload_workspace();
+    assert!(h.rt.state.sidebar.tree.is_expanded("Scratch/users"));
+    assert_eq!(h.rt.state.sidebar.tree.cursor(), Some("Scratch/ping.toml"));
 }
 
 #[test]
@@ -4196,6 +4275,7 @@ fn preferences_open_by_chord_and_changing_the_count_trims_histories() {
     assert_eq!(h.rt.state.history.len(), 1);
 
     let history_file = Paths::under(dir.path()).history_file("Scratch", "ping.toml");
+    wait_for(&mut h, |_| crate::history::load(&history_file).len() == 1);
     assert_eq!(crate::history::load(&history_file).len(), 1);
     let saved = crate::prefs::Preferences::load(&Paths::under(dir.path()).preferences_file());
     assert_eq!(saved.responses_kept, 1);
@@ -4796,6 +4876,28 @@ fn overlay_footers_stay_inside_the_window() {
     for viewport in [(1280.0, 820.0), (900.0, 620.0), (900.0, 560.0)] {
         assert_overlay_footer_inside(viewport, scenes::preferences, "preferences-done");
         assert_overlay_footer_inside(viewport, scenes::environments, "environment-done");
+    }
+}
+
+#[test]
+fn the_notice_never_covers_the_send_button() {
+    for viewport in [(1280.0, 820.0), (900.0, 620.0)] {
+        let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+        let mut h = Harness::with_size(State::default(), Arc::new(fake.clone()), fake, viewport);
+        h.rt.update(|s, _| {
+            s.notice = Some(crate::state::Toast::info("Pasted curl request"));
+        });
+        h.settle();
+        let send = rect_of(&mut h, "send");
+        let notice = rect_of(&mut h, "notice-panel");
+        let apart = notice[1] + notice[3] <= send[1]
+            || send[1] + send[3] <= notice[1]
+            || notice[0] + notice[2] <= send[0]
+            || send[0] + send[2] <= notice[0];
+        assert!(
+            apart,
+            "the notice {notice:?} covers Send {send:?} at {viewport:?}"
+        );
     }
 }
 

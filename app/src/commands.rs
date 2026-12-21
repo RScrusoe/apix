@@ -1093,21 +1093,13 @@ mod tests {
         assert!(!is_enabled(&s, CommandId::HistoryPrev));
         assert!(!is_enabled(&s, CommandId::HistoryNext));
         s.history.push(
-            crate::history::Entry {
-                at: 1,
-                reply: crate::scenes::reply_with_body("{}"),
-                truncated: false,
-            },
+            crate::history::Entry::new(1, crate::scenes::reply_with_body("{}"), false),
             5,
         );
         assert!(!is_enabled(&s, CommandId::HistoryPrev), "nothing older yet");
         assert!(!is_enabled(&s, CommandId::HistoryNext), "already newest");
         s.history.push(
-            crate::history::Entry {
-                at: 2,
-                reply: crate::scenes::reply_with_body("{}"),
-                truncated: false,
-            },
+            crate::history::Entry::new(2, crate::scenes::reply_with_body("{}"), false),
             5,
         );
         assert!(is_enabled(&s, CommandId::HistoryPrev));
