@@ -62,13 +62,18 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .map(|(at, entry)| {
             let at = *at;
             let selected = highlighted == Some(at);
-            row()
+            let mut item = row()
                 .key(format!("request-history-row-{at}"))
                 .role("option")
                 .label(format!(
-                    "{} {}",
+                    "{} {}{}",
                     entry.request.method.as_str(),
-                    entry.request.url
+                    entry.request.url,
+                    if entry.body_truncated {
+                        " (response truncated)"
+                    } else {
+                        ""
+                    }
                 ))
                 .w_full()
                 .h(44.0)
@@ -96,33 +101,39 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate(),
-                )
-                .child(
-                    text(entry.status.to_string())
-                        .font(t.fonts.pill)
-                        .color(t.status_color(entry.status))
-                        .w(36.0),
-                )
-                .child(
-                    text(fmt::duration(std::time::Duration::from_millis(
-                        entry.timing_ms,
-                    )))
-                    .font(t.fonts.numeric)
-                    .color(t.text_muted)
+                );
+            if entry.body_truncated {
+                item = item.child(
+                    text("Truncated")
+                        .key(format!("request-history-truncated-{at}"))
+                        .font(t.fonts.tag)
+                        .color(t.warn),
+                );
+            }
+            item.child(
+                text(entry.status.to_string())
+                    .font(t.fonts.pill)
+                    .color(t.status_color(entry.status))
+                    .w(36.0),
+            )
+            .child(
+                text(fmt::duration(std::time::Duration::from_millis(
+                    entry.timing_ms,
+                )))
+                .font(t.fonts.numeric)
+                .color(t.text_muted)
+                .w(64.0),
+            )
+            .child(
+                text(fmt::ago(now, entry.at))
+                    .font(t.fonts.small)
+                    .color(t.text_faint)
                     .w(64.0),
-                )
-                .child(
-                    text(fmt::ago(now, entry.at))
-                        .font(t.fonts.small)
-                        .color(t.text_faint)
-                        .w(64.0),
-                )
-                .on_press_tx(move |s, tx| {
-                    effects::dispatch(s, Action::RequestHistorySelect(at), tx)
-                })
-                .on_double_press_tx(move |s, tx| {
-                    effects::dispatch(s, Action::RequestHistoryReopen(at), tx)
-                })
+            )
+            .on_press_tx(move |s, tx| effects::dispatch(s, Action::RequestHistorySelect(at), tx))
+            .on_double_press_tx(move |s, tx| {
+                effects::dispatch(s, Action::RequestHistoryReopen(at), tx)
+            })
         })
         .collect();
 

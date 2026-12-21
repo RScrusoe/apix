@@ -1,7 +1,7 @@
 //! Response area: status line, timing, tabs and the active tab's content.
 
 use apix_http::SendError;
-use rune::{Cursor, El, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Side, Tx, col, el, icon, row, text};
 use rune_kit::Spinner;
 
 use crate::commands::{self, CommandId};
@@ -12,7 +12,7 @@ use crate::theme::{response as response_theme, timing as timing_theme};
 use crate::transport::Reply;
 
 use super::{
-    body_viewer, empty, error, find, hairline, headers, history, keycaps, tab_row, timing,
+    body_viewer, empty, error, find, hairline, headers, history, icons, keycaps, tab_row, timing,
 };
 
 pub fn view(s: &State) -> El {
@@ -171,7 +171,13 @@ fn success(s: &State, reply: &Reply) -> El {
                 .color(t.text_muted)
                 .shrink()
                 .truncate(),
-        )
+        );
+    let summary = if response.body_truncated {
+        summary.child(truncated_badge(s))
+    } else {
+        summary
+    };
+    let summary = summary
         .child(timing::inline_bar(s, &response.timing, reply.secure))
         .child(el().grow(1.0))
         .child(history::strip(s));
@@ -235,7 +241,7 @@ fn tabs(s: &State, headers: &[(String, String)]) -> El {
                     "wrap-toggle",
                     "Toggle line wrap",
                     CommandId::ToggleWrap,
-                    text("⤶").font(t.fonts.ui_medium).color(if s.wrap {
+                    icon(&icons::WRAP, response_theme::ACTION_ICON).color(if s.wrap {
                         t.accent
                     } else {
                         t.text_muted
@@ -246,17 +252,78 @@ fn tabs(s: &State, headers: &[(String, String)]) -> El {
                     "copy-body",
                     "Copy response body",
                     CommandId::CopyBody,
-                    icon(s.kit.glyph.copy, response_theme::ACTION_ICON).color(t.text_muted),
+                    icon(&icons::COPY, response_theme::ACTION_ICON).color(t.text_muted),
                 ))
                 .child(icon_action(
                     s,
                     "save-body",
                     "Save response body",
                     CommandId::SaveBody,
-                    text("⤓").font(t.fonts.ui_medium).color(t.text_muted),
+                    icon(&icons::SAVE, response_theme::ACTION_ICON).color(t.text_muted),
                 )),
         ),
     )
+}
+
+/// A warning tag in the status row: the body is shorter than the server sent.
+fn truncated_badge(s: &State) -> El {
+    let t = &s.theme;
+    row()
+        .key("truncated-badge")
+        .role("status")
+        .label("Truncated")
+        .h(response_theme::TRUNCATION_BADGE_HEIGHT)
+        .px(t.spacing.x_small)
+        .center()
+        .radius(t.radii.small)
+        .fill(t.warn.alpha(0.16))
+        .border(t.metrics.hairline_border_width, t.warn.alpha(0.4))
+        .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
+            effects::dispatch(s, Action::TruncatedHover(inside), tx)
+        })
+        .child(text("Truncated").font(t.fonts.tag).color(t.warn))
+}
+
+/// The explanation under the "Truncated" badge: the cap, and where to raise it.
+pub fn truncation_layer(s: &State, layers: &mut Vec<El>) {
+    if !s.truncated_hover {
+        return;
+    }
+    let t = &s.theme;
+    let cap = s.prefs.max_response_mb;
+    let card = col()
+        .key("truncated-card")
+        .w(response_theme::TRUNCATION_CARD_WIDTH)
+        .gap(t.spacing.x_small)
+        .px(t.spacing.medium)
+        .py(t.spacing.small)
+        .radius(t.radii.medium)
+        .fill(t.surface_raised)
+        .border(t.metrics.hairline_border_width, t.border)
+        .child(
+            text("Response body truncated")
+                .font(t.fonts.small_medium)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "The body was cut at the {cap} MB cap, so what is shown is incomplete."
+            ))
+            .font(t.fonts.small)
+            .color(t.text_muted)
+            .wrap(),
+        )
+        .child(
+            text("Raise the cap (Cmd-,)")
+                .font(t.fonts.small)
+                .color(t.text_faint),
+        );
+    layers.push(card.anchored(
+        "truncated-badge",
+        Side::Bottom,
+        Align::Start,
+        t.spacing.small,
+    ));
 }
 
 /// One square response action: its chord in the tooltip, its command on press.

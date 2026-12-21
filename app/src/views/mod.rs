@@ -10,6 +10,7 @@ mod error;
 mod find;
 mod headers;
 mod history;
+mod icons;
 mod palette;
 mod preferences;
 mod request_editor;
@@ -138,6 +139,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     environment::menu_layer(s, &mut layers);
     headers::menu_layer(s, &mut layers);
     timing::breakdown_layer(s, &mut layers);
+    response::truncation_layer(s, &mut layers);
     if s.history_menu {
         let menu_height = (frame_height - layout::TITLEBAR - 74.0 - 24.0).max(160.0);
         layers.extend(history::menu(s, menu_height));

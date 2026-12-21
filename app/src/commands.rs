@@ -60,6 +60,7 @@ pub enum CommandId {
     ZoomReset,
     AiToggle,
     AiCancel,
+    AiNewChat,
     ResetRequestEditorHeight,
     FoldAll,
     UnfoldAll,
@@ -69,7 +70,10 @@ pub enum CommandId {
 impl CommandId {
     /// Commands that belong to the AI feature, hidden when it is disabled.
     pub fn is_ai(self) -> bool {
-        matches!(self, CommandId::AiToggle | CommandId::AiCancel)
+        matches!(
+            self,
+            CommandId::AiToggle | CommandId::AiCancel | CommandId::AiNewChat
+        )
     }
 }
 
@@ -683,6 +687,15 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::AiNewChat,
+        group: CommandGroup::Ai,
+        title: "New chat",
+        keys: "alt+cmd+j",
+        enabled: ai_enabled,
+        works_in_overlay: true,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::ResetRequestEditorHeight,
         group: CommandGroup::Request,
         title: "Reset request pane height",
@@ -961,6 +974,7 @@ mod tests {
             CommandId::ZoomReset,
             CommandId::AiToggle,
             CommandId::AiCancel,
+            CommandId::AiNewChat,
             CommandId::ResetRequestEditorHeight,
             CommandId::FoldAll,
             CommandId::UnfoldAll,

@@ -1,6 +1,6 @@
 //! The response history strip in the response header, and its dropdown.
 
-use rune::{Align, El, Side, Tx, col, el, row, text};
+use rune::{Align, El, Side, Tx, col, el, icon, row, text};
 use rune_kit::{PopupItem, PopupList};
 
 use crate::commands::CommandId;
@@ -8,9 +8,9 @@ use crate::effects;
 use crate::fmt;
 use crate::history::Entry;
 use crate::state::{Action, State};
-use crate::theme::history as history_theme;
+use crate::theme::{history as history_theme, response as response_theme};
 
-use super::dismiss;
+use super::{dismiss, icons};
 
 pub fn strip(s: &State) -> El {
     let t = &s.theme;
@@ -19,27 +19,28 @@ pub fn strip(s: &State) -> El {
         return el().key("history");
     };
     let entry = &history.entries()[at];
-    let step = |key: &'static str, label: &'static str, glyph: &'static str, older: bool, id| {
-        let enabled = history.can_step(older);
-        row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .size(24.0, 24.0)
-            .center()
-            .radius(t.radii.small)
-            .hover(if enabled { t.hover } else { t.bg.alpha(0.0) })
-            .focusable(enabled)
-            .focus_ring(2.0, 0.0, t.focus_ring)
-            .child(text(glyph).font(t.fonts.ui_medium).color(if enabled {
-                t.text_muted
-            } else {
-                t.text_faint
-            }))
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                effects::dispatch(s, Action::Run(id), tx)
-            })
-    };
+    let step =
+        |key: &'static str, label: &'static str, glyph: &'static rune::Icon, older: bool, id| {
+            let enabled = history.can_step(older);
+            row()
+                .key(key)
+                .role("button")
+                .label(label)
+                .size(24.0, 24.0)
+                .center()
+                .radius(t.radii.small)
+                .hover(if enabled { t.hover } else { t.bg.alpha(0.0) })
+                .focusable(enabled)
+                .focus_ring(2.0, 0.0, t.focus_ring)
+                .child(icon(glyph, response_theme::ACTION_ICON).color(if enabled {
+                    t.text_muted
+                } else {
+                    t.text_faint
+                }))
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    effects::dispatch(s, Action::Run(id), tx)
+                })
+        };
     let chip = row()
         .key("history-chip")
         .role("button")
@@ -76,7 +77,7 @@ pub fn strip(s: &State) -> El {
         .child(step(
             "history-older",
             "Older response",
-            "‹",
+            &icons::CHEVRON_LEFT,
             true,
             CommandId::HistoryPrev,
         ))
@@ -84,7 +85,7 @@ pub fn strip(s: &State) -> El {
         .child(step(
             "history-newer",
             "Newer response",
-            "›",
+            &icons::CHEVRON_RIGHT,
             false,
             CommandId::HistoryNext,
         ))
@@ -136,6 +137,7 @@ pub fn menu(s: &State, max_height: f32) -> Vec<El> {
 /// description/trailing.
 fn menu_item(t: &crate::theme::Theme, at: usize, entry: &Entry, now: u64) -> PopupItem {
     let status = entry.reply.response.status;
+    let size = fmt::size_summary(&entry.reply.response.size);
     PopupItem::new(
         at.to_string(),
         fmt::duration(entry.reply.response.timing.total),
@@ -145,7 +147,11 @@ fn menu_item(t: &crate::theme::Theme, at: usize, entry: &Entry, now: u64) -> Pop
             .font(t.fonts.pill)
             .color(t.status_color(status)),
     )
-    .description(fmt::size_summary(&entry.reply.response.size))
+    .description(if entry.truncated {
+        format!("{size} · truncated")
+    } else {
+        size
+    })
     .trailing(
         text(fmt::ago(now, entry.at))
             .font(t.fonts.small)

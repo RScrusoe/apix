@@ -1705,6 +1705,16 @@ fn tree_snapshot(h: &mut Harness) -> String {
     lines.join("\n") + "\n"
 }
 
+fn a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if node["key"] == key {
+        return Some(node);
+    }
+    node["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| a11y_node(child, key))
+}
+
 fn assert_snapshot(name: &str, scene: fn(&mut State)) {
     let mut h = Harness::with_ok_reply();
     scene(&mut h.rt.state);
@@ -2065,6 +2075,36 @@ fn mod_j_toggles_the_ai_panel_and_focuses_the_composer() {
     assert!(!h.has("ai-panel"));
 }
 
+#[test]
+fn new_chat_clears_the_transcript() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('j');
+    h.rt.state.ai.push_user("hello");
+    h.rt.state.ai.session_id = Some("ses-1".into());
+    h.rt.state.ai.tool_open = Some("t1".into());
+    h.rt.state.ai.error = Some("boom".into());
+    h.rt.state.ai.status = Some(crate::ai::AiStatus::Thinking);
+    h.rt.invalidate();
+    h.settle();
+    assert!(!h.has("ai-empty"));
+
+    h.click("ai-new-chat");
+    assert!(h.rt.state.ai.messages.is_empty());
+    assert!(h.rt.state.ai.session_id.is_none());
+    assert!(h.rt.state.ai.tool_open.is_none());
+    assert!(h.rt.state.ai.error.is_none());
+    assert!(h.has("ai-empty"), "the empty state comes back");
+}
+
+#[test]
+fn a_starter_chip_fills_the_composer() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('j');
+    h.click("ai-starter-0");
+    assert_eq!(h.rt.state.ai.input.text, "Find a request");
+    assert!(h.rt.state.ai.input.focused);
+}
+
 fn rect_of(h: &mut Harness, key: &str) -> [f32; 4] {
     h.elements()
         .into_iter()
@@ -2342,6 +2382,31 @@ fn response_cookies_menu_scene_snapshot() {
 #[test]
 fn response_find_scene_snapshot() {
     assert_snapshot("response-find", scenes::response_find);
+}
+
+#[test]
+fn truncated_response_scene_snapshot() {
+    assert_snapshot("truncated-response", scenes::truncated_response);
+}
+
+#[test]
+fn hovering_the_truncated_badge_explains_the_cap() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    if let Some(Outcome::Done(reply)) = &mut h.rt.state.outcome {
+        reply.response.body_truncated = true;
+    }
+    h.rt.invalidate();
+    h.settle();
+    assert!(!h.has("truncated-card"));
+    let (x, y) = h.rt.find("truncated-badge").expect("the warning badge");
+    h.rt.pointer_move(x + 4.0, y + 2.0);
+    h.run_frames(30);
+    assert!(h.has("truncated-card"), "hovering the badge opens the card");
+    assert!(h.any_text_contains("Raise the cap (Cmd-,)"));
+    h.rt.pointer_move(0.0, 0.0);
+    h.run_frames(30);
+    assert!(!h.has("truncated-card"), "leaving the badge closes it");
 }
 
 #[test]
@@ -3905,6 +3970,29 @@ fn undo_toast_restores_deleted_request() {
 }
 
 #[test]
+fn the_toast_is_announced_and_its_undo_is_in_the_accessibility_tree() {
+    let mut h = Harness::with_ok_reply();
+    scenes::toast_undo(&mut h.rt.state);
+    h.rt.invalidate();
+    h.settle();
+
+    let tree = h.rt.accessibility_json();
+    let panel = a11y_node(&tree, "notice-panel").expect("the toast panel is exposed");
+    assert_eq!(panel["role"], "status");
+    let states: Vec<&str> = panel["states"]
+        .as_array()
+        .map(|states| states.iter().filter_map(|state| state.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        states.contains(&"live-polite"),
+        "the toast is a polite live region: {states:?}"
+    );
+    let undo = a11y_node(&tree, "notice-action").expect("Undo stays reachable");
+    assert_eq!(undo["role"], "button");
+    assert_eq!(undo["name"], "Undo");
+}
+
+#[test]
 fn cmd_backspace_deletes_at_once_and_the_toast_undo_restores() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
@@ -4829,6 +4917,32 @@ fn request_history_is_newest_first() {
         h.text_of("request-history-url-1"),
         "https://example.com/first"
     );
+}
+
+#[test]
+fn request_history_marks_a_body_stored_truncated() {
+    let mut h = Harness::with_ok_reply();
+    let big = "x".repeat(crate::request_history::MAX_STORED_BODY + 1);
+    h.rt.state.request_history.push(
+        crate::request_history::Entry::new(
+            1,
+            Request {
+                name: "big".into(),
+                method: Method::Get,
+                url: "https://a.test/big".into(),
+                ..Request::default()
+            },
+            200,
+            Vec::new(),
+            big,
+            5,
+        ),
+        10,
+    );
+    h.rt.state.request_history_open = true;
+    h.rt.invalidate();
+    h.settle();
+    assert!(h.has("request-history-truncated-0"));
 }
 
 #[test]

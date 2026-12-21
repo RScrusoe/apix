@@ -12,7 +12,7 @@ use crate::state::{Action, State};
 use crate::text_nav;
 use crate::theme::{Theme, request_editor as size};
 
-use super::{hairline, tab_row};
+use super::{hairline, icons, tab_row};
 
 pub fn view(s: &State, window_height: f32, pane_width: f32) -> El {
     let t = &s.theme;
@@ -232,7 +232,7 @@ fn copy_curl_button(s: &State) -> El {
             t.metrics.focus_ring_gap,
             t.focus_ring,
         )
-        .child(text("⌁").font(t.fonts.ui_medium).color(t.text_muted))
+        .child(icon(&icons::TERMINAL, size::TAB_ACTION_ICON).color(t.text_muted))
         .on_press_tx(move |s, tx| effects::dispatch(s, Action::Run(id), tx))
 }
 

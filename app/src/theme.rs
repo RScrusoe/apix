@@ -83,6 +83,8 @@ pub mod request_editor {
     /// The unsaved-edits dot beside a tab's title.
     pub const TAB_DIRTY_DOT: f32 = 6.0;
     pub const ICON_BUTTON: f32 = 26.0;
+    /// The glyph inside a request-tab action button.
+    pub const TAB_ACTION_ICON: f32 = 14.0;
     pub const CHECKBOX: f32 = 20.0;
     pub const INPUT_HEIGHT: f32 = 28.0;
     pub const ROW_HEIGHT: f32 = 32.0;
@@ -133,6 +135,9 @@ pub mod response {
     pub const ERROR_CARD_WIDTH: f32 = 440.0;
     pub const ERROR_ICON: f32 = 16.0;
     pub const ERROR_BUTTON_HEIGHT: f32 = 28.0;
+    /// The "Truncated" warning tag in the status row, and its hover explanation.
+    pub const TRUNCATION_BADGE_HEIGHT: f32 = 18.0;
+    pub const TRUNCATION_CARD_WIDTH: f32 = 300.0;
 }
 
 pub mod empty {
@@ -191,6 +196,11 @@ pub mod ai {
     pub const TOOL_JSON_MAX_HEIGHT: f32 = 220.0;
     /// The tool card's title row: the disclosure's hit target, so at least 20 px.
     pub const TOOL_TITLE_HEIGHT: f32 = 24.0;
+    /// A header action button on the AI panel (new chat, close), and its glyph.
+    pub const HEADER_ACTION: f32 = 26.0;
+    pub const HEADER_ICON: f32 = 14.0;
+    /// A starter prompt chip in the empty transcript.
+    pub const STARTER_CHIP_HEIGHT: f32 = 26.0;
 }
 
 pub mod environment {

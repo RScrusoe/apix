@@ -63,6 +63,7 @@ fn main() {
             ("response-cookies", scenes::response_cookies),
             ("response-cookies-menu", scenes::response_cookies_menu),
             ("response-headers", scenes::response_headers),
+            ("truncated-response", scenes::truncated_response),
             ("response-find", scenes::response_find),
             ("error", scenes::error),
             ("sidebar", scenes::sidebar),

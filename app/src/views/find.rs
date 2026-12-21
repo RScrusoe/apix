@@ -7,6 +7,8 @@ use crate::effects;
 use crate::state::{Action, State};
 use crate::theme::find as size;
 
+use super::icons;
+
 pub fn view(s: &State) -> El {
     let t = &s.theme;
     let label = if s.find.results_query.as_deref() == Some(s.find.query.text.as_str()) {
@@ -73,7 +75,7 @@ pub fn view(s: &State) -> El {
             s,
             "response-find-previous",
             "Previous match",
-            "↑",
+            &icons::ARROW_UP,
             "⇧↵",
             Action::FindPrevious,
         ))
@@ -81,7 +83,7 @@ pub fn view(s: &State) -> El {
             s,
             "response-find-next",
             "Next match",
-            "↓",
+            &icons::ARROW_DOWN,
             "↵",
             Action::FindNext,
         ))
@@ -89,7 +91,7 @@ pub fn view(s: &State) -> El {
             s,
             "response-find-close",
             "Close find",
-            "×",
+            &icons::CLOSE,
             "esc",
             Action::FindClose,
         ));
@@ -104,7 +106,7 @@ fn button(
     s: &State,
     key: &'static str,
     label: &'static str,
-    glyph: &'static str,
+    glyph: &'static rune::Icon,
     hint: &'static str,
     action: Action,
 ) -> El {
@@ -124,6 +126,6 @@ fn button(
             t.metrics.focus_ring_gap,
             t.focus_ring,
         )
-        .child(text(glyph).font(t.fonts.ui_medium).color(t.text_muted))
+        .child(icon(glyph, size::ICON).color(t.text_muted))
         .on_press_tx(move |s, tx| effects::dispatch(s, action.clone(), tx))
 }

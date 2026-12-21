@@ -307,6 +307,19 @@ impl AiState {
             self.notice("The session ended before the turn finished.");
         }
     }
+
+    /// Starts over: the transcript, the resumed session and every per-conversation bit go,
+    /// so the next message opens a fresh conversation.
+    pub fn new_chat(&mut self) {
+        self.messages.clear();
+        self.session_id = None;
+        self.tool_open = None;
+        self.error = None;
+        self.last_turn = None;
+        self.status = Some(AiStatus::Idle);
+        self.input = TextEdit::new("");
+        self.input.focused = true;
+    }
 }
 
 /// A short one-line summary of a tool call's arguments for the card title.
@@ -533,6 +546,32 @@ mod tests {
         ai.session_ended();
         assert!(!ai.is_thinking());
         assert_eq!(ai.messages.last().map(|m| m.role), Some(Role::Notice));
+    }
+
+    #[test]
+    fn new_chat_clears_the_transcript_and_the_session() {
+        let mut ai = AiState {
+            session_id: Some("ses-1".into()),
+            tool_open: Some("t1".into()),
+            error: Some("boom".into()),
+            last_turn: Some(AiTurn {
+                duration_ms: 10,
+                cost_usd: 0.0,
+                is_error: true,
+            }),
+            status: Some(AiStatus::Thinking),
+            ..AiState::default()
+        };
+        ai.push_user("hello");
+        ai.notice("a note");
+        ai.new_chat();
+        assert!(ai.messages.is_empty());
+        assert!(ai.session_id.is_none());
+        assert!(ai.tool_open.is_none());
+        assert!(ai.error.is_none());
+        assert!(ai.last_turn.is_none());
+        assert_eq!(ai.status, Some(AiStatus::Idle));
+        assert!(ai.input.focused);
     }
 
     #[test]

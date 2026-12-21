@@ -1,7 +1,7 @@
 //! A short-lived, non-modal notice with a tone and an optional action. Kept outside the
 //! response so errors, import notes and Undo are visible in every state.
 
-use rune::{Color, El, Tx, col, el, row, text};
+use rune::{Color, El, Key, LiveRegion, Tx, col, el, row, text};
 
 use super::headers::{MAX_CELL_CHARS, capped};
 use crate::effects;
@@ -43,6 +43,13 @@ pub fn view(s: &State) -> El {
         .border(t.metrics.hairline_border_width, tone.alpha(0.5))
         .on_hover_change(|s: &mut State, hovered: bool, tx: &mut Tx| {
             effects::dispatch(s, Action::ToastHover(hovered), tx)
+        })
+        // Keys reaching the panel mean focus is inside it: keep the countdown frozen. Tab
+        // leaves (the action is its only focusable), so it resumes at once.
+        .on_key(|s: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
+            let focused = !matches!(event.key, Key::Tab);
+            effects::dispatch(s, Action::ToastFocus(focused), tx);
+            false
         })
         .child(
             el().w(t.metrics.focus_ring_width)
@@ -94,8 +101,7 @@ pub fn view(s: &State) -> El {
         .pr(t.spacing.large)
         .justify_start()
         .items_end()
-        .a11y_hidden()
-        .child(panel)
+        .child(panel.live_region(LiveRegion::Polite))
 }
 
 #[cfg(test)]

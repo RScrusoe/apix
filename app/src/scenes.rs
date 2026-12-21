@@ -151,6 +151,14 @@ pub fn response_headers(s: &mut State) {
     s.tab = crate::state::Tab::Headers;
 }
 
+/// A reply cut at the client's body cap: the status row warns, and explains on hover.
+pub fn truncated_response(s: &mut State) {
+    success(s);
+    if let Some(Outcome::Done(reply)) = &mut s.outcome {
+        reply.response.body_truncated = true;
+    }
+}
+
 /// The cookies table with its row context menu open.
 pub fn response_cookies_menu(s: &mut State) {
     response_cookies(s);

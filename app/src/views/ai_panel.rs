@@ -12,6 +12,8 @@ use crate::redact;
 use crate::state::{Action, State};
 use crate::theme::{Theme, ai};
 
+use super::icons;
+
 pub fn view(s: &State, width: f32) -> El {
     let t = &s.theme;
     let content = col()
@@ -91,11 +93,28 @@ fn header(s: &State) -> El {
         )
         .child(
             row()
+                .key("ai-new-chat")
+                .role("button")
+                .label("New chat")
+                .help("New chat (⌥⌘J)")
+                .size(ai::HEADER_ACTION, ai::HEADER_ACTION)
+                .center()
+                .radius(t.radii.medium)
+                .hover(t.hover)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, t.focus_ring)
+                .child(icon(&icons::PLUS, ai::HEADER_ICON).color(t.text_muted))
+                .on_press_tx(|s, tx| {
+                    effects::dispatch(s, Action::Run(commands::CommandId::AiNewChat), tx)
+                }),
+        )
+        .child(
+            row()
                 .key("ai-close")
                 .role("button")
                 .label("Close AI panel")
                 .help("Close AI panel (⌘J)")
-                .size(26.0, 26.0)
+                .size(ai::HEADER_ACTION, ai::HEADER_ACTION)
                 .center()
                 .radius(t.radii.medium)
                 .hover(t.hover)
@@ -159,12 +178,7 @@ fn transcript(s: &State) -> El {
     let secrets = s.environments.secret_values();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let rows: Vec<El> = if s.ai.messages.is_empty() {
-        vec![
-            text("Ask about your saved APIs, or ask me to send one.")
-                .key("ai-empty")
-                .font(t.fonts.small)
-                .color(t.text_faint),
-        ]
+        vec![empty_transcript(s)]
     } else {
         s.ai.messages
             .iter()
@@ -181,6 +195,56 @@ fn transcript(s: &State) -> El {
         .padding(t.spacing.medium)
         .scroll(rune::ScrollSpec { stick_bottom: true })
         .children(rows)
+}
+
+/// The first-run state: one sentence and a few prompts that fill the composer, so an empty
+/// panel is a starting point rather than a blank.
+const STARTERS: [&str; 3] = [
+    "Find a request",
+    "Send this request",
+    "Explain this response",
+];
+
+fn empty_transcript(s: &State) -> El {
+    let t = &s.theme;
+    col()
+        .key("ai-empty")
+        .w_full()
+        .gap(t.spacing.small)
+        .child(
+            text("Ask about your saved APIs, or ask me to send one.")
+                .font(t.fonts.small)
+                .color(t.text_faint)
+                .wrap(),
+        )
+        .child(
+            row().flex_wrap().gap(t.spacing.x_small).children(
+                STARTERS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| starter_chip(s, index, label)),
+            ),
+        )
+}
+
+fn starter_chip(s: &State, index: usize, label: &'static str) -> El {
+    let t = &s.theme;
+    row()
+        .key(format!("ai-starter-{index}"))
+        .role("button")
+        .label(label)
+        .help(format!("Fill the composer: {label}"))
+        .h(ai::STARTER_CHIP_HEIGHT)
+        .px(t.spacing.small)
+        .center()
+        .radius(t.radii.pill)
+        .fill(t.surface_raised)
+        .border(t.metrics.hairline_border_width, t.border)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, t.focus_ring)
+        .child(text(label).font(t.fonts.small_medium).color(t.text_muted))
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::AiFill(label.to_string()), tx))
 }
 
 /// Text as it may be painted: credential-shaped values and environment secrets masked.

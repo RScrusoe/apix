@@ -246,6 +246,8 @@ pub struct Toast {
     pub remaining: Option<f64>,
     /// The pointer is over the toast, so the countdown must not run.
     pub hovered: bool,
+    /// Keyboard focus is inside the toast, so the countdown must not run either.
+    pub focused: bool,
 }
 
 impl Toast {
@@ -257,6 +259,7 @@ impl Toast {
             due: None,
             remaining: None,
             hovered: false,
+            focused: false,
         }
     }
 
@@ -413,6 +416,8 @@ pub struct State {
     pub folds: crate::fold::FoldState,
     /// The pointer is over the inline timing bar, so its breakdown is open.
     pub timing_hover: bool,
+    /// The pointer is over the "Truncated" badge, so its explanation is open.
+    pub truncated_hover: bool,
     /// Selection, sort and keyboard cursor of the response Headers table.
     pub response_headers_table: rune_kit::TableState,
     /// The same for the response Cookies table.
@@ -475,6 +480,7 @@ impl State {
             autosave: None,
             history: History::default(),
             history_menu: false,
+            truncated_hover: false,
             request_history: crate::request_history::RequestHistory::default(),
             request_history_open: false,
             request_history_query: TextEdit::new(""),
@@ -709,6 +715,10 @@ pub enum Action {
     AiToggle,
     AiSend,
     AiCancel,
+    /// Starts a fresh AI conversation: clears the transcript, session and errors.
+    AiNewChat,
+    /// A starter prompt: fills the composer with it.
+    AiFill(String),
     AiWidth(f32),
     AiWidthSettled,
     AiWidthReset,
@@ -743,6 +753,10 @@ pub enum Action {
     CopyErrorDetails(String),
     /// The pointer entered or left the toast; the countdown pauses while it is over it.
     ToastHover(bool),
+    /// Keyboard focus entered or left the toast; the countdown pauses while it is inside.
+    ToastFocus(bool),
+    /// The pointer entered or left the "Truncated" badge.
+    TruncatedHover(bool),
 }
 
 pub enum Effect {
@@ -1134,7 +1148,10 @@ fn import_postman(s: &mut State, result: Result<String, String>) -> Vec<Effect> 
 }
 
 pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
-    if !matches!(action, Action::Tick(_) | Action::ToastHover(_)) {
+    if !matches!(
+        action,
+        Action::Tick(_) | Action::ToastHover(_) | Action::ToastFocus(_) | Action::TruncatedHover(_)
+    ) {
         s.notice = None;
     }
     match action {
@@ -1936,6 +1953,16 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.ai.error = None;
             vec![Effect::AiSend { text }]
         }
+        Action::AiNewChat => {
+            s.ai.new_chat();
+            // End the live CLI session too: its context must not leak into the new chat.
+            vec![Effect::AiCancel]
+        }
+        Action::AiFill(text) => {
+            s.ai.input = TextEdit::new(&text);
+            s.ai.input.focused = true;
+            Vec::new()
+        }
         Action::AiWidth(width) => {
             s.ai.width = crate::ai::AiState::requested_width(width);
             Vec::new()
@@ -2019,19 +2046,34 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.notice = Some("Copied error details".into());
             vec![Effect::Copy(redact::redact(&text).into_owned())]
         }
-        Action::ToastHover(hovered) => toast_hover(s, hovered),
+        Action::ToastHover(hovered) => {
+            if let Some(toast) = &mut s.notice {
+                toast.hovered = hovered;
+            }
+            toast_pause(s)
+        }
+        Action::ToastFocus(focused) => {
+            if let Some(toast) = &mut s.notice {
+                toast.focused = focused;
+            }
+            toast_pause(s)
+        }
+        Action::TruncatedHover(hovered) => {
+            s.truncated_hover = hovered;
+            Vec::new()
+        }
     }
 }
 
-/// Freezes the toast countdown while the pointer is over it and resumes it with the time
-/// that was left. Nothing is scheduled while it is paused, so a hovered toast costs no wakes.
-fn toast_hover(s: &mut State, hovered: bool) -> Vec<Effect> {
+/// Freezes the toast countdown while the pointer is over it or keyboard focus is inside
+/// it, and resumes it with the time that was left. Nothing is scheduled while it is
+/// paused, so a hovered or focused toast costs no wakes.
+fn toast_pause(s: &mut State) -> Vec<Effect> {
     let now = (s.clock)() as f64;
     let Some(toast) = &mut s.notice else {
         return Vec::new();
     };
-    toast.hovered = hovered;
-    if hovered {
+    if toast.hovered || toast.focused {
         if let Some(due) = toast.due.take() {
             toast.remaining = Some((due - now).max(0.0));
         }
@@ -2386,6 +2428,7 @@ fn reply_from_history(entry: &crate::request_history::Entry) -> Reply {
             reason: String::new(),
             headers: entry.response_headers.clone(),
             body,
+            body_truncated: entry.body_truncated,
             timing: apix_core::Timing {
                 total: Duration::from_millis(entry.timing_ms),
                 ..Default::default()
@@ -2770,6 +2813,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         }
         CommandId::AiToggle => apply(s, Action::AiToggle),
         CommandId::AiCancel => apply(s, Action::AiCancel),
+        CommandId::AiNewChat => apply(s, Action::AiNewChat),
         CommandId::ResetRequestEditorHeight => apply(s, Action::RequestEditorHeightReset),
         CommandId::FoldAll => apply(s, Action::FoldAll),
         CommandId::UnfoldAll => apply(s, Action::UnfoldAll),
@@ -2820,6 +2864,7 @@ fn send(s: &mut State) -> Vec<Effect> {
     }
     s.next_request_id += 1;
     invalidate_response_find(s);
+    s.truncated_hover = false;
     let id = s.next_request_id;
     s.previous = match s.outcome.take() {
         Some(Outcome::Done(reply)) => Some(*reply),
@@ -3018,7 +3063,7 @@ fn toast_tick(s: &mut State) -> Vec<Effect> {
     let Some(toast) = &mut s.notice else {
         return Vec::new();
     };
-    if toast.hovered {
+    if toast.hovered || toast.focused {
         if let Some(due) = toast.due.take() {
             toast.remaining = Some((due - now).max(0.0));
         }
@@ -4596,5 +4641,41 @@ mod tests {
         HOVER_NOW.store(1006, Ordering::Relaxed);
         assert!(apply(&mut s, Action::Tick(1006.0)).is_empty());
         assert!(s.notice.is_none());
+    }
+
+    #[test]
+    fn a_focused_toast_action_keeps_its_deadline_frozen() {
+        use std::sync::atomic::Ordering;
+
+        HOVER_NOW.store(2000, Ordering::Relaxed);
+        let mut s = State {
+            clock: hover_clock,
+            notice: Some(
+                Toast::danger("Deleted “x”").with_action("Undo", Action::UndoDelete(Vec::new())),
+            ),
+            ..State::default()
+        };
+        apply(&mut s, Action::Tick(2000.0));
+        assert!(s.notice.as_ref().and_then(|toast| toast.due).is_some());
+
+        HOVER_NOW.store(2001, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::ToastFocus(true)).is_empty());
+        assert!(
+            s.notice.as_ref().and_then(|toast| toast.due).is_none(),
+            "focus inside the toast clears the deadline"
+        );
+
+        HOVER_NOW.store(2009, Ordering::Relaxed);
+        assert!(
+            apply(&mut s, Action::Tick(2009.0)).is_empty(),
+            "no wake is scheduled while the action has focus"
+        );
+        assert!(s.notice.is_some(), "a focused action must not expire");
+
+        let resumed = apply(&mut s, Action::ToastFocus(false));
+        assert!(
+            matches!(resumed.as_slice(), [Effect::WakeAfter(d)] if *d == Duration::from_secs(3)),
+            "leaving resumes the three seconds that were left"
+        );
     }
 }
