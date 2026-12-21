@@ -155,6 +155,14 @@ pub mod history {
     pub const MENU_WIDTH: f32 = 320.0;
 }
 
+pub mod request_history {
+    //! The global request history table's fixed columns: status, duration and age.
+
+    pub const STATUS_COLUMN: f32 = 36.0;
+    pub const TIME_COLUMN: f32 = 64.0;
+    pub const AGE_COLUMN: f32 = 64.0;
+}
+
 pub mod timing {
     //! The inline timing bar in the response status row, and the breakdown it opens on hover.
 

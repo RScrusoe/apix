@@ -7,7 +7,7 @@ use crate::effects;
 use crate::fmt;
 use crate::request_history::{cursor, matches};
 use crate::state::{Action, State};
-use crate::theme::alpha;
+use crate::theme::{alpha, request_history as columns};
 
 use super::{dismiss, hairline, overlay};
 
@@ -120,7 +120,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                 text(entry.status.to_string())
                     .font(t.fonts.pill)
                     .color(t.status_color(entry.status))
-                    .w(36.0),
+                    .w(columns::STATUS_COLUMN),
             )
             .child(
                 text(fmt::duration(std::time::Duration::from_millis(
@@ -128,13 +128,13 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                 )))
                 .font(t.fonts.numeric)
                 .color(t.text_muted)
-                .w(64.0),
+                .w(columns::TIME_COLUMN),
             )
             .child(
                 text(fmt::ago(now, entry.at))
                     .font(t.fonts.small)
                     .color(t.text_faint)
-                    .w(64.0),
+                    .w(columns::AGE_COLUMN),
             )
             // A press on the highlighted row reopens it; the first press only highlights.
             .on_press_tx(move |s: &mut State, tx| {

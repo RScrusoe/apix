@@ -93,6 +93,10 @@ pub fn inline_bar(s: &State, timing: &Timing, secure: bool) -> El {
         })
         .on_press_tx(|s, tx| effects::dispatch(s, Action::TimingToggle, tx))
         .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                effects::dispatch(s, Action::Dismiss, tx);
+                return true;
+            }
             if ev.key != Key::Enter {
                 return false;
             }
@@ -120,7 +124,7 @@ pub fn breakdown_layer(s: &State, layers: &mut Vec<El>) {
     if !(s.timing_hover || s.timing_open) {
         return;
     }
-    let Some(reply) = s.reply() else {
+    let Some(reply) = s.shown_reply() else {
         return;
     };
     let t = &s.theme;

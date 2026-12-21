@@ -238,7 +238,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     }
     if s.notice.is_some() {
-        layers.push(toast::view(s));
+        layers.push(toast::view(s, if ai_open { ai_width } else { 0.0 }));
     }
     if let Some(ghost) = sidebar::drag_ghost(s) {
         layers.push(ghost);

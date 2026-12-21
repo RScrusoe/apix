@@ -94,6 +94,11 @@ impl FoldSnapshot {
         index + self.index.hidden_above(index)
     }
 
+    /// The visible row that shows source line `line`, once it is not hidden.
+    pub fn row_of(&self, line: usize) -> usize {
+        line.saturating_sub(self.index.hidden_above(line))
+    }
+
     #[cfg(test)]
     pub fn collapsed(&self) -> &BTreeMap<usize, usize> {
         &self.index.collapsed
@@ -164,6 +169,22 @@ impl FoldState {
             }
         }
         index.rebuild();
+    }
+
+    /// Reopens every closed block hiding `line`, so a find hit inside one becomes visible.
+    /// Returns whether anything was reopened.
+    pub fn reveal(&mut self, document: &Document, line: usize) -> bool {
+        self.adopt(document);
+        let index = Arc::make_mut(&mut self.index);
+        let before = index.collapsed.len();
+        index
+            .collapsed
+            .retain(|start, end| !(*start < line && line <= *end));
+        if index.collapsed.len() == before {
+            return false;
+        }
+        index.rebuild();
+        true
     }
 
     /// Reopens every closed block.
@@ -350,6 +371,21 @@ mod tests {
         let snapshot = folds.snapshot_for(&document);
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot.get(0), Some(8));
+    }
+
+    #[test]
+    fn reveal_reopens_the_block_hiding_a_line() {
+        let document = json("{\n  \"a\": [\n    1,\n    2\n  ]\n}");
+        let mut folds = FoldState::default();
+        folds.toggle(&document, 0);
+        let snapshot = folds.snapshot_for(&document);
+        assert_eq!(snapshot.hidden(), 5);
+        assert_eq!(snapshot.row_of(0), 0);
+
+        assert!(folds.reveal(&document, 3));
+        assert!(folds.snapshot_for(&document).is_empty());
+        assert_eq!(folds.snapshot_for(&document).row_of(3), 3);
+        assert!(!folds.reveal(&document, 3), "nothing left to reopen");
     }
 
     #[test]

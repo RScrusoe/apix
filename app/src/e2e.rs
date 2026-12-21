@@ -1471,6 +1471,38 @@ fn folding_the_request_body_hides_lines_and_editing_opens_it_again() {
 }
 
 #[test]
+fn a_request_find_hit_inside_a_closed_block_unfolds_and_shows() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.state.draft.body.content_type = TextEdit::new("application/json");
+    h.rt.state.draft.body.raw = TextEdit::new(
+        "{\n  \"name\": \"Ada\",\n  \"tags\": [\n    \"math\",\n    \"code\"\n  ]\n}",
+    );
+    h.rt.invalidate();
+    h.settle();
+
+    h.click("body-fold-toggle");
+    h.click("request-fold-2");
+    assert!(
+        !h.any_text_contains("\"math\""),
+        "the array's lines are hidden"
+    );
+
+    h.chord('f');
+    h.type_text("math");
+    h.press(Key::Enter, Mods::default());
+    wait_for(&mut h, |h| {
+        h.rt.state.find.results_query.as_deref() == Some("math")
+            && h.rt.state.find.request_hits.len() == 1
+    });
+    assert!(
+        h.any_text_contains("\"math\""),
+        "the match's block reopens so the hit is visible"
+    );
+}
+
+#[test]
 fn cmd_f_searches_the_focused_body_and_switches_back_to_the_response() {
     let mut h = Harness::with_ok_reply();
     h.rt.state.request_tab = crate::request_editor::Tab::Body;
@@ -1541,6 +1573,49 @@ fn cmd_f_searches_the_focused_body_and_switches_back_to_the_response() {
             && h.rt.state.find.source == FindSource::Response
     });
     assert_eq!(h.rt.state.find.hits.len(), 2);
+}
+
+#[test]
+fn cmd_f_after_folding_the_request_and_clicking_the_response_searches_the_response() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.state.draft.body.content_type = TextEdit::new("application/json");
+    h.rt.state.draft.body.raw = TextEdit::new("{\n  \"name\": \"Ada\"\n}");
+    h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
+    h.rt.invalidate();
+    h.settle();
+
+    h.click("body-fold-toggle");
+    h.click("body");
+    h.chord('f');
+    assert_eq!(
+        h.rt.state.find.source,
+        FindSource::Response,
+        "⌘F follows the response, not the stale folded-request flag"
+    );
+}
+
+#[test]
+fn cmd_f_with_a_body_and_no_response_searches_the_request() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.state.draft.body.content_type = TextEdit::new("application/json");
+    h.rt.state.draft.body.raw = TextEdit::new("{\n  \"name\": \"Ada\"\n}");
+    h.rt.invalidate();
+    h.settle();
+
+    h.chord('l');
+    h.chord('f');
+    assert_eq!(
+        h.rt.state.find.source,
+        FindSource::Request,
+        "with no response, the body is the only thing to search"
+    );
+    h.type_text("Ada");
+    h.press(Key::Enter, Mods::default());
+    wait_for(&mut h, |h| h.rt.state.find.request_hits.len() == 1);
 }
 
 #[test]
@@ -1821,6 +1896,70 @@ fn tab_close_button_appears_on_hover() {
 }
 
 #[test]
+fn the_unsaved_dot_never_moves_the_close_button_and_scratch_tabs_stay_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    let warn = h.rt.state.theme.warn;
+    let dot = |h: &mut Harness| {
+        h.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("open-tab-dirty-0"))
+            .map(|e| e.fill)
+    };
+    assert_ne!(dot(&mut h), Some(warn), "a clean tab's dot slot is empty");
+
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.state.draft.body.mode = crate::request_editor::BodyMode::Raw;
+    h.rt.invalidate();
+    h.settle();
+    h.click("body-raw-field");
+    h.run_frames(10);
+    let before = rect_of(&mut h, "open-tab-close-0");
+
+    h.type_text("x");
+    assert!(
+        h.rt.state.draft.body.raw.text.contains('x'),
+        "the edit landed in the body, url is {:?}",
+        h.rt.state.url.text
+    );
+    assert_eq!(dot(&mut h), Some(warn), "a pending save shows the dot");
+    let after = rect_of(&mut h, "open-tab-close-0");
+    assert_eq!(
+        (after[1], after[2], after[3]),
+        (before[1], before[2], before[3]),
+        "the close target keeps its size and line"
+    );
+    assert!(
+        (after[0] - before[0]).abs() <= 0.5,
+        "the reserved dot slot never moves the close button: {before:?} vs {after:?}"
+    );
+
+    h.rt.update(|s, _| crate::sidebar::flush_autosave(s));
+    h.rt.invalidate();
+    h.settle();
+    assert_ne!(dot(&mut h), Some(warn), "saved, so the dot is empty");
+    let saved = rect_of(&mut h, "open-tab-close-0");
+    assert!(
+        (saved[0] - before[0]).abs() <= 0.5 && saved[1..] == before[1..],
+        "saving does not move the close button either: {before:?} vs {saved:?}"
+    );
+
+    h.chord('t');
+    h.type_text("example.com");
+    let scratch_dot = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("open-tab-dirty-1"))
+        .map(|e| e.fill);
+    assert_ne!(
+        scratch_dot,
+        Some(warn),
+        "a scratch tab has content, not unsaved changes"
+    );
+}
+
+#[test]
 fn many_tabs_stay_inside_the_window() {
     let mut h = Harness::with_ok_reply();
     for index in 0..8 {
@@ -1997,6 +2136,29 @@ fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// Checks every tablist in the tree: each direct child must be a tab, never a toggle or an
+/// action. Returns how many tablists it saw.
+fn assert_tablist_children_are_tabs(node: &serde_json::Value) -> usize {
+    let mut seen = 0;
+    if node["role"] == "tab-list" {
+        seen += 1;
+        let children = node["children"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for child in children {
+            assert_eq!(
+                child["role"], "tab",
+                "a tablist holds only tabs, found {child}"
+            );
+        }
+    }
+    for child in node["children"].as_array().into_iter().flatten() {
+        seen += assert_tablist_children_are_tabs(child);
+    }
+    seen
+}
+
 fn assert_snapshot(name: &str, scene: fn(&mut State)) {
     let mut h = Harness::with_ok_reply();
     scene(&mut h.rt.state);
@@ -2151,6 +2313,11 @@ fn tabs_many_scene_snapshot() {
 #[test]
 fn ai_panel_scene_snapshot() {
     assert_snapshot("ai-panel", scenes::ai_panel);
+}
+
+#[test]
+fn ai_panel_with_toast_scene_snapshot() {
+    assert_snapshot("ai-panel-with-toast", scenes::ai_panel_with_toast);
 }
 
 #[test]
@@ -2712,7 +2879,7 @@ fn hovering_the_truncated_badge_explains_the_cap() {
     h.rt.pointer_move(x + 4.0, y + 2.0);
     h.run_frames(30);
     assert!(h.has("truncated-card"), "hovering the badge opens the card");
-    assert!(h.any_text_contains("Raise the cap (Cmd-,)"));
+    assert!(h.any_text_contains("Raise the cap (⌘,)"));
     h.rt.pointer_move(0.0, 0.0);
     h.run_frames(30);
     assert!(!h.has("truncated-card"), "leaving the badge closes it");
@@ -2775,6 +2942,47 @@ fn tab_to_the_truncated_badge_and_space_or_enter_toggles_the_card() {
     assert!(!h.has("truncated-card"), "Enter closes it again");
     h.press(Key::Enter, Mods::default());
     assert!(h.has("truncated-card"), "Enter reopens it");
+}
+
+#[test]
+fn pinned_disclosures_close_on_escape_and_reset_when_the_reply_changes() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    if let Some(Outcome::Done(reply)) = &mut h.rt.state.outcome {
+        reply.response.body_truncated = true;
+    }
+    h.rt.invalidate();
+    h.settle();
+
+    tab_to(&mut h, "truncated-badge");
+    h.press(Key::Text(" ".into()), Mods::default());
+    assert!(h.has("truncated-card"));
+    h.press(Key::Escape, Mods::default());
+    assert!(!h.has("truncated-card"), "Escape closes a pinned card");
+
+    h.press(Key::Enter, Mods::default());
+    assert!(h.has("truncated-card"), "Enter pins it again");
+    h.rt.update(|s, tx| {
+        s.history.push(
+            crate::history::Entry::new(99, scenes::sample_reply(), false),
+            5,
+        );
+        effects::dispatch(s, crate::state::Action::HistorySelect(0), tx);
+    });
+    h.settle();
+    assert!(
+        !h.has("truncated-card"),
+        "a non-truncated reply drops the stale card"
+    );
+
+    tab_to(&mut h, "timing-bar");
+    h.press(Key::Text(" ".into()), Mods::default());
+    assert!(h.has("timing-breakdown"));
+    h.press(Key::Escape, Mods::default());
+    assert!(
+        !h.has("timing-breakdown"),
+        "Escape closes the pinned timing card"
+    );
 }
 
 #[test]
@@ -4352,6 +4560,30 @@ fn the_toast_is_announced_and_its_undo_is_in_the_accessibility_tree() {
 }
 
 #[test]
+fn an_action_toast_can_be_dismissed_without_running_its_action() {
+    let mut h = Harness::with_ok_reply();
+    scenes::toast_undo(&mut h.rt.state);
+    h.rt.invalidate();
+    h.settle();
+    assert!(h.has("notice-action"));
+    h.click("notice-close");
+    assert!(!h.has("notice-panel"), "the close button removes the toast");
+    assert!(h.rt.state.notice.is_none());
+}
+
+#[test]
+fn every_tablist_child_is_a_tab() {
+    let mut h = Harness::with_ok_reply();
+    send_sample(&mut h);
+    h.settle();
+    let tree = h.rt.accessibility_json();
+    assert!(
+        assert_tablist_children_are_tabs(&tree) >= 3,
+        "the open-request, request and response rows are tablists"
+    );
+}
+
+#[test]
 fn cmd_backspace_deletes_at_once_and_the_toast_undo_restores() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
@@ -4549,6 +4781,36 @@ fn opening_a_request_delivers_its_formatted_body_and_history() {
     assert_eq!(h.rt.state.draft.body.raw.text, "{\n  \"a\": 1\n}");
     assert_eq!(h.text_of("status"), "200");
     assert_eq!(h.rt.state.history.entries()[0].at, 7);
+}
+
+#[test]
+fn opening_an_unformatted_json_request_keeps_the_body_span_cache_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    let collection = dir.path().join("collections/Scratch");
+    let request = Request {
+        name: "ping".into(),
+        method: Method::Post,
+        url: "https://a.test/ping".into(),
+        body: apix_core::Body::Raw {
+            text: r#"{"a":1,"b":[2,3]}"#.into(),
+            content_type: "application/json".into(),
+        },
+        ..Request::default()
+    };
+    apix_store::save_request(&collection, std::path::Path::new("ping.toml"), &request).unwrap();
+    h.reload_workspace();
+    h.rt.state.request_tab = crate::request_editor::Tab::Body;
+    h.rt.invalidate();
+    h.settle();
+
+    open_ping_by_keyboard(&mut h);
+    wait_for(&mut h, |h| h.has("body-raw-field"));
+    assert!(h.rt.state.draft.body.raw.text.contains("{\n"));
+    assert!(
+        h.has("body-raw-input"),
+        "the Body tab renders the delivered text"
+    );
 }
 
 #[test]
@@ -5240,18 +5502,22 @@ fn the_notice_never_covers_the_send_button() {
         let mut h = Harness::with_size(State::default(), Arc::new(fake.clone()), fake, viewport);
         h.rt.update(|s, _| {
             s.notice = Some(crate::state::Toast::info("Pasted curl request"));
+            s.ai.open = true;
+            s.ai.width = crate::theme::ai::PANEL_WIDTH;
         });
         h.settle();
-        let send = rect_of(&mut h, "send");
-        let notice = rect_of(&mut h, "notice-panel");
-        let apart = notice[1] + notice[3] <= send[1]
-            || send[1] + send[3] <= notice[1]
-            || notice[0] + notice[2] <= send[0]
-            || send[0] + send[2] <= notice[0];
-        assert!(
-            apart,
-            "the notice {notice:?} covers Send {send:?} at {viewport:?}"
-        );
+        for key in ["send", "ai-send"] {
+            let button = rect_of(&mut h, key);
+            let notice = rect_of(&mut h, "notice-panel");
+            let apart = notice[1] + notice[3] <= button[1]
+                || button[1] + button[3] <= notice[1]
+                || notice[0] + notice[2] <= button[0]
+                || button[0] + button[2] <= notice[0];
+            assert!(
+                apart,
+                "the notice {notice:?} covers {key} {button:?} at {viewport:?}"
+            );
+        }
     }
 }
 
@@ -5701,6 +5967,29 @@ fn cmd_k_over_the_preferences_sheet_leaves_one_overlay_and_one_escape_closes_it(
     h.press(Key::Escape, Mods::default());
     assert!(!h.has("palette"));
     assert!(!h.has("preferences"), "one Escape closed the one overlay");
+}
+
+#[test]
+fn the_popup_stops_taking_enter_once_focus_moves_to_the_url() {
+    let mut h = Harness::with_ok_reply();
+    h.click("req-tab-body");
+    h.click("body-mode-select");
+    assert!(h.has("body-mode-menu-content"));
+    let mode = h.rt.state.draft.body.mode;
+
+    h.chord('l');
+    h.type_text("example.com/popup");
+    assert!(
+        !h.has("body-mode-menu-content"),
+        "Cmd-L closes the menu it left behind"
+    );
+    h.press(Key::Enter, Mods::default());
+
+    assert_eq!(h.fake.sent().len(), 1, "Enter in the URL sends");
+    assert_eq!(
+        h.rt.state.draft.body.mode, mode,
+        "the menu did not choose a row"
+    );
 }
 
 #[test]

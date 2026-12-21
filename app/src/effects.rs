@@ -59,6 +59,13 @@ pub fn run(s: &mut State, effects: Vec<Effect>, tx: &mut Tx) {
                 text,
             } => find_request(s, query, generation, text),
             Effect::ScrollToResponseLine(line) => tx.scroll_center(format!("l{line}")),
+            Effect::ScrollToRequestRow(row) => {
+                tx.scroll_center_in("request-body-view", format!("request-l{row}"))
+            }
+            Effect::ScrollToRequestLine(line) => tx.scroll_to_y(
+                "body-raw-scroll",
+                line as f32 * crate::theme::request_editor::RAW_BODY_LINE_HEIGHT,
+            ),
             Effect::AiSend { text } => send_ai(s, text),
             Effect::AiCancel => cancel_ai(s),
             Effect::LoadThemes => load_themes(s),

@@ -76,12 +76,6 @@ impl OpenTab {
         self.history = History::default();
     }
 
-    /// A cheap stand-in for `dirty`, for the tab chip drawn every frame: a parked tab bound
-    /// to a file was flushed before it was parked, so only unbound ones can hold edits.
-    pub fn unsaved(&self) -> bool {
-        self.open.is_none() && base_unsaved(&self.draft, &self.method, &self.url.text)
-    }
-
     /// Whether this parked tab holds edits its saved request does not have.
     pub fn dirty(&self) -> bool {
         match &self.open {
@@ -106,65 +100,10 @@ impl OpenTab {
     }
 }
 
-/// Whether an unbound tab has anything worth keeping: a method, URL, headers, auth or body.
-fn base_unsaved(draft: &Draft, method: &Method, url: &str) -> bool {
-    let headers = draft
-        .headers
-        .iter()
-        .any(|field| !field.name.text.trim().is_empty() || !field.value.text.trim().is_empty());
-    let params = draft
-        .params
-        .iter()
-        .any(|field| !field.name.text.is_empty() || !field.value.text.is_empty())
-        || draft
-            .path_params
-            .iter()
-            .any(|field| !field.value.text.is_empty());
-    let auth = match draft.auth.kind {
-        request_editor::AuthKind::None => false,
-        request_editor::AuthKind::Bearer => !draft.auth.token.text.is_empty(),
-        request_editor::AuthKind::Basic | request_editor::AuthKind::Digest => {
-            !draft.auth.username.text.is_empty() || !draft.auth.password.text.is_empty()
-        }
-        request_editor::AuthKind::ApiKey => {
-            !draft.auth.key.text.is_empty() || !draft.auth.value.text.is_empty()
-        }
-        request_editor::AuthKind::Jwt => !draft.auth.jwt_secret.text.is_empty(),
-        request_editor::AuthKind::Cookie => !draft.auth.cookie.text.is_empty(),
-    };
-    let body = match draft.body.mode {
-        request_editor::BodyMode::None => false,
-        request_editor::BodyMode::Raw => !draft.body.raw.text.is_empty(),
-        request_editor::BodyMode::Graphql => !draft.body.graphql_query.text.is_empty(),
-        request_editor::BodyMode::Form => draft
-            .body
-            .form
-            .iter()
-            .any(|field| !field.name.text.is_empty() || !field.value.text.is_empty()),
-        request_editor::BodyMode::Multipart => draft
-            .body
-            .parts
-            .iter()
-            .any(|part| !part.name.text.is_empty() || !part.value.text.is_empty()),
-        request_editor::BodyMode::Binary => !draft.body.binary_path.text.is_empty(),
-    };
-    *method != Method::Get
-        || !url.trim().is_empty()
-        || headers
-        || params
-        || auth
-        || body
-        || draft.body.mode != request_editor::BodyMode::None
-}
-
 /// Cheap unsaved check for the active chip: a bound tab's pending edits are the autosave
-/// queue, an unbound one's are its content.
+/// queue. A scratch tab has no saved state, so its content alone is not an unsaved change.
 pub fn active_unsaved(s: &State) -> bool {
-    if s.open.is_some() {
-        s.autosave.is_some()
-    } else {
-        base_unsaved(&s.draft, &s.method, &s.url.text)
-    }
+    s.open.is_some() && s.autosave.is_some()
 }
 
 /// Whether the active tab holds edits its saved request does not have.
@@ -506,7 +445,10 @@ pub fn reopen(s: &mut State) -> bool {
     };
     sidebar::flush_autosave(s);
     save_active(s);
-    if let Some(id) = tab.open.as_ref().map(OpenRequest::id)
+    // A clean duplicate just selects the tab already showing the request. A dirty one keeps
+    // its edits: discarding it would make Undo on "Closed unsaved tab" restore nothing.
+    if !tab.dirty()
+        && let Some(id) = tab.open.as_ref().map(OpenRequest::id)
         && let Some(index) = s
             .tabs
             .iter()
@@ -608,15 +550,60 @@ mod tests {
     fn a_parked_tab_is_dirty_only_when_it_holds_edits() {
         let mut tab = OpenTab::default();
         assert!(!tab.dirty());
-        assert!(!tab.unsaved());
         tab.url = TextEdit::new("https://a.test");
         assert!(tab.dirty());
-        assert!(tab.unsaved());
         tab.url = TextEdit::new("");
         tab.draft.body.mode = request_editor::BodyMode::Raw;
         tab.draft.body.raw = TextEdit::new("{}");
         assert!(tab.dirty(), "a body-only edit counts");
-        assert!(tab.unsaved());
+    }
+
+    #[test]
+    fn a_scratch_tab_with_content_is_not_marked_unsaved() {
+        let s = State {
+            url: TextEdit::new("https://a.test"),
+            ..State::default()
+        };
+        assert!(
+            !active_unsaved(&s),
+            "a scratch tab has no saved state, so content alone is not an unsaved change"
+        );
+    }
+
+    #[test]
+    fn reopening_a_dirty_duplicate_tab_keeps_its_edits() {
+        let saved = Request {
+            name: "ping".into(),
+            url: "https://a.test".into(),
+            ..Request::default()
+        };
+        let open = || OpenRequest {
+            collection: "Scratch".into(),
+            rel: "ping.toml".into(),
+            saved: saved.clone(),
+        };
+        let mut s = State {
+            tabs: vec![OpenTab::default()],
+            active_tab: 0,
+            open: Some(open()),
+            url: TextEdit::new("https://a.test"),
+            ..State::default()
+        };
+        let mut closed = OpenTab {
+            open: Some(open()),
+            ..OpenTab::default()
+        };
+        closed.draft.body.mode = request_editor::BodyMode::Raw;
+        closed.draft.body.raw = TextEdit::new("{\"edited\":true}");
+        s.closed_tabs.push(closed);
+
+        assert!(reopen(&mut s));
+        assert_eq!(
+            s.tabs.len(),
+            2,
+            "the dirty duplicate is kept, not discarded"
+        );
+        assert_eq!(s.draft.body.raw.text, "{\"edited\":true}");
     }
 
     #[test]

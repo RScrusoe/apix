@@ -99,6 +99,7 @@ fn main() {
             ("cheat-sheet", scenes::cheat_sheet),
             ("cheat-sheet-search", scenes::cheat_sheet_search),
             ("ai-panel", scenes::ai_panel),
+            ("ai-panel-with-toast", scenes::ai_panel_with_toast),
             ("ai-model-menu", scenes::ai_model_menu),
             ("ai-tool-open", scenes::ai_tool_open),
             ("ai-panel-light", scenes::ai_panel_light),

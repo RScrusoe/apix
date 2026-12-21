@@ -1042,7 +1042,7 @@ fn body(s: &State, editor_height: f32, pane_width: f32) -> El {
                             })
                             .child(
                                 text_input(&s.draft.body.raw, t.fonts.mono)
-                                    .key("input")
+                                    .key("body-raw-input")
                                     .w_full()
                                     // At least the visible area, so a click anywhere in
                                     // the box focuses it; taller text grows and scrolls.
@@ -1374,7 +1374,7 @@ fn graphql_editor(
                 )
                 .child(rune::auto_grow(
                     text_input(edit, t.fonts.mono)
-                        .key("input")
+                        .key(format!("{}-input", field.key))
                         .color(t.text)
                         .caret(t.text, t.selection)
                         .grow(1.0)
@@ -1773,6 +1773,45 @@ mod tests {
             request_body_spans(&s),
             fresh(&s, "text/html"),
             "a second call reuses the same spans"
+        );
+    }
+
+    #[test]
+    fn delivering_a_pretty_printed_body_invalidates_cached_spans() {
+        let mut s = raw_state(r#"{"a":1,"b":[2,3]}"#, "application/json");
+        let _ = request_body_spans(&s);
+        let stale = s.body_spans.borrow().cached_revision();
+
+        s.open = Some(crate::sidebar::OpenRequest {
+            collection: "Scratch".into(),
+            rel: "items.toml".into(),
+            saved: apix_core::Request::default(),
+        });
+        s.open_generation = 1;
+        let baseline_body = s.draft.body.clone();
+        let mut draft = crate::request_editor::Draft::default();
+        draft.body.mode = BodyMode::Raw;
+        draft.body.content_type = TextEdit::new("application/json");
+        draft.body.raw = TextEdit::new("{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}");
+        let loaded = crate::sidebar::LoadedRequest {
+            generation: 1,
+            draft,
+            baseline_body,
+            environments: crate::environment::EnvironmentSet::default(),
+            environment_path: None,
+            history: crate::history::History::default(),
+        };
+
+        assert!(crate::state::deliver_request_loaded(&mut s, loaded));
+        assert_ne!(
+            s.revision,
+            stale.expect("the first tokenization cached its revision"),
+            "the replaced body must not reuse the old spans"
+        );
+        assert_eq!(
+            request_body_spans(&s),
+            body_spans(&s.theme, &s.draft.body.raw.text, "application/json"),
+            "what is painted matches a fresh tokenization of the delivered text"
         );
     }
 

@@ -1,7 +1,7 @@
 //! A short-lived, non-modal notice with a tone and an optional action. Kept outside the
 //! response so errors, import notes and Undo are visible in every state.
 
-use rune::{Color, El, Key, LiveRegion, Tx, col, el, row, text};
+use rune::{Color, El, LiveRegion, Tx, col, el, row, text};
 
 use super::headers::{MAX_CELL_CHARS, capped};
 use crate::effects;
@@ -24,7 +24,9 @@ pub fn tone_color(tone: ToastTone, s: &State) -> Color {
     }
 }
 
-pub fn view(s: &State) -> El {
+/// `right_inset` keeps the notice clear of the AI panel when it is open: the layer is pinned
+/// to the window's bottom-right, and the panel owns that corner.
+pub fn view(s: &State, right_inset: f32) -> El {
     let t = &s.theme;
     let Some(toast) = &s.notice else {
         return el();
@@ -46,13 +48,6 @@ pub fn view(s: &State) -> El {
         )
         .on_hover_change(|s: &mut State, hovered: bool, tx: &mut Tx| {
             effects::dispatch(s, Action::ToastHover(hovered), tx)
-        })
-        // Keys reaching the panel mean focus is inside it: keep the countdown frozen. Tab
-        // leaves (the action is its only focusable), so it resumes at once.
-        .on_key(|s: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
-            let focused = !matches!(event.key, Key::Tab);
-            effects::dispatch(s, Action::ToastFocus(focused), tx);
-            false
         })
         .child(
             el().w(t.metrics.focus_ring_width)
@@ -81,7 +76,11 @@ pub fn view(s: &State) -> El {
                 .fill(tone.alpha(alpha::TONE_TINT))
                 .hover(tone.alpha(alpha::TONE_TINT_HOVER))
                 .focusable(true)
-                .focus_ring(2.0, 0.0, t.focus_ring)
+                .focus_ring(
+                    t.metrics.focus_ring_width,
+                    t.metrics.focus_ring_gap,
+                    t.focus_ring,
+                )
                 .child(text(label).font(t.fonts.small_medium).color(tone))
                 .on_press_tx(|s: &mut State, tx: &mut Tx| {
                     let action = s
@@ -94,6 +93,28 @@ pub fn view(s: &State) -> El {
                     }
                 }),
         );
+        // An action toast has no deadline, so it must always be closable.
+        panel = panel.child(
+            row()
+                .key("notice-close")
+                .role("button")
+                .label("Dismiss notice")
+                .px(t.spacing.x_small)
+                .py(t.spacing.x_small)
+                .center()
+                .radius(t.radii.small)
+                .hover(t.hover)
+                .focusable(true)
+                .focus_ring(
+                    t.metrics.focus_ring_width,
+                    t.metrics.focus_ring_gap,
+                    t.focus_ring,
+                )
+                .child(text("×").font(t.fonts.small).color(t.text_muted))
+                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    effects::dispatch(s, Action::ToastDismiss, tx)
+                }),
+        );
     }
     col()
         .key("notice-layer")
@@ -101,7 +122,7 @@ pub fn view(s: &State) -> El {
         .w_full()
         .h_full()
         .pb(t.spacing.large)
-        .pr(t.spacing.large)
+        .pr(t.spacing.large + right_inset)
         .justify_end()
         .items_end()
         .child(panel.live_region(LiveRegion::Polite))

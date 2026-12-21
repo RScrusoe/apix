@@ -307,6 +307,10 @@ fn truncated_badge(s: &State) -> El {
         })
         .on_press_tx(|s, tx| effects::dispatch(s, Action::TruncatedToggle, tx))
         .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if ev.key == rune::Key::Escape {
+                effects::dispatch(s, Action::Dismiss, tx);
+                return true;
+            }
             if ev.key != rune::Key::Enter {
                 return false;
             }
@@ -318,7 +322,11 @@ fn truncated_badge(s: &State) -> El {
 
 /// The explanation under the "Truncated" badge: the cap, and where to raise it.
 pub fn truncation_layer(s: &State, layers: &mut Vec<El>) {
-    if !(s.truncated_hover || s.truncated_open) {
+    if !(s.truncated_hover || s.truncated_open)
+        || !s
+            .shown_reply()
+            .is_some_and(|reply| reply.response.body_truncated)
+    {
         return;
     }
     let t = &s.theme;
@@ -346,9 +354,15 @@ pub fn truncation_layer(s: &State, layers: &mut Vec<El>) {
             .wrap(),
         )
         .child(
-            text("Raise the cap (Cmd-,)")
-                .font(t.fonts.small)
-                .color(t.text_faint),
+            text(format!(
+                "Raise the cap ({})",
+                commands::chord_labels(CommandId::Preferences)
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            ))
+            .font(t.fonts.small)
+            .color(t.text_faint),
         );
     layers.push(card.anchored(
         "truncated-badge",

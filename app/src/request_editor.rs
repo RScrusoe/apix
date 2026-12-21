@@ -31,6 +31,12 @@ impl BodySpans {
         }
         self.spans.clone()
     }
+
+    /// The revision the cached spans were built at; `None` before the first build.
+    #[cfg(test)]
+    pub fn cached_revision(&self) -> Option<u64> {
+        self.cached.as_ref().map(|(revision, _)| *revision)
+    }
 }
 
 #[cfg(test)]

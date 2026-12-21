@@ -134,7 +134,11 @@ fn header(s: &State) -> El {
                 .radius(t.radii.medium)
                 .hover(t.hover)
                 .focusable(true)
-                .focus_ring(2.0, 1.0, t.focus_ring)
+                .focus_ring(
+                    t.metrics.focus_ring_width,
+                    t.metrics.focus_ring_gap,
+                    t.focus_ring,
+                )
                 .child(icon(&icons::PLUS, ai::HEADER_ICON).color(t.text_muted))
                 .on_press_tx(|s, tx| {
                     effects::dispatch(s, Action::Run(commands::CommandId::AiNewChat), tx)
@@ -151,7 +155,11 @@ fn header(s: &State) -> El {
                 .radius(t.radii.medium)
                 .hover(t.hover)
                 .focusable(true)
-                .focus_ring(2.0, 1.0, t.focus_ring)
+                .focus_ring(
+                    t.metrics.focus_ring_width,
+                    t.metrics.focus_ring_gap,
+                    t.focus_ring,
+                )
                 .child(text("×").font(t.fonts.ui).color(t.text_muted))
                 .on_press_tx(|s, tx| effects::dispatch(s, Action::AiToggle, tx)),
         )
@@ -180,7 +188,11 @@ fn model_chip(s: &State) -> El {
         .fill(t.surface_raised)
         .hover(t.hover)
         .focusable(true)
-        .focus_ring(2.0, 1.0, t.focus_ring)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(icon(&CLAUDE, 13.0).color(t.text_muted))
         .child(
             text(s.ai.model_label())
@@ -274,7 +286,11 @@ fn starter_chip(s: &State, index: usize, label: &'static str) -> El {
         .border(t.metrics.hairline_border_width, t.border)
         .hover(t.hover)
         .focusable(true)
-        .focus_ring(2.0, 1.0, t.focus_ring)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(text(label).font(t.fonts.small_medium).color(t.text_muted))
         .on_press_tx(move |s, tx| effects::dispatch(s, Action::AiFill(label.to_string()), tx))
 }
@@ -374,7 +390,11 @@ fn tool_card(s: &State, index: usize, tool: &AiTool, secrets: &[&str]) -> El {
             .radius(t.radii.small)
             .hover(t.hover)
             .focusable(true)
-            .focus_ring(2.0, 1.0, t.focus_ring)
+            .focus_ring(
+                t.metrics.focus_ring_width,
+                t.metrics.focus_ring_gap,
+                t.focus_ring,
+            )
             .on_press_tx(move |s, tx| effects::dispatch(s, Action::AiToolToggle(id.clone()), tx));
     }
     card = card.child(title);
@@ -512,7 +532,11 @@ fn send_button(s: &State) -> El {
             t.accent.alpha(alpha::ACCENT_HOVER)
         })
         .focusable(true)
-        .focus_ring(2.0, 1.0, t.focus_ring)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(
             text(if thinking { "■" } else { "↑" })
                 .font(t.fonts.ui_medium)

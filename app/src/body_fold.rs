@@ -85,6 +85,11 @@ impl BodyFold {
     pub fn unfold_all(&self) {
         self.cache.borrow_mut().folds.unfold_all();
     }
+
+    /// Reopens the closed block hiding `line`, so a find hit inside it is shown.
+    pub fn reveal(&self, document: &Document, line: usize) -> bool {
+        self.cache.borrow_mut().folds.reveal(document, line)
+    }
 }
 
 #[cfg(test)]

@@ -896,7 +896,10 @@ pub fn dispatch(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     });
     if let Some(command) = hit {
         if command.id == CommandId::Find && !s.find.open {
-            s.find.return_to = tx.focused().map(str::to_string);
+            let focused = tx.focused().map(str::to_string);
+            s.find.return_to = focused.clone();
+            effects::dispatch(s, Action::FindOpen { focused }, tx);
+            return true;
         }
         effects::dispatch(s, Action::Run(command.id), tx);
         return true;
@@ -929,11 +932,7 @@ fn popup_len(s: &State) -> Option<usize> {
 }
 
 fn close_popup(s: &mut State) {
-    s.body_mode_menu = false;
-    s.content_type_menu = false;
-    s.content_type_header_menu = None;
-    s.ai.model_menu = false;
-    s.history_menu = false;
+    s.close_popups();
 }
 
 /// Runs the highlighted popup row through the same action its press runs.
@@ -966,19 +965,61 @@ fn choose_popup(s: &mut State, tx: &mut Tx) {
     }
 }
 
+/// The trigger key and element-key prefix of the open popup, if one is open.
+fn popup_keys(s: &State) -> Option<(String, &'static str)> {
+    if s.body_mode_menu {
+        Some(("body-mode-select".into(), "body-mode-menu"))
+    } else if s.content_type_menu {
+        Some(("body-content-type-select".into(), "content-type-menu"))
+    } else if let Some(index) = s.content_type_header_menu {
+        Some((
+            format!("header-content-type-suggest-{index}"),
+            "content-type-header-menu",
+        ))
+    } else if s.ai.model_menu {
+        Some(("ai-model-chip".into(), "ai-model-menu"))
+    } else if s.history_menu {
+        Some(("history-chip".into(), "history-menu"))
+    } else {
+        None
+    }
+}
+
+/// Whether the focused control belongs to the open popup (its trigger or its own layer):
+/// only then do plain arrows and Enter belong to the menu. After Cmd-L or Tab moves focus to
+/// a field, they belong to the field again.
+fn popup_owns_focus(s: &State, focused: Option<&str>) -> bool {
+    let Some(focused) = focused else {
+        return false;
+    };
+    popup_keys(s).is_some_and(|(trigger, prefix)| focused == trigger || focused.starts_with(prefix))
+}
+
 /// Up/Down/Home/End move the highlighted row of an open popup list, Enter runs it and Escape
 /// closes it. Returns whether the key was taken.
 fn route_popup(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(len) = popup_len(s).filter(|&len| len > 0) else {
         return false;
     };
+    if matches!(ev.key, rune::Key::Escape) {
+        close_popup(s);
+        return true;
+    }
+    if !popup_owns_focus(s, tx.focused()) {
+        return false;
+    }
+    // A command chord (or Tab) takes the keyboard away from the menu: close it and let the
+    // key run, so Cmd-L reaches the URL field instead of the next Enter choosing a row.
+    if ev.mods.cmd || matches!(ev.key, rune::Key::Tab) {
+        close_popup(s);
+        return false;
+    }
     match (&ev.key, ev.mods.alt, ev.mods.cmd, ev.mods.shift) {
         (rune::Key::Up, false, false, _) => s.popup_active = (s.popup_active + len - 1) % len,
         (rune::Key::Down, false, false, _) => s.popup_active = (s.popup_active + 1) % len,
         (rune::Key::Home, false, false, _) => s.popup_active = 0,
         (rune::Key::End, false, false, _) => s.popup_active = len - 1,
         (rune::Key::Enter, false, false, false) => choose_popup(s, tx),
-        (rune::Key::Escape, _, _, _) => close_popup(s),
         _ => return false,
     }
     true

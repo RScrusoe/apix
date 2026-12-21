@@ -284,8 +284,6 @@ pub struct Toast {
     pub remaining: Option<f64>,
     /// The pointer is over the toast, so the countdown must not run.
     pub hovered: bool,
-    /// Keyboard focus is inside the toast, so the countdown must not run either.
-    pub focused: bool,
 }
 
 impl Toast {
@@ -297,7 +295,6 @@ impl Toast {
             due: None,
             remaining: None,
             hovered: false,
-            focused: false,
         }
     }
 
@@ -654,6 +651,10 @@ impl State {
 #[derive(Clone)]
 pub enum Action {
     Run(CommandId),
+    /// Open find on a source chosen from where focus is right now.
+    FindOpen {
+        focused: Option<String>,
+    },
     FindNext,
     FindPrevious,
     FindClose,
@@ -862,8 +863,8 @@ pub enum Action {
     CopyErrorDetails(String),
     /// The pointer entered or left the toast; the countdown pauses while it is over it.
     ToastHover(bool),
-    /// Keyboard focus entered or left the toast; the countdown pauses while it is inside.
-    ToastFocus(bool),
+    /// A press on the toast's close button: an action toast has no deadline of its own.
+    ToastDismiss,
     /// The pointer entered or left the "Truncated" badge.
     TruncatedHover(bool),
     /// A press on the "Truncated" badge: pins its explanation open or closed.
@@ -906,6 +907,10 @@ pub enum Effect {
         text: String,
     },
     ScrollToResponseLine(usize),
+    /// Reveal a visible row of the folded request body.
+    ScrollToRequestRow(usize),
+    /// Reveal a line of the editable request body.
+    ScrollToRequestLine(usize),
     AiSend {
         text: String,
     },
@@ -1010,6 +1015,15 @@ impl State {
         sidebar::close_context_menu(self);
     }
 
+    /// Closes the popup lists anchored to controls (body mode, content type, model, history).
+    pub fn close_popups(&mut self) {
+        self.body_mode_menu = false;
+        self.content_type_menu = false;
+        self.content_type_header_menu = None;
+        self.ai.model_menu = false;
+        self.history_menu = false;
+    }
+
     /// Closes only the overlay drawn on top. Layers paint in `views::view`'s order, so this
     /// walks that order backwards: one Escape closes one thing.
     pub fn dismiss_topmost(&mut self) {
@@ -1027,6 +1041,10 @@ impl State {
             self.history_menu = false;
         } else if self.response_table_menu.is_some() {
             self.response_table_menu = None;
+        } else if self.truncated_open {
+            self.truncated_open = false;
+        } else if self.timing_open {
+            self.timing_open = false;
         } else if self.environment_menu {
             self.environment_menu = false;
         } else if self.sidebar.context_point.is_some() {
@@ -1352,7 +1370,6 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         action,
         Action::Tick(_)
             | Action::ToastHover(_)
-            | Action::ToastFocus(_)
             | Action::TruncatedHover(_)
             | Action::RequestLoaded(_)
     ) {
@@ -1361,6 +1378,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
     }
     match action {
         Action::Run(id) => run_command(s, id),
+        Action::FindOpen { focused } => open_find(s, find_source(s, focused.as_deref())),
         Action::FindNext => step_find(s, false),
         Action::FindPrevious => step_find(s, true),
         Action::FindClose => {
@@ -1404,10 +1422,7 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
                         Some((line, _)) => vec![Effect::ScrollToResponseLine(*line)],
                         None => Vec::new(),
                     },
-                    FindSource::Request => {
-                        select_request_hit(s);
-                        Vec::new()
-                    }
+                    FindSource::Request => reveal_request_hit(s),
                 }
             } else {
                 Vec::new()
@@ -2338,11 +2353,9 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             }
             toast_pause(s)
         }
-        Action::ToastFocus(focused) => {
-            if let Some(toast) = &mut s.notice {
-                toast.focused = focused;
-            }
-            toast_pause(s)
+        Action::ToastDismiss => {
+            s.notice = None;
+            Vec::new()
         }
         Action::TruncatedHover(hovered) => {
             s.truncated_hover = hovered;
@@ -2367,6 +2380,9 @@ pub(crate) fn deliver_request_loaded(s: &mut State, loaded: LoadedRequest) -> bo
     }
     if s.draft.body.same_content(&loaded.baseline_body) {
         s.draft.body = loaded.draft.body;
+        // The worker's pretty-printed body replaces the draft: cached highlight spans keyed
+        // on the revision must rebuild, or they paint at the old byte offsets.
+        s.touch();
     }
     // An environment picked or edited while the file was read is newer than the read.
     if s.environments.active.is_none() && s.environments.environments.is_empty() {
@@ -2386,9 +2402,8 @@ pub(crate) fn deliver_request_loaded(s: &mut State, loaded: LoadedRequest) -> bo
     true
 }
 
-/// Freezes the toast countdown while the pointer is over it or keyboard focus is inside
-/// it, and resumes it with the time that was left. Nothing is scheduled while it is
-/// paused, so a hovered or focused toast costs no wakes.
+/// Freezes the toast countdown while the pointer is over it and resumes it with the time
+/// that was left. Nothing is scheduled while it is paused, so a hovered toast costs no wakes.
 fn toast_pause(s: &mut State) -> Vec<Effect> {
     let now = (s.clock)() as f64;
     let Some(toast) = &mut s.notice else {
@@ -2397,7 +2412,7 @@ fn toast_pause(s: &mut State) -> Vec<Effect> {
     if toast.action.is_some() {
         return Vec::new();
     }
-    if toast.hovered || toast.focused {
+    if toast.hovered {
         if let Some(due) = toast.due.take() {
             toast.remaining = Some((due - now).max(0.0));
         }
@@ -2729,6 +2744,7 @@ fn reopen_request_history(s: &mut State, at: usize) {
     s.draft = Draft::from_request(&entry.request);
     s.previous = None;
     s.previous_open = false;
+    reset_inline_disclosures(s);
     s.outcome = Some(Outcome::Done(Box::new(reply_from_history(&entry))));
 }
 
@@ -2814,6 +2830,7 @@ pub fn show_history(s: &mut State, at: usize) {
     if let Some(entry) = s.history.select(at) {
         let reply = entry.reply();
         invalidate_response_find(s);
+        reset_inline_disclosures(s);
         s.previous = None;
         s.previous_open = false;
         s.outcome = Some(Outcome::Done(Box::new(reply)));
@@ -2824,10 +2841,20 @@ fn step_history(s: &mut State, older: bool) {
     if let Some(entry) = s.history.step(older) {
         let reply = entry.reply();
         invalidate_response_find(s);
+        reset_inline_disclosures(s);
         s.previous = None;
         s.previous_open = false;
         s.outcome = Some(Outcome::Done(Box::new(reply)));
     }
+}
+
+/// Closes the pinned timing and truncation disclosures: they describe one reply, so a newly
+/// shown reply starts with both closed.
+fn reset_inline_disclosures(s: &mut State) {
+    s.timing_hover = false;
+    s.timing_open = false;
+    s.truncated_hover = false;
+    s.truncated_open = false;
 }
 
 fn invalidate_response_find(s: &mut State) {
@@ -2846,19 +2873,40 @@ fn run_from_palette(s: &mut State, id: CommandId) -> Vec<Effect> {
 }
 
 /// Which body ⌘F searches: the request while its editor (or folded view) has focus, else the
-/// response.
-fn find_source(s: &State) -> FindSource {
-    let editing = s.draft.body.raw.focused
-        || s.draft.body.graphql_query.focused
-        || s.draft.body.graphql_variables.focused;
-    let folded = s.draft.body.fold.open
-        && s.request_tab == RequestTab::Body
-        && s.body_focus == FindSource::Request;
-    if editing || folded {
+/// response; with no response yet, a request body is the only thing there is to search.
+pub fn find_source(s: &State, focused: Option<&str>) -> FindSource {
+    if focused.is_some_and(focus_is_in_request_editor) {
+        return FindSource::Request;
+    }
+    if s.reply().is_some() {
+        return FindSource::Response;
+    }
+    let has_request_body = !s.draft.body.raw.text.trim().is_empty()
+        || !s.draft.body.graphql_query.text.trim().is_empty();
+    if has_request_body {
         FindSource::Request
     } else {
-        FindSource::Response
+        s.body_focus
     }
+}
+
+/// Whether `key` names a control of the request editor's body surfaces (editable or folded).
+fn focus_is_in_request_editor(key: &str) -> bool {
+    key.starts_with("body-")
+        || key.starts_with("graphql-")
+        || key.starts_with("request-body")
+        || key.starts_with("request-fold")
+        || key == "req-tab-body"
+}
+
+/// Opens find on `source`, or refocuses its query when it is already open.
+fn open_find(s: &mut State, source: FindSource) -> Vec<Effect> {
+    s.find.open = true;
+    s.find.source = source;
+    s.url.focused = false;
+    s.find.refocus();
+    s.find.invalidate_hits();
+    step_find(s, false)
 }
 
 /// Searches or steps the body find. The source was chosen when ⌘F opened; a query with no
@@ -2909,11 +2957,27 @@ fn step_find(s: &mut State, previous: bool) -> Vec<Effect> {
     };
     match s.find.source {
         FindSource::Response => vec![Effect::ScrollToResponseLine(s.find.hits[s.find.selected].0)],
-        FindSource::Request => {
-            select_request_hit(s);
-            Vec::new()
-        }
+        FindSource::Request => reveal_request_hit(s),
     }
+}
+
+/// Selects the current request-body hit and brings it on screen: in the folded view the block
+/// hiding it reopens and its row scrolls into view; the editable field scrolls to its line.
+fn reveal_request_hit(s: &mut State) -> Vec<Effect> {
+    let Some((line, _)) = s.find.hits.get(s.find.selected) else {
+        return Vec::new();
+    };
+    let line = *line;
+    select_request_hit(s);
+    if !s.draft.body.fold.open {
+        return vec![Effect::ScrollToRequestLine(line)];
+    }
+    let Some(document) = request_fold_document(s) else {
+        return Vec::new();
+    };
+    s.draft.body.fold.reveal(&document, line);
+    let row = s.draft.body.fold.snapshot(&document).row_of(line);
+    vec![Effect::ScrollToRequestRow(row)]
 }
 
 /// Selects the current request-body hit in the editable body, so Enter lands on a match.
@@ -2960,6 +3024,9 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         CommandId::PasteCurl => vec![Effect::PasteCurl],
         CommandId::Cancel => cancel(s),
         CommandId::FocusUrl => {
+            // The popup trigger keeps Rune's focus until the popup closes, so Enter would
+            // choose a menu row instead of reaching the URL field.
+            s.close_popups();
             s.sidebar.keys = false;
             let end = s.url.text.len();
             s.url.set_selection(0, end);
@@ -3029,12 +3096,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
                 s.find.refocus();
                 Vec::new()
             } else {
-                s.find.open = true;
-                s.find.source = find_source(s);
-                s.url.focused = false;
-                s.find.refocus();
-                s.find.invalidate_hits();
-                step_find(s, false)
+                open_find(s, find_source(s, None))
             }
         }
         CommandId::FindNext => step_find(s, false),
@@ -3473,7 +3535,7 @@ fn toast_tick(s: &mut State) -> Vec<Effect> {
         toast.due = None;
         return Vec::new();
     }
-    if toast.hovered || toast.focused {
+    if toast.hovered {
         if let Some(due) = toast.due.take() {
             toast.remaining = Some((due - now).max(0.0));
         }
@@ -5044,6 +5106,67 @@ mod tests {
         apply(&mut s, Action::FindNext);
     }
 
+    #[test]
+    fn delivering_a_pretty_printed_request_body_bumps_the_revision() {
+        let mut s = typed("https://api.test/items");
+        s.open = Some(OpenRequest {
+            collection: "Scratch".into(),
+            rel: "items.toml".into(),
+            saved: Request::default(),
+        });
+        s.open_generation = 7;
+        s.draft.body.mode = BodyMode::Raw;
+        s.draft.body.content_type = TextEdit::new("application/json");
+        s.draft.body.raw = TextEdit::new(r#"{"a":1}"#);
+        let baseline_body = s.draft.body.clone();
+        let before = s.revision;
+
+        let mut draft = Draft::default();
+        draft.body.mode = BodyMode::Raw;
+        draft.body.content_type = TextEdit::new("application/json");
+        draft.body.raw = TextEdit::new("{\n  \"a\": 1\n}");
+        let loaded = LoadedRequest {
+            generation: 7,
+            draft,
+            baseline_body,
+            environments: EnvironmentSet::default(),
+            environment_path: None,
+            history: History::default(),
+        };
+
+        assert!(deliver_request_loaded(&mut s, loaded));
+        assert_eq!(s.draft.body.raw.text, "{\n  \"a\": 1\n}");
+        assert_ne!(
+            s.revision, before,
+            "a replaced body invalidates the span cache keyed on the revision"
+        );
+    }
+
+    #[test]
+    fn find_follows_focus_then_the_surface_with_content() {
+        let mut s = typed("https://api.test/x");
+        s.draft.body.raw = TextEdit::new("{\"a\":1}");
+        assert_eq!(find_source(&s, Some("body-raw-input")), FindSource::Request);
+
+        s.outcome = Some(Outcome::Done(Box::new(reply("{}"))));
+        assert_eq!(
+            find_source(&s, Some("body")),
+            FindSource::Response,
+            "a non-body focus follows the response"
+        );
+
+        let empty = typed("https://api.test/x");
+        assert_eq!(find_source(&empty, Some("url")), FindSource::Response);
+
+        let mut body_only = typed("https://api.test/x");
+        body_only.draft.body.raw = TextEdit::new("{\"a\":1}");
+        assert_eq!(
+            find_source(&body_only, Some("url")),
+            FindSource::Request,
+            "with no response, the body is the only surface"
+        );
+    }
+
     static TOAST_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn toast_clock() -> u64 {
@@ -5144,9 +5267,9 @@ mod tests {
         );
 
         assert!(
-            apply(&mut s, Action::ToastFocus(true)).is_empty(),
-            "focusing the action schedules nothing either"
+            apply(&mut s, Action::ToastDismiss).is_empty(),
+            "closing the toast schedules nothing"
         );
-        assert!(s.notice.is_some());
+        assert!(s.notice.is_none(), "the close button dismisses it");
     }
 }

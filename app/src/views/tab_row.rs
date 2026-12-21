@@ -19,16 +19,20 @@ pub struct TabSpec {
 
 /// A tab row of `specs`, with `trailing` (the environment chip, the wrap toggle) at its end.
 pub fn bar(t: &Theme, key: &str, specs: Vec<TabSpec>, trailing: Option<El>) -> El {
+    let tabs = row()
+        .role("tablist")
+        .gap(t.spacing.x_small)
+        .center_y()
+        .children(specs.into_iter().map(|spec| tab(t, spec)));
     let mut bar = row()
         .key(key)
-        .role("tablist")
         .focus_group()
         .w_full()
         .h(tabs::HEIGHT)
         .gap(t.spacing.x_small)
         .px(t.spacing.medium)
         .center_y()
-        .children(specs.into_iter().map(|spec| tab(t, spec)));
+        .child(tabs);
     if let Some(trailing) = trailing {
         bar = bar.child(el().grow(1.0)).child(trailing);
     }

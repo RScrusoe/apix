@@ -635,6 +635,12 @@ pub fn ai_panel_light(s: &mut State) {
     use_light(s);
 }
 
+/// The AI panel open with a notice in the corner: the notice must stay clear of its Send.
+pub fn ai_panel_with_toast(s: &mut State) {
+    ai_panel(s);
+    s.notice = Some(crate::state::Toast::success("Copied response body"));
+}
+
 pub fn preferences_light(s: &mut State) {
     preferences(s);
     use_light(s);

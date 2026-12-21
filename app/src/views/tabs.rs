@@ -20,7 +20,6 @@ pub fn view(s: &State, clearance: Clearance) -> El {
     let titles = tab_titles(s);
     let mut strip = row()
         .key("open-tabs")
-        .role("tablist")
         .focus_group()
         .w_full()
         .h(size::TAB_STRIP_HEIGHT)
@@ -30,10 +29,19 @@ pub fn view(s: &State, clearance: Clearance) -> El {
         .gap(t.spacing.x_small)
         .center_y()
         .child(sidebar_toggle(s));
+    let mut chips = row()
+        .role("tablist")
+        .gap(t.spacing.x_small)
+        .center_y()
+        .min_w(0.0)
+        .shrink();
     for (index, tab) in s.tabs.iter().enumerate() {
-        strip = strip.child(chip(s, index, tab, &titles[index]));
+        chips = chips.child(chip(s, index, tab, &titles[index]));
     }
-    strip = strip.child(add_button(s)).child(el().grow(1.0));
+    strip = strip
+        .child(chips)
+        .child(add_button(s))
+        .child(el().grow(1.0));
     if s.prefs.ai_disabled {
         strip
     } else {
@@ -123,11 +131,7 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
         tab.identity()
     };
     let method_color = t.method_color(method);
-    let dirty = if active {
-        tabs::active_unsaved(s)
-    } else {
-        tab.unsaved()
-    };
+    let dirty = active && tabs::active_unsaved(s);
     let mut chip = row()
         .key(format!("open-tab-{index}"))
         .role("tab")
@@ -175,18 +179,21 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
                 .min_w(0.0)
                 .truncate(),
         );
-    if dirty {
-        chip = chip.child(
-            el().key(format!("open-tab-dirty-{index}"))
-                .size(size::TAB_DIRTY_DOT, size::TAB_DIRTY_DOT)
-                .radius(size::TAB_DIRTY_DOT / 2.0)
-                .fill(t.warn)
-                .a11y_hidden(),
-        );
-    }
     chip = chip
         .child(close_button(s, index, active))
         .on_press_tx(move |s, tx| effects::dispatch(s, Action::OpenTabSelect(index), tx));
+    // A reserved slot after the close button: toggling it never moves the close target.
+    chip = chip.child(
+        el().key(format!("open-tab-dirty-{index}"))
+            .size(size::TAB_DIRTY_DOT, size::TAB_DIRTY_DOT)
+            .radius(size::TAB_DIRTY_DOT / 2.0)
+            .fill(if dirty {
+                t.warn
+            } else {
+                t.bg.alpha(alpha::TRANSPARENT)
+            })
+            .a11y_hidden(),
+    );
     if active {
         chip = chip
             .border(t.metrics.hairline_border_width, t.border)
