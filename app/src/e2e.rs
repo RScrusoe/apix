@@ -1436,6 +1436,37 @@ fn request_tabs_are_created_switched_and_closed_by_keyboard() {
 }
 
 #[test]
+fn closing_a_dirty_unsaved_tab_asks_or_keeps_it() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('t');
+    h.type_text("https://two.test");
+    assert_eq!(h.rt.state.tabs.len(), 2);
+    h.chord('w');
+    assert_eq!(h.rt.state.tabs.len(), 1, "the tab closes");
+    assert_eq!(
+        h.rt.state.closed_tabs.len(),
+        1,
+        "but its unsaved edits are kept"
+    );
+    assert!(h.has("notice-action"), "and the toast offers Undo");
+    h.press(Key::Command('t'), cmd_shift());
+    assert_eq!(h.rt.state.tabs.len(), 2);
+    assert_eq!(h.rt.state.url.text, "https://two.test");
+}
+
+#[test]
+fn closing_a_clean_tab_does_not_ask() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('t');
+    h.chord('w');
+    assert_eq!(h.rt.state.tabs.len(), 1);
+    assert!(
+        h.rt.state.notice.is_none(),
+        "nothing unsaved, nothing to ask"
+    );
+}
+
+#[test]
 fn the_active_open_request_tab_stands_out_from_the_inactive_ones() {
     let mut h = Harness::with_ok_reply();
     h.chord('t');
@@ -2708,7 +2739,7 @@ fn press_all(h: &mut Harness, keys: &[(Key, Mods)]) {
 }
 
 fn open_ping_by_keyboard(h: &mut Harness) {
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     press_all(h, &[plain(Key::Down), plain(Key::Enter)]);
 }
 
@@ -2812,7 +2843,7 @@ fn an_empty_workspace_shows_the_hint_with_its_chords() {
 fn sidebar_keys_navigate_expand_and_enter_opens_a_request_into_the_editor() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     assert!(h.rt.state.sidebar.keys);
     assert_eq!(h.rt.state.sidebar.tree.cursor(), Some("Scratch"));
 
@@ -2847,21 +2878,82 @@ fn clicking_a_request_opens_it_and_highlights_the_active_row() {
 }
 
 #[test]
-fn cmd_2_returns_focus_to_the_url_bar_and_typing_edits_the_url() {
+fn cmd_l_returns_focus_to_the_url_bar_and_typing_edits_the_url() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
-    h.chord('2');
+    h.chord('l');
     assert!(!h.rt.state.sidebar.keys);
     h.type_text("x");
     assert!(h.rt.state.url.text.contains('x'));
 }
 
 #[test]
+fn cmd_shift_1_focuses_the_sidebar() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    h.press(Key::Command('1'), cmd_shift());
+    assert!(h.rt.state.sidebar.keys);
+}
+
+#[test]
+fn cmd_number_switches_tabs() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('t');
+    h.type_text("https://two.test");
+    h.chord('1');
+    assert_eq!(h.rt.state.active_tab, 0);
+    h.chord('2');
+    assert_eq!(h.rt.state.active_tab, 1);
+    assert_eq!(h.rt.state.url.text, "https://two.test");
+}
+
+#[test]
+fn cmd_shift_t_reopens_a_closed_tab() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('t');
+    h.type_text("https://two.test");
+    h.chord('w');
+    assert_eq!(h.rt.state.tabs.len(), 1);
+    h.press(Key::Command('t'), cmd_shift());
+    assert_eq!(h.rt.state.tabs.len(), 2);
+    assert_eq!(h.rt.state.url.text, "https://two.test");
+}
+
+#[test]
+fn new_tab_focuses_the_url_bar() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('t');
+    assert!(h.rt.state.url.focused);
+    h.type_text("https://typed.test");
+    assert_eq!(h.rt.state.url.text, "https://typed.test");
+    h.click("open-tab-add");
+    assert!(h.rt.state.url.focused, "the + button focuses it too");
+}
+
+#[test]
+fn switching_tabs_during_a_send_says_why() {
+    let mut h = Harness::new(FakeTransport::deferred());
+    h.chord('t');
+    h.type_text("https://two.test");
+    h.chord('1');
+    h.chord('l');
+    h.type_text("https://one.test");
+    h.press(Key::Enter, cmd());
+    assert!(h.rt.state.is_sending());
+    h.chord('2');
+    assert_eq!(h.rt.state.active_tab, 0, "the sending tab stays active");
+    assert_eq!(
+        h.text_of("notice"),
+        "Cancel the running request before switching tabs"
+    );
+}
+
+#[test]
 fn cmd_n_creates_a_request_in_rename_and_enter_commits_the_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.chord('n');
     assert!(h.rt.state.sidebar.rename.is_some());
     assert!(h.has("rename-input"));
@@ -2877,7 +2969,7 @@ fn cmd_n_creates_a_request_in_rename_and_enter_commits_the_name() {
 fn cmd_shift_n_creates_a_folder_and_escape_keeps_its_default_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.press(Key::Command('n'), cmd_shift());
     assert!(h.rt.state.sidebar.rename.is_some());
     h.press(Key::Escape, Mods::default());
@@ -2897,7 +2989,7 @@ fn f2_renames_the_selected_request_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.press(Key::Function(2), Mods::default());
     assert!(h.rt.state.sidebar.rename.is_some());
     h.press(Key::Command('a'), cmd());
@@ -3006,13 +3098,13 @@ fn a_selected_collection_responds_to_the_rename_duplicate_and_delete_chords() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
 
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.rt.state.sidebar.tree.select("Scratch");
     h.press(Key::Function(2), Mods::default());
     assert!(h.has("rename-input"), "F2 renames a collection");
     h.press(Key::Escape, Mods::default());
 
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.rt.state.sidebar.tree.select("Scratch");
     h.press(
         Key::Command('d'),
@@ -3025,7 +3117,7 @@ fn a_selected_collection_responds_to_the_rename_duplicate_and_delete_chords() {
     );
     assert!(dir.path().join("collections/scratch-copy").exists());
 
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.rt.state.sidebar.tree.select("Scratch");
     h.press(Key::Backspace, cmd());
     assert!(!dir.path().join("collections/Scratch/ping.toml").exists());
@@ -3049,7 +3141,7 @@ fn the_context_menu_lists_each_rows_shortcut() {
 fn cmd_shift_d_duplicates_the_selected_item() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.rt.state.sidebar.tree.select("Scratch/ping.toml");
     h.press(
         Key::Command('d'),
@@ -3802,7 +3894,7 @@ fn undo_toast_restores_deleted_request() {
     open_ping_by_keyboard(&mut h);
     let file = dir.path().join("collections/Scratch/ping.toml");
 
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.press(Key::Backspace, cmd());
     assert!(!file.exists(), "the request moves to Trash at once");
     assert_eq!(h.text_of("notice"), "Deleted “ping”");
@@ -3819,7 +3911,7 @@ fn cmd_backspace_deletes_at_once_and_the_toast_undo_restores() {
     open_ping_by_keyboard(&mut h);
     let file = dir.path().join("collections/Scratch/ping.toml");
 
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.press(Key::Backspace, cmd());
     assert!(!file.exists(), "delete is immediate");
     assert_eq!(h.text_of("notice"), "Deleted “ping”");
@@ -3849,11 +3941,28 @@ fn cmd_backspace_deletes_at_once_and_the_toast_undo_restores() {
 }
 
 #[test]
+fn enter_on_empty_trash_confirm_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    h.press(Key::Command('1'), cmd_shift());
+    h.press(Key::Backspace, cmd());
+    h.press(Key::Backspace, cmd_shift());
+    assert!(h.has("trash"));
+    h.click("trash-empty-all");
+    assert!(h.has("confirm-delete"));
+    h.press(Key::Enter, Mods::default());
+    assert!(!h.has("confirm-delete"), "Enter takes the safe choice");
+    h.press(Key::Backspace, cmd_shift());
+    assert!(h.has("trash-restore-0"), "the trashed item survived");
+}
+
+#[test]
 fn sidebar_chords_do_not_fire_while_typing_in_the_url_bar() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
-    h.chord('2');
+    h.chord('l');
     let before = h.rt.state.sidebar.tree.visible_len();
     h.press(Key::Backspace, cmd());
     assert!(
@@ -3869,7 +3978,7 @@ fn sending_records_history_and_cmd_brackets_step_through_it() {
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
     for _ in 0..3 {
-        h.chord('2');
+        h.chord('l');
         h.press(Key::Enter, cmd());
     }
     assert_eq!(h.rt.state.history.len(), 3);
@@ -3907,7 +4016,7 @@ fn escape_closes_the_history_menu() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
-    h.chord('2');
+    h.chord('l');
     h.press(Key::Enter, cmd());
     h.click("history-chip");
     assert!(h.has("history-menu-content"));
@@ -3921,7 +4030,7 @@ fn the_history_menu_opens_from_the_chip_and_selecting_an_entry_shows_it() {
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
     for _ in 0..2 {
-        h.chord('2');
+        h.chord('l');
         h.press(Key::Enter, cmd());
     }
     h.click("history-chip");
@@ -3936,7 +4045,7 @@ fn history_survives_reopening_the_request_and_loads_only_then() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
-    h.chord('2');
+    h.chord('l');
     h.press(Key::Enter, cmd());
     let history_file = Paths::under(dir.path()).history_file("Scratch", "ping.toml");
     assert!(history_file.exists());
@@ -3963,7 +4072,7 @@ fn preferences_open_by_chord_and_changing_the_count_trims_histories() {
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
     for _ in 0..4 {
-        h.chord('2');
+        h.chord('l');
         h.press(Key::Enter, cmd());
     }
     assert_eq!(h.rt.state.history.len(), 4);
@@ -4006,7 +4115,7 @@ fn edits_to_an_open_request_autosave_after_a_pause() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
-    h.chord('2');
+    h.chord('l');
     h.type_text("/v2");
     let file = dir.path().join("collections/Scratch/ping.toml");
     assert!(!fs::read_to_string(&file).unwrap().contains("/v2"));
@@ -4111,7 +4220,7 @@ fn request_header_rows_are_editable_and_travel_with_the_request() {
     h.click("header-value-0");
     h.type_text("abc");
     assert_eq!(h.rt.state.draft.headers[0].value.text, "abc");
-    h.chord('2');
+    h.chord('l');
     h.press(Key::Enter, cmd());
     let sent = h.fake.sent();
     assert!(
@@ -4137,7 +4246,7 @@ fn disabled_header_is_not_sent() {
     h.type_text("abc");
     h.click("header-enabled-0");
     assert!(!h.rt.state.draft.headers[0].enabled);
-    h.chord('2');
+    h.chord('l');
     h.press(Key::Enter, cmd());
     let sent = h.fake.sent();
     assert!(
@@ -4411,6 +4520,33 @@ fn env_rename_inline() {
 }
 
 #[test]
+fn deleting_an_environment_offers_undo() {
+    let mut h = Harness::with_ok_reply();
+    two_environments(&mut h);
+    h.press(Key::Command('e'), cmd());
+    h.click("environment-remove");
+    assert_eq!(h.rt.state.environments.active, None);
+    assert!(
+        !h.rt
+            .state
+            .environments
+            .environments
+            .iter()
+            .any(|env| env.name == "Local")
+    );
+    assert!(h.has("notice-action"), "the toast offers Undo");
+    h.click("notice-action");
+    assert_eq!(h.rt.state.environments.active.as_deref(), Some("Local"));
+    assert!(
+        h.rt.state
+            .environments
+            .environments
+            .iter()
+            .any(|env| env.name == "Local")
+    );
+}
+
+#[test]
 fn zoom_chords_step_up_down_and_reset_the_window_scale() {
     let mut h = Harness::with_ok_reply();
     assert_eq!(h.rt.state.zoom, crate::zoom::DEFAULT);
@@ -4560,7 +4696,7 @@ fn overlay_footers_stay_inside_the_window() {
 fn new_request_lands_inside_the_selected_folder() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     press_all(&mut h, &[plain(Key::Down), plain(Key::Down)]);
     assert_eq!(h.rt.state.sidebar.tree.cursor(), Some("Scratch/users"));
     h.chord('n');
@@ -4585,7 +4721,7 @@ fn new_request_lands_inside_the_selected_folder() {
 fn collapse_all_folds_every_open_folder() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = Harness::in_workspace(dir.path());
-    h.chord('1');
+    h.press(Key::Command('1'), cmd_shift());
     h.press(Key::Down, Mods::default());
     h.press(Key::Down, Mods::default());
     h.press(Key::Right, Mods::default());
@@ -4696,6 +4832,24 @@ fn request_history_is_newest_first() {
 }
 
 #[test]
+fn clearing_history_offers_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::in_workspace(dir.path());
+    open_ping_by_keyboard(&mut h);
+    for _ in 0..2 {
+        h.chord('l');
+        h.press(Key::Enter, cmd());
+    }
+    assert_eq!(h.rt.state.request_history.len(), 2);
+    h.press(Key::Command('h'), cmd_shift());
+    h.click("request-history-clear");
+    assert_eq!(h.rt.state.request_history.len(), 0);
+    assert!(h.has("notice-action"), "the toast offers Undo");
+    h.click("notice-action");
+    assert_eq!(h.rt.state.request_history.len(), 2);
+}
+
+#[test]
 fn request_history_arrows_scroll_the_selected_row_into_view() {
     let mut h = Harness::with_ok_reply();
     for i in 0..15u64 {
@@ -4754,7 +4908,7 @@ fn reopening_from_the_global_request_history_restores_the_response() {
     let mut h = Harness::in_workspace(dir.path());
     open_ping_by_keyboard(&mut h);
     for _ in 0..2 {
-        h.chord('2');
+        h.chord('l');
         h.press(Key::Enter, cmd());
     }
     h.press(Key::Command('h'), cmd_shift());

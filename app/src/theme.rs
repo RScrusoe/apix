@@ -80,6 +80,8 @@ pub mod request_editor {
     pub const TAB_TITLE_MAX_CHARS: usize = 28;
     pub const TAB_CLOSE_SIZE: f32 = 18.0;
     pub const TAB_ADD_SIZE: f32 = 24.0;
+    /// The unsaved-edits dot beside a tab's title.
+    pub const TAB_DIRTY_DOT: f32 = 6.0;
     pub const ICON_BUTTON: f32 = 26.0;
     pub const CHECKBOX: f32 = 20.0;
     pub const INPUT_HEIGHT: f32 = 28.0;

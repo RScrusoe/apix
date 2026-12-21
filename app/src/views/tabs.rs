@@ -120,6 +120,11 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
         tab.identity()
     };
     let method_color = t.method_color(method);
+    let dirty = if active {
+        tabs::active_unsaved(s)
+    } else {
+        tab.unsaved()
+    };
     let mut chip = row()
         .key(format!("open-tab-{index}"))
         .role("tab")
@@ -165,7 +170,17 @@ fn chip(s: &State, index: usize, tab: &OpenTab, title: &str) -> El {
                 .max_w(size::TAB_TITLE_MAX_WIDTH)
                 .min_w(0.0)
                 .truncate(),
-        )
+        );
+    if dirty {
+        chip = chip.child(
+            el().key(format!("open-tab-dirty-{index}"))
+                .size(size::TAB_DIRTY_DOT, size::TAB_DIRTY_DOT)
+                .radius(size::TAB_DIRTY_DOT / 2.0)
+                .fill(t.warn)
+                .a11y_hidden(),
+        );
+    }
+    chip = chip
         .child(close_button(s, index, active))
         .on_press_tx(move |s, tx| effects::dispatch(s, Action::OpenTabSelect(index), tx));
     if active {

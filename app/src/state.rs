@@ -407,6 +407,8 @@ pub struct State {
     /// Every open request tab; the active one's session is the fields above.
     pub tabs: Vec<OpenTab>,
     pub active_tab: usize,
+    /// Tabs closed recently, newest last, so ⌘⇧T can bring them back.
+    pub closed_tabs: Vec<OpenTab>,
     /// Closed blocks of the response body currently shown.
     pub folds: crate::fold::FoldState,
     /// The pointer is over the inline timing bar, so its breakdown is open.
@@ -500,6 +502,7 @@ impl State {
             themes_loaded: false,
             tabs: vec![OpenTab::default()],
             active_tab: 0,
+            closed_tabs: Vec::new(),
             folds: crate::fold::FoldState::default(),
             timing_hover: false,
             response_headers_table: rune_kit::TableState::new().key("headers"),
@@ -568,6 +571,7 @@ pub enum Action {
     OpenTabNew,
     OpenTabClose(usize),
     OpenTabSelect(usize),
+    ReopenTab,
     SetMethod(Method),
     MethodMenu(bool),
     MethodMenuMove(isize),
@@ -677,6 +681,13 @@ pub enum Action {
     TrashEmpty,
     /// Puts trashed entries back where they came from (the undo toast's action).
     UndoDelete(Vec<crate::trash::TrashEntry>),
+    /// Puts a deleted environment back, at its old place and active again.
+    UndoEnvironmentRemove {
+        index: usize,
+        environment: crate::environment::Environment,
+    },
+    /// Restores the request history a Clear wiped.
+    UndoRequestHistoryClear(crate::request_history::RequestHistory),
     /// Asks before emptying Trash for good.
     TrashEmptyAsk,
     EnvironmentSelect(String),
@@ -1203,8 +1214,9 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Action::OpenTabSelect(index) => {
-            tabs::select(s, index);
+        Action::OpenTabSelect(index) => switch_tab(s, index),
+        Action::ReopenTab => {
+            tabs::reopen(s);
             Vec::new()
         }
         Action::SetMethod(method) => {
@@ -1658,8 +1670,16 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         }
         Action::RequestHistoryClear => {
             ensure_request_history(s);
+            let cleared = s.request_history.clone();
             s.request_history.clear();
+            s.request_history_selected = None;
             save_request_history(s);
+            if !cleared.is_empty() {
+                s.notice = Some(
+                    Toast::warning("Cleared request history")
+                        .with_action("Undo", Action::UndoRequestHistoryClear(cleared)),
+                );
+            }
             Vec::new()
         }
         Action::SetRequestHistoryKept(n) => {
@@ -1707,6 +1727,20 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::UndoDelete(entries) => undo_delete(s, entries),
+        Action::UndoEnvironmentRemove { index, environment } => {
+            let name = environment.name.clone();
+            let at = index.min(s.environments.environments.len());
+            s.environments.environments.insert(at, environment);
+            s.environments.active = Some(name);
+            sync_environment_rows(s);
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::UndoRequestHistoryClear(history) => {
+            s.request_history = history;
+            save_request_history(s);
+            Vec::new()
+        }
         Action::EnvironmentMenu(open) => {
             s.environment_editor = open;
             s.environment_menu = false;
@@ -1765,10 +1799,22 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             let Some(active) = s.environments.active.clone() else {
                 return Vec::new();
             };
-            s.environments.environments.retain(|env| env.name != active);
+            let Some(index) = s
+                .environments
+                .environments
+                .iter()
+                .position(|env| env.name == active)
+            else {
+                return Vec::new();
+            };
+            let environment = s.environments.environments.remove(index);
             s.environments.active = None;
             sync_environment_rows(s);
             persist_environments(s);
+            s.notice = Some(
+                Toast::warning(format!("Deleted environment “{active}”"))
+                    .with_action("Undo", Action::UndoEnvironmentRemove { index, environment }),
+            );
             Vec::new()
         }
         Action::EnvironmentRenameStart(name) => {
@@ -2450,6 +2496,25 @@ fn step_response_find(s: &mut State, previous: bool) -> Vec<Effect> {
     vec![Effect::ScrollToResponseLine(s.find.hits[s.find.selected].0)]
 }
 
+/// Switches tabs, saying why when a send holds the current one.
+fn switch_tab(s: &mut State, index: usize) -> Vec<Effect> {
+    if !tabs::select(s, index) && s.is_sending() && index != s.active_tab && index < s.tabs.len() {
+        s.notice = Some(Toast::warning(
+            "Cancel the running request before switching tabs",
+        ));
+    }
+    Vec::new()
+}
+
+fn cycle_tabs(s: &mut State, forward: bool) -> Vec<Effect> {
+    if !tabs::cycle(s, forward) && s.is_sending() && s.tabs.len() > 1 {
+        s.notice = Some(Toast::warning(
+            "Cancel the running request before switching tabs",
+        ));
+    }
+    Vec::new()
+}
+
 fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
     s.recent.retain(|recent| *recent != id);
     s.recent.insert(0, id);
@@ -2588,12 +2653,11 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             }
             Vec::new()
         }
-        CommandId::NextTab => {
-            tabs::cycle(s, true);
-            Vec::new()
-        }
-        CommandId::PrevTab => {
-            tabs::cycle(s, false);
+        CommandId::NextTab => cycle_tabs(s, true),
+        CommandId::PrevTab => cycle_tabs(s, false),
+        CommandId::SelectTab(n) => switch_tab(s, n - 1),
+        CommandId::ReopenTab => {
+            tabs::reopen(s);
             Vec::new()
         }
         CommandId::FocusSidebar => {

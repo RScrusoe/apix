@@ -32,6 +32,9 @@ pub enum CommandId {
     NewTab,
     CloseTab,
     DuplicateTab,
+    /// Switches to tab `n`, counting from 1.
+    SelectTab(usize),
+    ReopenTab,
     SaveRequest,
     NextTab,
     PrevTab,
@@ -166,6 +169,14 @@ fn multiple_tabs(s: &State) -> bool {
     s.tabs.len() > 1
 }
 
+fn tab_exists<const N: usize>(s: &State) -> bool {
+    s.tabs.len() >= N
+}
+
+fn has_closed_tabs(s: &State) -> bool {
+    !s.closed_tabs.is_empty()
+}
+
 pub const REGISTRY: &[Command] = &[
     Command {
         id: CommandId::Send,
@@ -207,7 +218,7 @@ pub const REGISTRY: &[Command] = &[
         id: CommandId::FocusUrl,
         group: CommandGroup::Navigation,
         title: "Focus URL",
-        keys: "mod+l, mod+2",
+        keys: "mod+l",
         enabled: always,
         works_in_overlay: false,
         sidebar_only: false,
@@ -357,6 +368,96 @@ pub const REGISTRY: &[Command] = &[
         sidebar_only: false,
     },
     Command {
+        id: CommandId::SelectTab(1),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 1",
+        keys: "mod+1",
+        enabled: tab_exists::<1>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(2),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 2",
+        keys: "mod+2",
+        enabled: tab_exists::<2>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(3),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 3",
+        keys: "mod+3",
+        enabled: tab_exists::<3>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(4),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 4",
+        keys: "mod+4",
+        enabled: tab_exists::<4>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(5),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 5",
+        keys: "mod+5",
+        enabled: tab_exists::<5>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(6),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 6",
+        keys: "mod+6",
+        enabled: tab_exists::<6>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(7),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 7",
+        keys: "mod+7",
+        enabled: tab_exists::<7>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(8),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 8",
+        keys: "mod+8",
+        enabled: tab_exists::<8>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::SelectTab(9),
+        group: CommandGroup::Tabs,
+        title: "Switch to tab 9",
+        keys: "mod+9",
+        enabled: tab_exists::<9>,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
+        id: CommandId::ReopenTab,
+        group: CommandGroup::Tabs,
+        title: "Reopen closed tab",
+        keys: "mod+shift+t",
+        enabled: has_closed_tabs,
+        works_in_overlay: false,
+        sidebar_only: false,
+    },
+    Command {
         id: CommandId::SaveRequest,
         group: CommandGroup::Request,
         title: "Save request",
@@ -387,7 +488,7 @@ pub const REGISTRY: &[Command] = &[
         id: CommandId::FocusSidebar,
         group: CommandGroup::Navigation,
         title: "Focus sidebar",
-        keys: "mod+1",
+        keys: "mod+shift+1",
         enabled: always,
         works_in_overlay: false,
         sidebar_only: false,
@@ -717,7 +818,7 @@ pub fn dispatch(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     route_to_sidebar(s, ev, tx)
 }
 
-/// ⌘1 cannot move rune's focus onto the tree, so while nothing else has focus the sidebar
+/// ⇧⌘1 cannot move rune's focus onto the tree, so while nothing else has focus the sidebar
 /// takes the keys itself.
 fn route_to_sidebar(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.sidebar.keys || s.overlay_open() || s.sidebar.rename.is_some() || tx.focused().is_some() {
@@ -813,7 +914,7 @@ mod tests {
 
     #[test]
     fn every_command_id_is_registered_exactly_once() {
-        let ids = [
+        let mut ids = vec![
             CommandId::Send,
             CommandId::Retry,
             CommandId::PasteCurl,
@@ -865,6 +966,9 @@ mod tests {
             CommandId::UnfoldAll,
             CommandId::FormatBody,
         ];
+        ids.extend((1..=9).map(CommandId::SelectTab));
+        ids.push(CommandId::ReopenTab);
+        assert_eq!(REGISTRY.len(), ids.len());
         for id in ids {
             assert_eq!(
                 REGISTRY.iter().filter(|command| command.id == id).count(),
@@ -872,7 +976,6 @@ mod tests {
                 "{id:?}"
             );
         }
-        assert_eq!(REGISTRY.len(), ids.len());
     }
 
     #[test]

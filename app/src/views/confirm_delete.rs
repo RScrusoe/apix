@@ -60,16 +60,16 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                 .justify_end()
                 .child(el().grow(1.0))
                 .child(
-                    button("confirm-delete-cancel", "Cancel", t.hover, t.text).on_press_tx(
-                        |s: &mut State, tx: &mut Tx| effects::dispatch(s, Action::Dismiss, tx),
-                    ),
-                )
-                .child(
-                    button("confirm-delete-yes", "Empty trash", t.error, t.on_accent)
+                    button("confirm-delete-cancel", "Cancel", t.hover, t.text)
                         .default_button()
                         .on_press_tx(|s: &mut State, tx: &mut Tx| {
-                            effects::dispatch(s, Action::TrashEmpty, tx)
+                            effects::dispatch(s, Action::Dismiss, tx)
                         }),
+                )
+                .child(
+                    button("confirm-delete-yes", "Empty trash", t.error, t.on_accent).on_press_tx(
+                        |s: &mut State, tx: &mut Tx| effects::dispatch(s, Action::TrashEmpty, tx),
+                    ),
                 ),
         );
     overlay(t, "confirm-delete", panel, max_height)

@@ -2,15 +2,18 @@
 //! Saving and loading a session is a move, never a copy, so no request body or response is
 //! duplicated while tabs are switched.
 
-use apix_core::Method;
+use apix_core::{Method, Request};
 use rune::TextEdit;
 
 use crate::environment::EnvironmentSet;
 use crate::history::History;
-use crate::request_editor::{Draft, Tab as RequestTab};
+use crate::request_editor::{self, Draft, Tab as RequestTab};
 use crate::sidebar::{self, OpenRequest};
-use crate::state::{Outcome, ResponseFind, State, Tab};
+use crate::state::{Action, Outcome, ResponseFind, State, Tab, Toast};
 use crate::transport::Reply;
+
+/// How many closed tabs ⌘⇧T can bring back, newest last.
+const CLOSED_KEPT: usize = 10;
 
 /// Everything one tab owns that is not shared across the app.
 pub struct OpenTab {
@@ -59,6 +62,119 @@ impl OpenTab {
 
     pub fn method(&self) -> &Method {
         &self.method
+    }
+
+    /// Keeps what ⌘⇧T reopens (the request and its edits) and drops the response, which can
+    /// be large, so closed tabs never grow the idle footprint.
+    fn forget_response(&mut self) {
+        self.outcome = None;
+        self.previous = None;
+        self.find = ResponseFind::default();
+        self.history = History::default();
+    }
+
+    /// A cheap stand-in for `dirty`, for the tab chip drawn every frame: a parked tab bound
+    /// to a file was flushed before it was parked, so only unbound ones can hold edits.
+    pub fn unsaved(&self) -> bool {
+        self.open.is_none() && base_unsaved(&self.draft, &self.method, &self.url.text)
+    }
+
+    /// Whether this parked tab holds edits its saved request does not have.
+    pub fn dirty(&self) -> bool {
+        match &self.open {
+            Some(open) => {
+                request_editor::request_with_draft(
+                    &open.saved,
+                    &self.draft,
+                    &self.method,
+                    &self.url.text,
+                ) != open.saved
+            }
+            None => {
+                let empty = Request::default();
+                request_editor::request_with_draft(
+                    &empty,
+                    &self.draft,
+                    &self.method,
+                    &self.url.text,
+                ) != empty
+            }
+        }
+    }
+}
+
+/// Whether an unbound tab has anything worth keeping: a method, URL, headers, auth or body.
+fn base_unsaved(draft: &Draft, method: &Method, url: &str) -> bool {
+    let headers = draft
+        .headers
+        .iter()
+        .any(|field| !field.name.text.trim().is_empty() || !field.value.text.trim().is_empty());
+    let params = draft
+        .params
+        .iter()
+        .any(|field| !field.name.text.is_empty() || !field.value.text.is_empty())
+        || draft
+            .path_params
+            .iter()
+            .any(|field| !field.value.text.is_empty());
+    let auth = match draft.auth.kind {
+        request_editor::AuthKind::None => false,
+        request_editor::AuthKind::Bearer => !draft.auth.token.text.is_empty(),
+        request_editor::AuthKind::Basic | request_editor::AuthKind::Digest => {
+            !draft.auth.username.text.is_empty() || !draft.auth.password.text.is_empty()
+        }
+        request_editor::AuthKind::ApiKey => {
+            !draft.auth.key.text.is_empty() || !draft.auth.value.text.is_empty()
+        }
+        request_editor::AuthKind::Jwt => !draft.auth.jwt_secret.text.is_empty(),
+        request_editor::AuthKind::Cookie => !draft.auth.cookie.text.is_empty(),
+    };
+    let body = match draft.body.mode {
+        request_editor::BodyMode::None => false,
+        request_editor::BodyMode::Raw => !draft.body.raw.text.is_empty(),
+        request_editor::BodyMode::Graphql => !draft.body.graphql_query.text.is_empty(),
+        request_editor::BodyMode::Form => draft
+            .body
+            .form
+            .iter()
+            .any(|field| !field.name.text.is_empty() || !field.value.text.is_empty()),
+        request_editor::BodyMode::Multipart => draft
+            .body
+            .parts
+            .iter()
+            .any(|part| !part.name.text.is_empty() || !part.value.text.is_empty()),
+        request_editor::BodyMode::Binary => !draft.body.binary_path.text.is_empty(),
+    };
+    *method != Method::Get
+        || !url.trim().is_empty()
+        || headers
+        || params
+        || auth
+        || body
+        || draft.body.mode != request_editor::BodyMode::None
+}
+
+/// Cheap unsaved check for the active chip: a bound tab's pending edits are the autosave
+/// queue, an unbound one's are its content.
+pub fn active_unsaved(s: &State) -> bool {
+    if s.open.is_some() {
+        s.autosave.is_some()
+    } else {
+        base_unsaved(&s.draft, &s.method, &s.url.text)
+    }
+}
+
+/// Whether the active tab holds edits its saved request does not have.
+pub fn active_dirty(s: &State) -> bool {
+    match &s.open {
+        Some(open) => {
+            request_editor::request_with_draft(&open.saved, &s.draft, &s.method, &s.url.text)
+                != open.saved
+        }
+        None => {
+            let empty = Request::default();
+            request_editor::request_with_draft(&empty, &s.draft, &s.method, &s.url.text) != empty
+        }
     }
 }
 
@@ -211,7 +327,7 @@ fn shorten_middle(text: &str, max: usize) -> String {
 
 /// A tab with nothing worth keeping can be reused when a request is opened over it.
 fn is_pristine(s: &State) -> bool {
-    s.open.is_none() && s.url.text.is_empty() && s.outcome.is_none() && !s.is_sending()
+    s.open.is_none() && !active_dirty(s) && s.outcome.is_none() && !s.is_sending()
 }
 
 fn save_active(s: &mut State) {
@@ -255,6 +371,8 @@ pub fn new_tab(s: &mut State) {
     s.tabs.push(OpenTab::default());
     s.active_tab = s.tabs.len() - 1;
     load_active(s);
+    s.sidebar.keys = false;
+    s.url.focused = true;
 }
 
 /// Copies the active tab right after it. A saved tab is duplicated as its own saved copy;
@@ -310,19 +428,33 @@ pub fn cycle(s: &mut State, forward: bool) -> bool {
     select(s, index)
 }
 
-/// Closes one tab; the last tab is only emptied, so the strip never disappears.
+/// Closes one tab; the last tab is only emptied, so the strip never disappears. Every closed
+/// tab is kept for ⌘⇧T, and an unsaved one also offers Undo in a toast.
 pub fn close(s: &mut State, index: usize) -> bool {
     if index >= s.tabs.len() || (index == s.active_tab && s.is_sending()) {
         return false;
     }
     sidebar::flush_autosave(s);
-    if s.tabs.len() == 1 {
-        s.tabs[0] = OpenTab::default();
+    if index == s.active_tab {
+        save_active(s);
+    }
+    let mut closed = s.tabs.remove(index);
+    let dirty = closed.dirty();
+    closed.forget_response();
+    s.closed_tabs.push(closed);
+    if s.closed_tabs.len() > CLOSED_KEPT {
+        s.closed_tabs.remove(0);
+    }
+    if dirty {
+        s.notice =
+            Some(Toast::warning("Closed unsaved tab").with_action("Undo", Action::ReopenTab));
+    }
+    if s.tabs.is_empty() {
+        s.tabs.push(OpenTab::default());
         s.active_tab = 0;
         load_active(s);
         return true;
     }
-    s.tabs.remove(index);
     if index == s.active_tab {
         if s.active_tab >= s.tabs.len() {
             s.active_tab = s.tabs.len() - 1;
@@ -331,6 +463,33 @@ pub fn close(s: &mut State, index: usize) -> bool {
     } else if index < s.active_tab {
         s.active_tab -= 1;
     }
+    true
+}
+
+/// Brings back the newest closed tab, or selects an open tab for the same request.
+pub fn reopen(s: &mut State) -> bool {
+    if s.is_sending() {
+        return false;
+    }
+    let Some(tab) = s.closed_tabs.pop() else {
+        return false;
+    };
+    sidebar::flush_autosave(s);
+    save_active(s);
+    if let Some(id) = tab.open.as_ref().map(OpenRequest::id)
+        && let Some(index) = s
+            .tabs
+            .iter()
+            .position(|other| other.open.as_ref().is_some_and(|open| open.id() == id))
+    {
+        if index != s.active_tab {
+            select(s, index);
+        }
+        return true;
+    }
+    s.tabs.push(tab);
+    s.active_tab = s.tabs.len() - 1;
+    load_active(s);
     true
 }
 
@@ -413,6 +572,36 @@ mod tests {
             saved_name: saved,
         }])
         .remove(0)
+    }
+
+    #[test]
+    fn a_parked_tab_is_dirty_only_when_it_holds_edits() {
+        let mut tab = OpenTab::default();
+        assert!(!tab.dirty());
+        assert!(!tab.unsaved());
+        tab.url = TextEdit::new("https://a.test");
+        assert!(tab.dirty());
+        assert!(tab.unsaved());
+        tab.url = TextEdit::new("");
+        tab.draft.body.mode = request_editor::BodyMode::Raw;
+        tab.draft.body.raw = TextEdit::new("{}");
+        assert!(tab.dirty(), "a body-only edit counts");
+        assert!(tab.unsaved());
+    }
+
+    #[test]
+    fn a_bound_tab_is_dirty_until_its_edits_are_saved() {
+        let mut s = State {
+            open: Some(OpenRequest {
+                collection: "Scratch".into(),
+                rel: "ping.toml".into(),
+                saved: Request::default(),
+            }),
+            ..State::default()
+        };
+        assert!(!active_dirty(&s));
+        s.url = TextEdit::new("https://a.test");
+        assert!(active_dirty(&s));
     }
 
     #[test]
