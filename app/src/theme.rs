@@ -84,6 +84,9 @@ pub mod request_editor {
     pub const CHECKBOX: f32 = 20.0;
     pub const INPUT_HEIGHT: f32 = 28.0;
     pub const ROW_HEIGHT: f32 = 32.0;
+    /// A row's trailing action button (×) at rest: visible enough to read when focused,
+    /// brightened while the row is hovered.
+    pub const ROW_ACTION_REST_OPACITY: f32 = 0.35;
     pub const FIELD_NAME_WIDTH: f32 = 220.0;
     pub const LABEL_WIDTH: f32 = 76.0;
     pub const MODE_SELECT_WIDTH: f32 = 92.0;
@@ -199,7 +202,8 @@ pub mod environment {
     pub const ROW_HEIGHT: f32 = 30.0;
     pub const INPUT_HEIGHT: f32 = 30.0;
     pub const LIST_WIDTH: f32 = 220.0;
-    /// The two-pane working area: the variable table needs a bounded height to scroll in.
+    /// Preferred height of the two-pane working area: the variable table needs a bounded
+    /// height to scroll in, and short windows shrink it so the footer stays visible.
     pub const PANES_HEIGHT: f32 = 380.0;
     pub const VARIABLE_INPUT_HEIGHT: f32 = 24.0;
     /// The enable and secret columns of the variable table.

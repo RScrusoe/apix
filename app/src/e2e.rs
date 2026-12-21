@@ -397,6 +397,29 @@ fn a_long_header_value_stays_inside_the_window() {
 }
 
 #[test]
+fn row_action_buttons_stay_visible_when_focused() {
+    let mut h = Harness::with_ok_reply();
+    h.rt.state
+        .draft
+        .headers
+        .push(crate::request_editor::Field::new("X-Test", "1"));
+    h.rt.invalidate();
+    h.settle();
+    h.chord('l');
+    for _ in 0..60 {
+        if h.focused_key().as_deref() == Some("remove-header-0") {
+            break;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    assert_eq!(h.focused_key().as_deref(), Some("remove-header-0"));
+    assert!(
+        h.opacity_of("remove-header-0").unwrap() > 0.0,
+        "the focused row action is painted, not hidden"
+    );
+}
+
+#[test]
 fn a_long_url_keeps_the_url_field_inside_the_window() {
     let mut h = Harness::with_ok_reply();
     let long = format!(
@@ -560,9 +583,9 @@ fn the_palette_opens_filters_and_runs_a_command_on_enter() {
     h.chord('k');
     assert!(h.has("palette"));
     h.type_text("next");
-    assert!(h.has("palette-row-NextMethod"));
+    assert_eq!(h.label_of("palette-row-0"), "Next method");
     assert!(
-        !h.has("palette-row-Cancel"),
+        !h.any_text_contains("Cancel request"),
         "non-matching commands are filtered out"
     );
 
@@ -578,7 +601,7 @@ fn cmd_p_jumps_to_request() {
     h.press(Key::Command('p'), cmd());
     assert!(h.has("palette"), "⌘P opens the palette");
     assert!(
-        !h.has("palette-row-Send"),
+        !h.any_text_contains("Send request"),
         "the requests scope lists no commands"
     );
 
@@ -1896,7 +1919,14 @@ fn body_cap_input_shows_current_value() {
 #[test]
 fn tls_verify_toggle_persists() {
     let dir = tempfile::tempdir().unwrap();
-    let mut h = Harness::in_workspace(dir.path());
+    let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+    // Tall enough that the TLS switch is not below the preferences fold.
+    let mut h = Harness::with_size(
+        State::with_paths(Paths::under(dir.path())),
+        Arc::new(fake.clone()),
+        fake,
+        (1280.0, 1400.0),
+    );
     h.chord(',');
     assert!(h.rt.state.prefs.verify_tls);
     h.click("verify-tls-toggle");
@@ -2010,6 +2040,94 @@ fn rect_of(h: &mut Harness, key: &str) -> [f32; 4] {
         .find(|e| e.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("no element keyed {key}"))
         .rect
+}
+
+/// Renders the harness's last frame offscreen (scale 1) and returns sRGB RGBA pixels.
+fn render_pixels(h: &mut Harness, width: u32, height: u32) -> Vec<u8> {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    h.run_frames(2);
+    let gpu = Gpu::headless();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, width, height);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut h.rt.text.atlas,
+        &h.rt.instances,
+        (width, height),
+    );
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    target.read(&gpu.device)
+}
+
+/// Pixels in the band just outside `rect` that match `color`, i.e. a painted focus ring.
+fn ring_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    rect: [f32; 4],
+    color: rune::Color,
+) -> usize {
+    let hex = color.hex();
+    let channel = |i: usize| u8::from_str_radix(&hex[1 + i * 2..3 + i * 2], 16).unwrap();
+    let want = [channel(0), channel(1), channel(2)];
+    let x0 = (rect[0] - 3.0).max(0.0) as u32;
+    let y0 = (rect[1] - 3.0).max(0.0) as u32;
+    let x1 = ((rect[0] + rect[2] + 3.0).max(0.0) as u32).min(width);
+    let y1 = ((rect[1] + rect[3] + 3.0).max(0.0) as u32).min(height);
+    let mut count = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = ((y * width + x) * 4) as usize;
+            if pixels[at..at + 3]
+                .iter()
+                .zip(want)
+                .all(|(&a, b)| a.abs_diff(b) <= 8)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn focus_by_tab(h: &mut Harness, key: &str) {
+    h.chord('l');
+    for _ in 0..80 {
+        if h.focused_key().as_deref() == Some(key) {
+            return;
+        }
+        h.press(Key::Tab, Mods::default());
+    }
+    panic!("Tab never reached {key}");
+}
+
+#[test]
+fn focus_rings_are_painted_on_add_row_and_api_key_location() {
+    let mut h = Harness::with_ok_reply();
+    focus_by_tab(&mut h, "add-header");
+    let ring = h.rt.state.theme.focus_ring;
+    let rect = rect_of(&mut h, "add-header");
+    let pixels = render_pixels(&mut h, 1280, 820);
+    assert!(
+        ring_pixels(&pixels, 1280, 820, rect, ring) > 0,
+        "the add-header row draws a focus ring"
+    );
+
+    h.rt.state.request_tab = crate::request_editor::Tab::Auth;
+    h.rt.state.draft.auth.kind = crate::request_editor::AuthKind::ApiKey;
+    h.rt.invalidate();
+    h.settle();
+    focus_by_tab(&mut h, "auth-location");
+    let rect = rect_of(&mut h, "auth-location");
+    let pixels = render_pixels(&mut h, 1280, 820);
+    assert!(
+        ring_pixels(&pixels, 1280, 820, rect, ring) > 0,
+        "the API key location toggle draws a focus ring"
+    );
 }
 
 #[test]
@@ -4413,6 +4531,31 @@ fn overlays_fit_inside_the_minimum_window() {
     check("request-history", |s| s.request_history_open = true);
 }
 
+/// The sheet's footer must stay inside the window: the scroll body shrinks, never the footer.
+fn assert_overlay_footer_inside(viewport: (f32, f32), open: fn(&mut State), footer: &str) {
+    let fake = FakeTransport::immediate(|| Ok(scenes::sample_reply()));
+    let mut h = Harness::with_size(State::default(), Arc::new(fake.clone()), fake, viewport);
+    h.rt.update(|s, _| open(s));
+    h.settle();
+    let root = rect_of(&mut h, "root");
+    let done = rect_of(&mut h, footer);
+
+    assert!(
+        done[1] + done[3] <= root[1] + root[3] + 0.5,
+        "{footer} at {viewport:?} runs past the window: bottom {} vs {}",
+        done[1] + done[3],
+        root[1] + root[3]
+    );
+}
+
+#[test]
+fn overlay_footers_stay_inside_the_window() {
+    for viewport in [(1280.0, 820.0), (900.0, 620.0), (900.0, 560.0)] {
+        assert_overlay_footer_inside(viewport, scenes::preferences, "preferences-done");
+        assert_overlay_footer_inside(viewport, scenes::environments, "environment-done");
+    }
+}
+
 #[test]
 fn new_request_lands_inside_the_selected_folder() {
     let dir = tempfile::tempdir().unwrap();
@@ -4496,6 +4639,24 @@ fn palette_arrows_move_the_selection_and_wrap() {
 }
 
 #[test]
+fn palette_arrows_scroll_the_selected_row_into_view() {
+    let mut h = Harness::with_ok_reply();
+    h.chord('k');
+    for _ in 0..15 {
+        h.press(Key::Down, Mods::default());
+    }
+    h.run_frames(90);
+    let selected = h.rt.state.palette.as_ref().unwrap().selected;
+    assert_eq!(selected, 15);
+    let list = rect_of(&mut h, "palette-list");
+    let row = rect_of(&mut h, &format!("palette-row-{selected}"));
+    assert!(
+        row[1] >= list[1] - 0.5 && row[1] + row[3] <= list[1] + list[3] + 0.5,
+        "the selected row is inside the list viewport: row {row:?} vs list {list:?}"
+    );
+}
+
+#[test]
 fn find_without_matches_says_so() {
     let mut h = Harness::with_ok_reply();
     h.rt.state.outcome = Some(Outcome::Done(Box::new(scenes::sample_reply())));
@@ -4531,6 +4692,44 @@ fn request_history_is_newest_first() {
     assert_eq!(
         h.text_of("request-history-url-1"),
         "https://example.com/first"
+    );
+}
+
+#[test]
+fn request_history_arrows_scroll_the_selected_row_into_view() {
+    let mut h = Harness::with_ok_reply();
+    for i in 0..15u64 {
+        h.rt.state.request_history.push(
+            crate::request_history::Entry::new(
+                i,
+                Request {
+                    name: format!("request {i}"),
+                    method: Method::Get,
+                    url: format!("https://a.test/{i}"),
+                    ..Request::default()
+                },
+                200,
+                Vec::new(),
+                String::new(),
+                5,
+            ),
+            100,
+        );
+    }
+    h.rt.state.request_history_open = true;
+    h.rt.invalidate();
+    h.settle();
+    for _ in 0..15 {
+        h.press(Key::Down, Mods::default());
+    }
+    h.run_frames(90);
+    let selected = h.rt.state.request_history_selected.unwrap();
+    assert_eq!(selected, 14);
+    let list = rect_of(&mut h, "request-history-list");
+    let row = rect_of(&mut h, &format!("request-history-row-{selected}"));
+    assert!(
+        row[1] >= list[1] - 0.5 && row[1] + row[3] <= list[1] + list[3] + 0.5,
+        "the selected row is inside the list viewport: row {row:?} vs list {list:?}"
     );
 }
 

@@ -307,7 +307,7 @@ fn params(s: &State) -> El {
                     "×",
                     Action::RemovePathParam(i),
                 )
-                .group_opacity(0.0, 1.0),
+                .group_opacity(size::ROW_ACTION_REST_OPACITY, 1.0),
             )
     }));
     if s.draft.path_params.is_empty() {
@@ -372,7 +372,7 @@ fn params(s: &State) -> El {
                     "×",
                     Action::RemoveParam(i),
                 )
-                .group_opacity(0.0, 1.0),
+                .group_opacity(size::ROW_ACTION_REST_OPACITY, 1.0),
             )
     }));
     rows.push(add_row(t, "add-param", "Add parameter", Action::AddParam));
@@ -558,8 +558,9 @@ fn headers(s: &State) -> El {
                     "×",
                     Action::RemoveHeader(i),
                 )
-                // Paint-hidden until the row is hovered; the slot keeps its width.
-                .group_opacity(0.0, 1.0),
+                // Faint at rest so keyboard focus lands on something visible; the slot keeps
+                // its width, so the row does not shift when hovered.
+                .group_opacity(size::ROW_ACTION_REST_OPACITY, 1.0),
             )
         })
         .collect();
@@ -746,6 +747,11 @@ fn auth(s: &State) -> El {
                     .center_y()
                     .hover(t.hover)
                     .focusable(true)
+                    .focus_ring(
+                        t.metrics.focus_ring_width,
+                        t.metrics.focus_ring_gap,
+                        t.focus_ring,
+                    )
                     .child(
                         text(if draft.in_query {
                             "In query"
@@ -1404,6 +1410,11 @@ fn add_row(t: &Theme, key: &'static str, label: &'static str, action: Action) ->
         .radius(t.radii.small)
         .hover(t.hover)
         .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(
             text(format!("+ {label}"))
                 .font(t.fonts.small)

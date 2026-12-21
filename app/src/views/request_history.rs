@@ -10,6 +10,13 @@ use crate::state::{Action, State};
 
 use super::{dismiss, hairline, overlay};
 
+/// Keeps the arrow-selected row visible: the list scrolls, the selection does not.
+fn scroll_selected_into_view(s: &State, tx: &mut Tx) {
+    if let Some(at) = s.request_history_selected {
+        tx.scroll_into_view_in("request-history-list", format!("request-history-row-{at}"));
+    }
+}
+
 pub fn view(s: &State, max_height: f32) -> [El; 2] {
     let t = &s.theme;
     let now = (s.clock)();
@@ -35,10 +42,12 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| match ev.key {
             Key::Up => {
                 effects::dispatch(s, Action::RequestHistoryMove(-1), tx);
+                scroll_selected_into_view(s, tx);
                 true
             }
             Key::Down => {
                 effects::dispatch(s, Action::RequestHistoryMove(1), tx);
+                scroll_selected_into_view(s, tx);
                 true
             }
             Key::Escape => {

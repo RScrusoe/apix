@@ -38,6 +38,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                 .py(t.spacing.medium)
                 .gap(t.spacing.large)
                 .min_h(0.0)
+                .shrink()
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })

@@ -47,10 +47,12 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| match ev.key {
             Key::Up => {
                 effects::dispatch(s, Action::PaletteMove(-1), tx);
+                scroll_selected_into_view(s, tx);
                 true
             }
             Key::Down => {
                 effects::dispatch(s, Action::PaletteMove(1), tx);
+                scroll_selected_into_view(s, tx);
                 true
             }
             _ => commands::dispatch(s, ev, tx),
@@ -123,18 +125,21 @@ fn rows(s: &State, matches: &[PaletteEntry], selected: usize) -> Vec<El> {
     rows
 }
 
+/// Keeps the arrow-selected row visible: the list scrolls, the selection does not.
+fn scroll_selected_into_view(s: &State, tx: &mut Tx) {
+    if let Some(palette) = s.palette.as_ref() {
+        tx.scroll_into_view_in("palette-list", format!("palette-row-{}", palette.selected));
+    }
+}
+
 fn row_view(s: &State, index: usize, entry: &PaletteEntry, selected: bool) -> El {
     let t = &s.theme;
     let press = match &entry.item {
         PaletteItem::Command(id) => Action::PaletteRun(*id),
         item => Action::PaletteRunItem(item.clone()),
     };
-    let key = match &entry.item {
-        PaletteItem::Command(id) => format!("palette-row-{id:?}"),
-        item => format!("palette-row-{index}-{item:?}"),
-    };
     let mut line = row()
-        .key(key)
+        .key(format!("palette-row-{index}"))
         .role("option")
         .label(entry.title.clone())
         .w_full()

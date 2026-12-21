@@ -40,6 +40,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                 .w_full()
                 .h(size::PANES_HEIGHT)
                 .min_h(0.0)
+                .shrink()
                 .child(list_pane(s))
                 .child(
                     el().w(t.metrics.hairline_border_width)
