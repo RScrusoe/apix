@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 const EXIT_AFTER_FIRST_FRAME: &str = "APIX_EXIT_AFTER_FIRST_FRAME";
 
-/// First frame must land within this of process start (AGENTS.md §7).
+/// First frame must land within this of process start.
 #[allow(dead_code)] // read by the ignored cold-start regression test
 pub const BUDGET: Duration = Duration::from_millis(200);
 
