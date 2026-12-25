@@ -78,22 +78,37 @@ impl Document {
         Self::build(kind, text.as_bytes())
     }
 
+    /// `text` exactly as given: no pretty printing. For views that must keep their own text
+    /// (a folded request body) so their lines still line up with the editable source.
+    pub fn from_text_exact(kind: Kind, text: &str) -> Document {
+        let needs_line_states = matches!(kind, Kind::Json | Kind::Xml | Kind::Html);
+        Self::assemble(kind, std::borrow::Cow::Borrowed(text), needs_line_states)
+    }
+
     fn build(kind: Kind, body: &[u8]) -> Document {
         let (text, needs_line_states) = match kind {
-            Kind::Binary => (hex::dump(body), false),
+            Kind::Binary => (std::borrow::Cow::Owned(hex::dump(body)), false),
             Kind::Json => {
                 let decoded = decode_text(body);
                 match json::pretty_print(&decoded) {
-                    Some(pretty) => (pretty, false),
-                    None => (decoded.into_owned(), true),
+                    Some(pretty) => (std::borrow::Cow::Owned(pretty), false),
+                    None => (decoded, true),
                 }
             }
             Kind::Xml | Kind::Html => {
                 let decoded = decode_text(body);
-                (markup::pretty_print(&decoded, kind == Kind::Html), true)
+                (
+                    std::borrow::Cow::Owned(markup::pretty_print(&decoded, kind == Kind::Html)),
+                    true,
+                )
             }
-            Kind::Text => (decode_text(body).into_owned(), false),
+            Kind::Text => (decode_text(body), false),
         };
+        Self::assemble(kind, text, needs_line_states)
+    }
+
+    fn assemble(kind: Kind, text: std::borrow::Cow<'_, str>, needs_line_states: bool) -> Document {
+        let text = text.into_owned();
         let line_starts = index_lines(&text);
         let line_states = if needs_line_states {
             scan_line_states(kind, &text, &line_starts)
@@ -399,6 +414,22 @@ mod tests {
         for kind in [Kind::Json, Kind::Xml, Kind::Html, Kind::Text, Kind::Binary] {
             assert_eq!(Document::from_text(kind, "x").kind(), kind);
         }
+    }
+
+    #[test]
+    fn from_text_exact_never_reformats() {
+        let minified = r#"{"a":[1,2],"b":{"c":3}}"#;
+        let document = Document::from_text_exact(Kind::Json, minified);
+        assert_eq!(document.text(), minified);
+        assert_eq!(document.line_count(), 1);
+        assert_eq!(document.line(0), minified);
+        assert_spans_cover_lines(&document);
+
+        let multiline = "{\n  \"a\": 1\n}";
+        let document = Document::from_text_exact(Kind::Json, multiline);
+        assert_eq!(document.text(), multiline);
+        assert_eq!(document.line_count(), 3);
+        assert_spans_cover_lines(&document);
     }
 
     fn assert_spans_cover_lines(document: &Document) {

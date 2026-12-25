@@ -1,15 +1,16 @@
 //! The response history strip in the response header, and its dropdown.
 
-use rune::{El, Tx, col, el, row, text};
+use rune::{Align, El, Side, Tx, col, el, icon, row, text};
+use rune_kit::{PopupItem, PopupList};
 
 use crate::commands::CommandId;
 use crate::effects;
 use crate::fmt;
 use crate::history::Entry;
 use crate::state::{Action, State};
-use crate::theme::layout;
+use crate::theme::{alpha, history as history_theme, response as response_theme};
 
-use super::dismiss;
+use super::{dismiss, icons};
 
 pub fn strip(s: &State) -> El {
     let t = &s.theme;
@@ -18,27 +19,32 @@ pub fn strip(s: &State) -> El {
         return el().key("history");
     };
     let entry = &history.entries()[at];
-    let step = |key: &'static str, label: &'static str, glyph: &'static str, older: bool, id| {
-        let enabled = history.can_step(older);
-        row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .size(24.0, 24.0)
-            .center()
-            .radius(t.radii.small)
-            .hover(if enabled { t.hover } else { t.bg.alpha(0.0) })
-            .focusable(enabled)
-            .focus_ring(2.0, 0.0, t.focus_ring)
-            .child(text(glyph).font(t.fonts.ui_medium).color(if enabled {
-                t.text_muted
-            } else {
-                t.text_faint
-            }))
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                effects::dispatch(s, Action::Run(id), tx)
-            })
-    };
+    let step =
+        |key: &'static str, label: &'static str, glyph: &'static rune::Icon, older: bool, id| {
+            let enabled = history.can_step(older);
+            row()
+                .key(key)
+                .role("button")
+                .label(label)
+                .size(24.0, 24.0)
+                .center()
+                .radius(t.radii.small)
+                .hover(if enabled {
+                    t.hover
+                } else {
+                    t.bg.alpha(alpha::TRANSPARENT)
+                })
+                .focusable(enabled)
+                .focus_ring(2.0, 0.0, t.focus_ring)
+                .child(icon(glyph, response_theme::ACTION_ICON).color(if enabled {
+                    t.text_muted
+                } else {
+                    t.text_faint
+                }))
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    effects::dispatch(s, Action::Run(id), tx)
+                })
+        };
     let chip = row()
         .key("history-chip")
         .role("button")
@@ -75,7 +81,7 @@ pub fn strip(s: &State) -> El {
         .child(step(
             "history-older",
             "Older response",
-            "‹",
+            &icons::CHEVRON_LEFT,
             true,
             CommandId::HistoryPrev,
         ))
@@ -83,103 +89,73 @@ pub fn strip(s: &State) -> El {
         .child(step(
             "history-newer",
             "Newer response",
-            "›",
+            &icons::CHEVRON_RIGHT,
             false,
             CommandId::HistoryNext,
         ))
 }
 
-pub fn menu(s: &State, max_height: f32) -> [El; 2] {
+pub fn menu(s: &State, max_height: f32) -> Vec<El> {
+    if !s.history_menu {
+        return Vec::new();
+    }
     let t = &s.theme;
     let now = (s.clock)();
-    let current = s.history.viewing();
-    let rows: Vec<El> = s
+    let items: Vec<PopupItem> = s
         .history
         .entries()
         .iter()
         .enumerate()
-        .map(|(i, entry)| entry_row(s, i, entry, now, current == Some(i)))
+        .map(|(at, entry)| menu_item(t, at, entry, now))
         .collect();
-    let panel = col()
-        .key("history-menu")
-        .role("listbox")
+    let mut layers = Vec::new();
+    PopupList::new("history-menu", "history-chip")
+        .open(true)
+        .side(Side::Bottom)
+        .align(Align::Start)
+        .width(history_theme::MENU_WIDTH)
+        .max_height(max_height)
         .label("Response history")
-        .w(320.0)
-        .padding(t.spacing.small)
-        .radius(t.radii.large)
-        .fill(t.surface_raised)
-        .border(1.0, t.border)
-        .modal(true, dismiss)
-        .child(
-            col()
-                .key("history-menu-list")
-                .w_full()
-                .min_h(0.0)
-                .max_h((max_height - 16.0).max(120.0))
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .children(rows),
-        );
-    let scrim = el()
-        .key("history-menu-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(t.scrim.alpha(0.0))
-        .a11y_hidden();
-    let layer = row()
-        .key("history-menu-layer")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(layout::TITLEBAR + 74.0)
-        .pr(t.spacing.large)
-        .justify_end()
-        .items_start()
-        .child(panel);
-    [scrim, layer]
+        .items(items)
+        .active(Some(s.popup_active))
+        .on_choose(|s: &mut State, id, tx| {
+            if let Ok(at) = id.parse::<usize>() {
+                effects::dispatch(s, Action::HistorySelect(at), tx);
+            }
+        })
+        .on_close(|s: &mut State| s.history_menu = false)
+        .build(&s.kit, &mut layers);
+    // PopupList has no modal of its own; the wrapper gives Esc the same dismiss the old panel had.
+    vec![
+        col()
+            .key("history-menu-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .modal(false, dismiss)
+            .children(layers),
+    ]
 }
 
-fn entry_row(s: &State, at: usize, entry: &Entry, now: u64, current: bool) -> El {
-    let t = &s.theme;
-    let status = entry.reply.response.status;
-    let color = t.status_color(status);
-    row()
-        .key(format!("history-entry-{at}"))
-        .role("option")
-        .label(format!("{status}, {}", fmt::ago(now, entry.at)))
-        .w_full()
-        .h(32.0)
-        .px(t.spacing.small)
-        .gap(t.spacing.medium)
-        .center_y()
-        .radius(t.radii.small)
-        .fill(if current {
-            t.selection
-        } else {
-            t.bg.alpha(0.0)
-        })
-        .hover(t.hover)
-        .child(
+/// One history row: status, duration, size and how long ago, as the popup's leading/label/
+/// description/trailing.
+fn menu_item(t: &crate::theme::Theme, at: usize, entry: &Entry, now: u64) -> PopupItem {
+    let status = entry.status();
+    let size = fmt::size_summary(&entry.size());
+    PopupItem::new(at.to_string(), fmt::duration(entry.total()))
+        .leading(
             text(status.to_string())
                 .font(t.fonts.pill)
-                .color(color)
-                .w(36.0),
+                .color(t.status_color(status)),
         )
-        .child(
-            text(fmt::duration(entry.reply.response.timing.total))
-                .font(t.fonts.numeric)
-                .color(t.text_muted)
-                .w(64.0),
-        )
-        .child(
+        .description(if entry.truncated {
+            format!("{size} · truncated")
+        } else {
+            size
+        })
+        .trailing(
             text(fmt::ago(now, entry.at))
                 .font(t.fonts.small)
-                .color(t.text_faint)
-                .grow(1.0),
+                .color(t.text_faint),
         )
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-            effects::dispatch(s, Action::HistorySelect(at), tx)
-        })
 }

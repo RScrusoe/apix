@@ -90,6 +90,14 @@ impl AiLauncher for CliLauncher {
     }
 }
 
+/// The models the picker offers: label and the value kept in preferences ("default" is none).
+pub const AI_MODELS: [(&str, &str); 4] = [
+    ("Default model", "default"),
+    ("Sonnet", "sonnet"),
+    ("Opus", "opus"),
+    ("Haiku", "haiku"),
+];
+
 pub struct AiState {
     pub open: bool,
     pub input: TextEdit,
@@ -102,6 +110,8 @@ pub struct AiState {
     /// The model the user picked; applied when the next session starts.
     pub model_choice: Option<String>,
     pub model_menu: bool,
+    /// The tool card whose raw JSON is expanded, if any.
+    pub tool_open: Option<String>,
     /// The CLI session id, kept so a later turn can `--resume` after the process exits.
     pub session_id: Option<String>,
     pub last_turn: Option<AiTurn>,
@@ -124,6 +134,7 @@ impl Default for AiState {
             model: None,
             model_choice: None,
             model_menu: false,
+            tool_open: None,
             session_id: None,
             last_turn: None,
             session: None,
@@ -134,13 +145,48 @@ impl Default for AiState {
 }
 
 impl AiState {
-    /// Keeps a dragged width inside what the window can show.
-    pub fn clamp_width(width: f32) -> f32 {
+    /// The width the panel gets this frame: the user's request, capped by the window.
+    ///
+    /// The panel never takes more than [`PANEL_MAX_WIDTH`] or [`PANEL_MAX_FRACTION`] of the
+    /// window, and never leaves the main column less than [`MAIN_MIN_WIDTH`]. The sidebar gives
+    /// way first (see [`Self::sidebar_fits`]) because it can be reopened from its toggle, while a
+    /// panel squeezed under its minimum is unusable.
+    pub fn clamp_width(requested: f32, window_width: f32, sidebar_width: f32) -> f32 {
+        use crate::theme::ai::{PANEL_MAX_FRACTION, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH};
+        use crate::theme::layout::MAIN_MIN_WIDTH;
+        if !requested.is_finite() {
+            return crate::theme::ai::PANEL_WIDTH;
+        }
+        let window = if window_width.is_finite() {
+            window_width
+        } else {
+            0.0
+        };
+        let sidebar = if Self::sidebar_fits(window, sidebar_width) {
+            sidebar_width.max(0.0)
+        } else {
+            0.0
+        };
+        let cap = PANEL_MAX_WIDTH.min(PANEL_MAX_FRACTION * window);
+        let room = window - sidebar - MAIN_MIN_WIDTH;
+        requested.min(cap).min(room).max(PANEL_MIN_WIDTH)
+    }
+
+    /// Whether the sidebar can stay open beside the narrowest AI panel without squeezing the
+    /// main column below its minimum. Purely a layout question: the saved sidebar preference
+    /// is untouched, so the sidebar comes back as soon as the window is wide enough again.
+    pub fn sidebar_fits(window_width: f32, sidebar_width: f32) -> bool {
+        use crate::theme::ai::PANEL_MIN_WIDTH;
+        use crate::theme::layout::MAIN_MIN_WIDTH;
+        window_width - sidebar_width.max(0.0) - PANEL_MIN_WIDTH >= MAIN_MIN_WIDTH
+    }
+
+    /// The width to keep as the user's request: inside the panel's own bounds, ignoring the
+    /// window, so a resize only changes the effective width, never the saved preference.
+    pub fn requested_width(width: f32) -> f32 {
+        use crate::theme::ai::{PANEL_MAX_WIDTH, PANEL_MIN_WIDTH};
         if width.is_finite() {
-            width.clamp(
-                crate::theme::ai::PANEL_MIN_WIDTH,
-                crate::theme::ai::PANEL_MAX_WIDTH,
-            )
+            width.clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH)
         } else {
             crate::theme::ai::PANEL_WIDTH
         }
@@ -269,6 +315,19 @@ impl AiState {
             self.notice("The session ended before the turn finished.");
         }
     }
+
+    /// Starts over: the transcript, the resumed session and every per-conversation bit go,
+    /// so the next message opens a fresh conversation.
+    pub fn new_chat(&mut self) {
+        self.messages.clear();
+        self.session_id = None;
+        self.tool_open = None;
+        self.error = None;
+        self.last_turn = None;
+        self.status = Some(AiStatus::Idle);
+        self.input = TextEdit::new("");
+        self.input.focused = true;
+    }
 }
 
 /// A short one-line summary of a tool call's arguments for the card title.
@@ -352,20 +411,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn width_is_clamped_and_nan_falls_back() {
-        assert_eq!(
-            AiState::clamp_width(100.0),
-            crate::theme::ai::PANEL_MIN_WIDTH
-        );
-        assert_eq!(
-            AiState::clamp_width(9_999.0),
-            crate::theme::ai::PANEL_MAX_WIDTH
-        );
-        assert_eq!(AiState::clamp_width(400.0), 400.0);
-        assert_eq!(
-            AiState::clamp_width(f32::NAN),
-            crate::theme::ai::PANEL_WIDTH
-        );
+    fn width_clamps_to_the_window_and_keeps_the_main_column_its_minimum() {
+        use crate::theme::ai::{PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PANEL_WIDTH};
+
+        // window, sidebar, requested -> effective
+        let cases = [
+            (1280.0, 247.0, 640.0, 473.0),
+            (1280.0, 247.0, 360.0, 360.0),
+            (1280.0, 247.0, 100.0, PANEL_MIN_WIDTH),
+            (1600.0, 247.0, 900.0, PANEL_MAX_WIDTH),
+            // 900 wide: the sidebar can't stay, so the panel takes 900 - 560.
+            (900.0, 247.0, 640.0, 340.0),
+            (900.0, 0.0, 360.0, 340.0),
+            // A window too small for everything still keeps the panel's minimum.
+            (700.0, 0.0, 360.0, PANEL_MIN_WIDTH),
+        ];
+        for (window, sidebar, requested, expected) in cases {
+            let got = AiState::clamp_width(requested, window, sidebar);
+            assert!(
+                (got - expected).abs() < 0.01,
+                "clamp_width({requested}, {window}, {sidebar}) = {got}, expected {expected}"
+            );
+        }
+        assert_eq!(AiState::clamp_width(f32::NAN, 1280.0, 247.0), PANEL_WIDTH);
+    }
+
+    #[test]
+    fn the_sidebar_gives_way_only_when_the_narrowest_panel_does_not_fit() {
+        assert!(AiState::sidebar_fits(1280.0, 247.0));
+        assert!(AiState::sidebar_fits(900.0, 0.0));
+        assert!(!AiState::sidebar_fits(900.0, 247.0));
+        assert!(!AiState::sidebar_fits(839.0, 0.0));
+        assert!(AiState::sidebar_fits(840.0, 0.0));
+    }
+
+    #[test]
+    fn a_requested_width_stays_inside_the_panel_bounds() {
+        use crate::theme::ai::{PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PANEL_WIDTH};
+        assert_eq!(AiState::requested_width(100.0), PANEL_MIN_WIDTH);
+        assert_eq!(AiState::requested_width(9_999.0), PANEL_MAX_WIDTH);
+        assert_eq!(AiState::requested_width(400.0), 400.0);
+        assert_eq!(AiState::requested_width(f32::NAN), PANEL_WIDTH);
     }
 
     #[test]
@@ -468,6 +554,32 @@ mod tests {
         ai.session_ended();
         assert!(!ai.is_thinking());
         assert_eq!(ai.messages.last().map(|m| m.role), Some(Role::Notice));
+    }
+
+    #[test]
+    fn new_chat_clears_the_transcript_and_the_session() {
+        let mut ai = AiState {
+            session_id: Some("ses-1".into()),
+            tool_open: Some("t1".into()),
+            error: Some("boom".into()),
+            last_turn: Some(AiTurn {
+                duration_ms: 10,
+                cost_usd: 0.0,
+                is_error: true,
+            }),
+            status: Some(AiStatus::Thinking),
+            ..AiState::default()
+        };
+        ai.push_user("hello");
+        ai.notice("a note");
+        ai.new_chat();
+        assert!(ai.messages.is_empty());
+        assert!(ai.session_id.is_none());
+        assert!(ai.tool_open.is_none());
+        assert!(ai.error.is_none());
+        assert!(ai.last_turn.is_none());
+        assert_eq!(ai.status, Some(AiStatus::Idle));
+        assert!(ai.input.focused);
     }
 
     #[test]

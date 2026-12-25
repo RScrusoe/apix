@@ -1,13 +1,18 @@
 mod ai;
+mod body_fold;
 mod cli;
+mod code_edit;
 mod commands;
 mod effects;
 mod environment;
+mod find_text;
 mod fmt;
+mod fold;
 mod history;
 mod markdown;
 mod paths;
 mod prefs;
+mod redact;
 mod request_editor;
 mod request_history;
 mod scenes;
@@ -55,29 +60,48 @@ fn main() {
         scenes: &[
             ("empty", scenes::empty),
             ("success", scenes::success),
+            ("timing-hover", scenes::timing_hover),
+            ("sending-with-previous", scenes::sending_with_previous),
             ("response-cookies", scenes::response_cookies),
+            ("response-cookies-menu", scenes::response_cookies_menu),
+            ("response-headers", scenes::response_headers),
+            ("truncated-response", scenes::truncated_response),
             ("response-find", scenes::response_find),
             ("error", scenes::error),
             ("sidebar", scenes::sidebar),
+            ("sidebar-drag", scenes::sidebar_drag),
             ("sidebar-collapsed", scenes::sidebar_collapsed),
             ("sidebar-empty", scenes::sidebar_empty),
+            ("sidebar-filtered", scenes::sidebar_filtered),
             ("history-menu", scenes::history_menu),
             ("preferences", scenes::preferences),
             ("confirm-delete", scenes::confirm_delete),
+            ("toast-undo", scenes::toast_undo),
             ("environments", scenes::environments),
+            ("environment-menu", scenes::environment_menu),
             ("trash", scenes::trash),
             ("request-history", scenes::request_history),
             ("request-headers", scenes::request_headers),
+            ("request-auth", scenes::request_auth),
             ("request-body", scenes::request_body),
+            ("request-body-folded", scenes::request_body_folded),
             ("graphql-body", scenes::graphql_body),
             ("request-params", scenes::request_params),
             ("request-tabs", scenes::request_tabs),
+            ("tabs-many", scenes::tabs_many),
+            ("body-folded", scenes::body_folded),
+            ("body-long", scenes::body_long),
             ("request-tabs-light", scenes::request_tabs_light),
             ("method-menu", scenes::method_menu),
             ("palette", scenes::palette),
+            ("palette-recent", scenes::palette_recent),
+            ("palette-requests", scenes::palette_requests),
             ("cheat-sheet", scenes::cheat_sheet),
+            ("cheat-sheet-search", scenes::cheat_sheet_search),
             ("ai-panel", scenes::ai_panel),
+            ("ai-panel-with-toast", scenes::ai_panel_with_toast),
             ("ai-model-menu", scenes::ai_model_menu),
+            ("ai-tool-open", scenes::ai_tool_open),
             ("ai-panel-light", scenes::ai_panel_light),
             ("preferences-light", scenes::preferences_light),
         ],

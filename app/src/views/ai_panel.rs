@@ -1,17 +1,21 @@
 //! Right-side AI chat panel: transcript, model picker, status line and composer.
 
 use rune::{
-    Cursor, Drag, El, Key, KeyEvent, Phase, Span, Tx, col, el, icon, rich, row, text, text_input,
+    Cursor, Drag, El, Key, KeyEvent, LiveRegion, Phase, Span, Tx, col, el, icon, rich, row, text,
+    text_input,
 };
 
 use crate::ai::{AiMessage, AiTool, Role};
 use crate::commands;
 use crate::effects;
 use crate::markdown::{self, Block, Inline, Style};
+use crate::redact;
 use crate::state::{Action, State};
-use crate::theme::{Theme, ai};
+use crate::theme::{Theme, ai, alpha};
 
-pub fn view(s: &State) -> El {
+use super::icons;
+
+pub fn view(s: &State, width: f32) -> El {
     let t = &s.theme;
     let content = col()
         .key("ai-content")
@@ -28,26 +32,44 @@ pub fn view(s: &State) -> El {
         .role("complementary")
         .label("AI panel")
         .h_full()
-        .w(s.ai.width)
-        .child(grip(s))
+        .w(width)
+        .child(grip(s, width))
         .child(content)
 }
 
 /// The draggable leading edge: dragging left widens the panel, like the sidebar's mirror.
-fn grip(s: &State) -> El {
+fn grip(s: &State, width: f32) -> El {
     let t = &s.theme;
+    let step = t.metrics.resize_step;
+    let clamped = width.clamp(ai::PANEL_MIN_WIDTH, ai::PANEL_MAX_WIDTH);
     row()
         .key("ai-grip")
         .role("separator")
         .label("Resize AI panel")
+        .description("Left and Right resize; Enter or Home resets")
+        .a11y_value(format!("{clamped:.0} px"))
+        .range_value(
+            f64::from(clamped),
+            f64::from(ai::PANEL_MIN_WIDTH),
+            f64::from(ai::PANEL_MAX_WIDTH),
+        )
+        .range_step(f64::from(step))
         .w(t.metrics.ai_grip_width)
         .h_full()
         .justify_center()
         .cursor(Cursor::ResizeColumn)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(el().w(1.0).h_full().fill(t.border))
         .on_drag(
-            |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
-                Phase::Down => drag.data = s.ai.width,
+            move |s: &mut State, drag: &mut Drag, tx: &mut Tx| match drag.phase {
+                // Start from the width on screen, not the saved request, so a drag moves the
+                // panel at once even when the window had clamped it narrower.
+                Phase::Down => drag.data = width,
                 Phase::Move => {
                     tx.instant();
                     effects::dispatch(s, Action::AiWidth(drag.data - drag.dx), tx);
@@ -61,6 +83,19 @@ fn grip(s: &State) -> El {
                 }
             },
         )
+        .on_step(move |s: &mut State, delta: i32, tx: &mut Tx| {
+            // The grip is the panel's leading edge: Left widens it.
+            let next = width - delta as f32 * step;
+            effects::dispatch(s, Action::AiWidth(next), tx);
+            effects::dispatch(s, Action::AiWidthSettled, tx);
+        })
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if !matches!(ev.key, Key::Enter | Key::Home) {
+                return false;
+            }
+            effects::dispatch(s, Action::AiWidthReset, tx);
+            true
+        })
         .on_double_press_tx(|s, tx| effects::dispatch(s, Action::AiWidthReset, tx))
 }
 
@@ -77,6 +112,8 @@ fn header(s: &State) -> El {
         .child(
             text(status_label(s))
                 .key("ai-status")
+                .role("status")
+                .live_region(LiveRegion::Polite)
                 .font(t.fonts.small)
                 .color(if s.ai.error.is_some() {
                     t.error
@@ -88,16 +125,41 @@ fn header(s: &State) -> El {
         )
         .child(
             row()
-                .key("ai-close")
+                .key("ai-new-chat")
                 .role("button")
-                .label("Close AI panel")
-                .help("Close AI panel (⌘J)")
-                .size(26.0, 26.0)
+                .label("New chat")
+                .help("New chat (⌥⌘J)")
+                .size(ai::HEADER_ACTION, ai::HEADER_ACTION)
                 .center()
                 .radius(t.radii.medium)
                 .hover(t.hover)
                 .focusable(true)
-                .focus_ring(2.0, 1.0, t.focus_ring)
+                .focus_ring(
+                    t.metrics.focus_ring_width,
+                    t.metrics.focus_ring_gap,
+                    t.focus_ring,
+                )
+                .child(icon(&icons::PLUS, ai::HEADER_ICON).color(t.text_muted))
+                .on_press_tx(|s, tx| {
+                    effects::dispatch(s, Action::Run(commands::CommandId::AiNewChat), tx)
+                }),
+        )
+        .child(
+            row()
+                .key("ai-close")
+                .role("button")
+                .label("Close AI panel")
+                .help("Close AI panel (⌘J)")
+                .size(ai::HEADER_ACTION, ai::HEADER_ACTION)
+                .center()
+                .radius(t.radii.medium)
+                .hover(t.hover)
+                .focusable(true)
+                .focus_ring(
+                    t.metrics.focus_ring_width,
+                    t.metrics.focus_ring_gap,
+                    t.focus_ring,
+                )
                 .child(text("×").font(t.fonts.ui).color(t.text_muted))
                 .on_press_tx(|s, tx| effects::dispatch(s, Action::AiToggle, tx)),
         )
@@ -126,7 +188,11 @@ fn model_chip(s: &State) -> El {
         .fill(t.surface_raised)
         .hover(t.hover)
         .focusable(true)
-        .focus_ring(2.0, 1.0, t.focus_ring)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(icon(&CLAUDE, 13.0).color(t.text_muted))
         .child(
             text(s.ai.model_label())
@@ -153,18 +219,15 @@ fn status_label(s: &State) -> String {
 
 fn transcript(s: &State) -> El {
     let t = &s.theme;
+    let secrets = s.environments.secret_values();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let rows: Vec<El> = if s.ai.messages.is_empty() {
-        vec![
-            text("Ask about your saved APIs, or ask me to send one.")
-                .key("ai-empty")
-                .font(t.fonts.small)
-                .color(t.text_faint),
-        ]
+        vec![empty_transcript(s)]
     } else {
         s.ai.messages
             .iter()
             .enumerate()
-            .map(|(index, message)| message_view(t, index, message))
+            .map(|(index, message)| message_view(s, index, message, &secret_refs))
             .collect()
     };
     col()
@@ -178,7 +241,67 @@ fn transcript(s: &State) -> El {
         .children(rows)
 }
 
-fn message_view(t: &Theme, index: usize, message: &AiMessage) -> El {
+/// The first-run state: one sentence and a few prompts that fill the composer, so an empty
+/// panel is a starting point rather than a blank.
+const STARTERS: [&str; 3] = [
+    "Find a request",
+    "Send this request",
+    "Explain this response",
+];
+
+fn empty_transcript(s: &State) -> El {
+    let t = &s.theme;
+    col()
+        .key("ai-empty")
+        .w_full()
+        .gap(t.spacing.small)
+        .child(
+            text("Ask about your saved APIs, or ask me to send one.")
+                .font(t.fonts.small)
+                .color(t.text_faint)
+                .wrap(),
+        )
+        .child(
+            row().flex_wrap().gap(t.spacing.x_small).children(
+                STARTERS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| starter_chip(s, index, label)),
+            ),
+        )
+}
+
+fn starter_chip(s: &State, index: usize, label: &'static str) -> El {
+    let t = &s.theme;
+    row()
+        .key(format!("ai-starter-{index}"))
+        .role("button")
+        .label(label)
+        .help(format!("Fill the composer: {label}"))
+        .h(ai::STARTER_CHIP_HEIGHT)
+        .px(t.spacing.small)
+        .center()
+        .radius(t.radii.pill)
+        .fill(t.surface_raised)
+        .border(t.metrics.hairline_border_width, t.border)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
+        .child(text(label).font(t.fonts.small_medium).color(t.text_muted))
+        .on_press_tx(move |s, tx| effects::dispatch(s, Action::AiFill(label.to_string()), tx))
+}
+
+/// Text as it may be painted: credential-shaped values and environment secrets masked.
+fn masked(text: &str, secrets: &[&str]) -> String {
+    redact::redact_with(text, secrets).into_owned()
+}
+
+fn message_view(s: &State, index: usize, message: &AiMessage, secrets: &[&str]) -> El {
+    let t = &s.theme;
     let key = format!("ai-message-{index}");
     match message.role {
         Role::User => col()
@@ -190,7 +313,7 @@ fn message_view(t: &Theme, index: usize, message: &AiMessage) -> El {
             .radius(t.radii.medium)
             .fill(t.surface_raised)
             .child(
-                text(message.text.clone())
+                text(masked(&message.text, secrets))
                     .font(t.fonts.ui)
                     .color(t.text)
                     .w_full()
@@ -200,20 +323,54 @@ fn message_view(t: &Theme, index: usize, message: &AiMessage) -> El {
             .key(key.clone())
             .w_full()
             .gap(t.spacing.x_small)
-            .children(markdown_blocks(t, &key, &message.text)),
-        Role::Notice => text(message.text.clone())
+            .children(markdown_blocks(t, &key, &masked(&message.text, secrets))),
+        Role::Notice => text(masked(&message.text, secrets))
             .key(key)
             .w_full()
             .font(t.fonts.small)
             .color(t.text_muted),
         Role::Tool => match &message.tool {
-            Some(tool) => tool_card(t, index, tool),
+            Some(tool) => tool_card(s, index, tool, secrets),
             None => col().key(key),
         },
     }
 }
 
-fn tool_card(t: &Theme, index: usize, tool: &AiTool) -> El {
+fn tool_card(s: &State, index: usize, tool: &AiTool, secrets: &[&str]) -> El {
+    let t = &s.theme;
+    let open = s.ai.tool_open.as_deref() == Some(tool.id.as_str());
+    let result_json = tool
+        .result
+        .as_deref()
+        .and_then(|result| serde_json::from_str::<serde_json::Value>(result).ok());
+
+    let mut title = row()
+        .key(format!("ai-tool-{index}-title"))
+        .w_full()
+        .h(ai::TOOL_TITLE_HEIGHT)
+        .gap(t.spacing.small)
+        .center_y()
+        .child(
+            text(format!("Tool: {}", tool.name))
+                .font(t.fonts.small_medium)
+                .color(if tool.is_error { t.error } else { t.accent }),
+        );
+    if result_json.is_some() {
+        title = title.child(
+            text(if open { "▾" } else { "▸" })
+                .font(t.fonts.small)
+                .color(t.text_muted),
+        );
+    }
+    title = title.child(
+        text(masked(&tool.summary, secrets))
+            .font(t.fonts.small)
+            .color(t.text_muted)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+
     let mut card = col()
         .key(format!("ai-tool-{index}"))
         .w_full()
@@ -221,38 +378,58 @@ fn tool_card(t: &Theme, index: usize, tool: &AiTool) -> El {
         .padding(t.spacing.small)
         .radius(t.radii.medium)
         .fill(t.surface_raised)
-        .border(1.0, if tool.is_error { t.error } else { t.border })
-        .child(
-            row()
-                .w_full()
-                .gap(t.spacing.small)
-                .child(
-                    text(tool.name.clone())
-                        .font(t.fonts.small_medium)
-                        .color(t.accent),
-                )
-                .child(
-                    text(tool.summary.clone())
-                        .font(t.fonts.small)
-                        .color(t.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-    if tool.result.is_none() {
-        card = card.child(text("running…").font(t.fonts.small).color(t.text_faint));
+        .border(1.0, if tool.is_error { t.error } else { t.border });
+
+    if result_json.is_some() {
+        let id = tool.id.clone();
+        let label = format!("Tool: {}", tool.name);
+        title = title
+            .role("button")
+            .label(label)
+            .help("Show the raw JSON result")
+            .radius(t.radii.small)
+            .hover(t.hover)
+            .focusable(true)
+            .focus_ring(
+                t.metrics.focus_ring_width,
+                t.metrics.focus_ring_gap,
+                t.focus_ring,
+            )
+            .on_press_tx(move |s, tx| effects::dispatch(s, Action::AiToolToggle(id.clone()), tx));
     }
-    if let Some(result) = &tool.result {
-        card = card.child(
-            text(preview(t, result))
+    card = card.child(title);
+
+    match (&tool.result, &result_json) {
+        (None, _) => card.child(text("running…").font(t.fonts.small).color(t.text_faint)),
+        (Some(_), Some(value)) if open => {
+            let pretty = serde_json::to_string_pretty(&redact::redact_json(value, secrets))
+                .unwrap_or_default();
+            card.child(
+                col()
+                    .key(format!("ai-tool-{index}-json"))
+                    .w_full()
+                    .max_h(ai::TOOL_JSON_MAX_HEIGHT)
+                    .scroll(rune::ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        text(pretty)
+                            .font(t.fonts.mono)
+                            .color(t.text_muted)
+                            .w_full()
+                            .wrap_anywhere(),
+                    ),
+            )
+        }
+        (Some(result), None) => card.child(
+            text(preview(t, &masked(result, secrets)))
                 .font(t.fonts.mono)
                 .color(if tool.is_error { t.error } else { t.text_muted })
                 .w_full()
                 .wrap_anywhere(),
-        );
+        ),
+        (Some(_), Some(_)) => card,
     }
-    card
 }
 
 fn preview(t: &Theme, result: &str) -> String {
@@ -352,10 +529,14 @@ fn send_button(s: &State) -> El {
         .hover(if thinking {
             t.hover
         } else {
-            t.accent.alpha(0.85)
+            t.accent.alpha(alpha::ACCENT_HOVER)
         })
         .focusable(true)
-        .focus_ring(2.0, 1.0, t.focus_ring)
+        .focus_ring(
+            t.metrics.focus_ring_width,
+            t.metrics.focus_ring_gap,
+            t.focus_ring,
+        )
         .child(
             text(if thinking { "■" } else { "↑" })
                 .font(t.fonts.ui_medium)

@@ -38,6 +38,20 @@ impl Node {
         matches!(self.kind, Kind::Request(_))
     }
 
+    pub fn is_folder(&self) -> bool {
+        matches!(self.kind, Kind::Folder)
+    }
+
+    /// Rows a person can drag: requests and folders to move, collections to reorder.
+    pub fn is_draggable(&self) -> bool {
+        self.is_request() || self.is_folder() || self.kind == Kind::Collection
+    }
+
+    /// Rows a drag can land inside: folders and collections.
+    pub fn is_container(&self) -> bool {
+        matches!(self.kind, Kind::Folder | Kind::Collection)
+    }
+
     pub fn request(&self) -> Option<&Request> {
         match &self.kind {
             Kind::Request(request) => Some(request),
@@ -63,7 +77,9 @@ impl Node {
 }
 
 pub fn node_id(collection: &str, rel: &str) -> String {
-    if rel.is_empty() {
+    if collection.is_empty() {
+        rel.to_string()
+    } else if rel.is_empty() {
         collection.to_string()
     } else {
         format!("{collection}/{rel}")
@@ -82,7 +98,7 @@ pub fn new_tree() -> TreeModel<Node> {
 /// collection when the workspace is new.
 pub fn load(root: &Path) -> io::Result<TreeModel<Node>> {
     fs::create_dir_all(root)?;
-    let mut dirs = collection_dirs(root)?;
+    let mut dirs = apix_store::collection_order(root).map_err(io::Error::other)?;
     if dirs.is_empty() {
         let first = root.join(FIRST_COLLECTION);
         save_collection(
@@ -118,17 +134,6 @@ pub fn load(root: &Path) -> io::Result<TreeModel<Node>> {
         tree.set_expanded(&id, true);
     }
     Ok(tree)
-}
-
-fn collection_dirs(root: &Path) -> io::Result<Vec<String>> {
-    let mut names: Vec<String> = fs::read_dir(root)?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| !name.starts_with('.'))
-        .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    Ok(names)
 }
 
 fn insert_items(
@@ -233,6 +238,11 @@ mod tests {
     fn node_ids_join_collection_and_relative_path() {
         assert_eq!(node_id("Scratch", ""), "Scratch");
         assert_eq!(node_id("Scratch", "a/b.toml"), "Scratch/a/b.toml");
+        assert_eq!(
+            node_id("", "Scratch"),
+            "Scratch",
+            "an item trashed outside a collection keeps its own path"
+        );
         let node = Node {
             name: "Label".into(),
             kind: Kind::Folder,
@@ -316,5 +326,25 @@ mod tests {
             ..request
         };
         assert_eq!(top.container_rel(), "");
+    }
+
+    /// Reads 500 request files, the shape a real workspace grows into. Run with
+    /// `cargo test -p apix --release -- --ignored workspace_load`.
+    #[test]
+    #[ignore]
+    fn workspace_load_of_five_hundred_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path()).unwrap();
+        let scratch = dir.path().join("Scratch");
+        let folder = create_folder(&scratch, Path::new(""), "bulk").unwrap();
+        for at in 0..500 {
+            let request = named(&format!("Request {at}"), Method::Get);
+            create_request(&scratch, &folder, &request).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let tree = load(dir.path()).unwrap();
+        let elapsed = started.elapsed();
+        println!("workspace::load of 500 requests took {elapsed:?}");
+        assert_eq!(tree.children(Some("Scratch/bulk")).count(), 500);
     }
 }

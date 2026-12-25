@@ -11,19 +11,25 @@ use apix_http::SendError;
 use rune::{PointerPress, TextEdit};
 use rune_kit::Kit;
 
+use crate::ai::AI_MODELS;
 use crate::commands::{self, CommandId};
 use crate::effects::Runner;
 use crate::environment::{self, EnvironmentSet, VariableEdit};
 use crate::history::{self, Entry, History};
 use crate::paths::Paths;
 use crate::prefs::{self, Preferences};
-use crate::request_editor::{self, AuthKind, BodyMode, Draft, Tab as RequestTab};
-use crate::sidebar::{self, OpenRequest, PendingSave, Sidebar};
+use crate::redact;
+use crate::request_editor::{self, AuthKind, BodyMode, CONTENT_TYPES, Draft, Tab as RequestTab};
+use crate::sidebar::{self, LoadedRequest, OpenRequest, PendingSave, Sidebar};
 use crate::tabs::{self, OpenTab};
 use crate::theme::Theme;
 use crate::transport::{Cancel, Reply};
 
 pub const TICK: Duration = Duration::from_millis(100);
+/// How long a toast stays up before it dismisses itself.
+pub const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+/// Commands the palette remembers under Recent.
+pub const RECENT_COMMANDS: usize = 5;
 /// Typing pause before a find runs, so every keystroke doesn't scan the response.
 pub const FIND_DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -40,6 +46,16 @@ pub struct ResponseCookie {
     pub value: String,
     pub attributes: Vec<(String, Option<String>)>,
     pub raw: String,
+}
+
+/// Headers listed on the response Headers tab.
+pub fn response_header_count(headers: &[(String, String)]) -> usize {
+    headers.len()
+}
+
+/// Cookies listed on the response Cookies tab.
+pub fn response_cookie_count(headers: &[(String, String)]) -> usize {
+    parse_response_cookies(headers).len()
 }
 
 pub fn parse_response_cookies(headers: &[(String, String)]) -> Vec<ResponseCookie> {
@@ -76,6 +92,73 @@ pub fn parse_response_cookies(headers: &[(String, String)]) -> Vec<ResponseCooki
         .collect()
 }
 
+/// An attribute of a `Set-Cookie` value (`Domain`, `Path`, `Expires`, …), empty when absent.
+pub fn cookie_attribute(cookie: &ResponseCookie, name: &str) -> String {
+    cookie
+        .attributes
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+/// The two tables of the response pane, so a menu row and the view that draws it can never
+/// disagree about what a column holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseTableKind {
+    Headers,
+    Cookies,
+}
+
+impl ResponseTableKind {
+    /// Column titles, in display order.
+    pub fn columns(self) -> &'static [&'static str] {
+        match self {
+            Self::Headers => &["Name", "Value"],
+            Self::Cookies => &["Name", "Value", "Domain", "Path", "Expires"],
+        }
+    }
+
+    /// How many rows the reply has in this table.
+    pub fn len(self, reply: &Reply) -> usize {
+        match self {
+            Self::Headers => reply.response.headers.len(),
+            Self::Cookies => response_cookie_count(&reply.response.headers),
+        }
+    }
+
+    /// Row `index` as one string per column, empty attributes as "".
+    pub fn row(self, reply: &Reply, index: usize) -> Option<Vec<String>> {
+        match self {
+            Self::Headers => reply
+                .response
+                .headers
+                .get(index)
+                .map(|(name, value)| vec![name.clone(), value.clone()]),
+            Self::Cookies => {
+                let cookies = parse_response_cookies(&reply.response.headers);
+                let cookie = cookies.get(index)?;
+                Some(vec![
+                    cookie.name.clone(),
+                    cookie.value.clone(),
+                    cookie_attribute(cookie, "Domain"),
+                    cookie_attribute(cookie, "Path"),
+                    cookie_attribute(cookie, "Expires"),
+                ])
+            }
+        }
+    }
+}
+
+/// An open context menu on a response table: which table, row and column, and where it opened.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponseTableMenu {
+    pub kind: ResponseTableKind,
+    pub row: usize,
+    pub column: usize,
+    pub point: PointerPress,
+}
+
 pub enum Flight {
     Idle,
     Sending {
@@ -92,38 +175,215 @@ pub enum Outcome {
     Failed(SendError),
 }
 
+/// What the palette is scoped to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteScope {
+    All,
+    /// Only the workspace's requests, from ⌘P.
+    Requests,
+}
+
 pub struct Palette {
     pub selected: usize,
+    pub scope: PaletteScope,
+    /// The rows for the current query and scope, rebuilt on open and on every input change
+    /// rather than on every frame and arrow key.
+    pub matches: Vec<PaletteEntry>,
+}
+
+impl Palette {
+    pub fn new(scope: PaletteScope) -> Self {
+        Self {
+            selected: 0,
+            scope,
+            matches: Vec::new(),
+        }
+    }
+}
+
+/// What running a palette row does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteItem {
+    Command(CommandId),
+    /// Opens this sidebar row (a request's node id).
+    Request(String),
+    /// Makes this environment active.
+    Environment(String),
+}
+
+/// One row of the palette: its group heading, its title and what it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub group: String,
+    pub title: String,
+    pub item: PaletteItem,
 }
 
 pub struct ResponseFind {
     pub open: bool,
+    /// Which body this search reads: chosen by what has focus when ⌘F opens.
+    pub source: FindSource,
     pub query: TextEdit,
     pub hits: Arc<Vec<(usize, Range<usize>)>>,
+    /// The request body hits as absolute ranges, for highlighting and selecting in the editor.
+    pub request_hits: Arc<Vec<Range<usize>>>,
     pub selected: usize,
     pub results_query: Option<String>,
     pub generation: u64,
     /// The query waiting out the debounce, and when it is due.
     pub pending: Option<PendingFind>,
+    /// The element that had focus when find opened, so closing it can hand focus back.
+    pub return_to: Option<String>,
+}
+
+/// The body a find searches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FindSource {
+    #[default]
+    Response,
+    Request,
+}
+
+impl FindSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Response => "response",
+            Self::Request => "request body",
+        }
+    }
 }
 
 pub struct PendingFind {
     pub query: String,
+    pub source: FindSource,
     /// When to run it; `None` once sent, while its results are on the way.
     pub due: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+pub struct ToastAction {
+    pub label: String,
+    pub action: Action,
+}
+
+/// A short-lived notice with a tone and an optional action, like "Deleted 'X' · Undo".
+pub struct Toast {
+    pub text: String,
+    pub tone: ToastTone,
+    pub action: Option<ToastAction>,
+    /// Clock seconds when it goes; `None` while the countdown is paused or not yet armed.
+    pub due: Option<f64>,
+    /// Seconds left when the pointer froze the countdown; `None` when not paused.
+    pub remaining: Option<f64>,
+    /// The pointer is over the toast, so the countdown must not run.
+    pub hovered: bool,
+}
+
+impl Toast {
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: ToastTone::Info,
+            action: None,
+            due: None,
+            remaining: None,
+            hovered: false,
+        }
+    }
+
+    pub fn success(text: impl Into<String>) -> Self {
+        Self {
+            tone: ToastTone::Success,
+            ..Self::info(text)
+        }
+    }
+
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self {
+            tone: ToastTone::Warning,
+            ..Self::info(text)
+        }
+    }
+
+    pub fn danger(text: impl Into<String>) -> Self {
+        Self {
+            tone: ToastTone::Danger,
+            ..Self::info(text)
+        }
+    }
+
+    pub fn with_action(mut self, label: impl Into<String>, action: Action) -> Self {
+        self.action = Some(ToastAction {
+            label: label.into(),
+            action,
+        });
+        self
+    }
+}
+
+impl From<&str> for Toast {
+    fn from(text: &str) -> Self {
+        Self::info(text)
+    }
+}
+
+impl From<String> for Toast {
+    fn from(text: String) -> Self {
+        Self::info(text)
+    }
+}
+
+impl std::ops::Deref for Toast {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
 }
 
 impl Default for ResponseFind {
     fn default() -> Self {
         Self {
             open: false,
+            source: FindSource::Response,
             query: TextEdit::new(""),
             hits: Arc::new(Vec::new()),
+            request_hits: Arc::new(Vec::new()),
             selected: 0,
             results_query: None,
             generation: 0,
             pending: None,
+            return_to: None,
         }
+    }
+}
+
+impl ResponseFind {
+    /// Gives the query a fresh edit history (Rune treats a field it has never focused as newly
+    /// requested, so it wins over the field that had focus), selects it all and focuses it.
+    pub fn refocus(&mut self) {
+        let text = self.query.text.clone();
+        let mut query = TextEdit::new(&text);
+        query.set_selection(0, text.len());
+        query.focused = true;
+        self.query = query;
+    }
+
+    /// Drops the hits and any queued query; an in-flight search's result is then stale.
+    pub fn invalidate_hits(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.hits = Arc::new(Vec::new());
+        self.request_hits = Arc::new(Vec::new());
+        self.results_query = None;
+        self.selected = 0;
+        self.pending = None;
     }
 }
 
@@ -135,24 +395,38 @@ pub struct State {
     pub flight: Flight,
     pub next_request_id: u64,
     pub outcome: Option<Outcome>,
+    /// The last finished reply, kept on screen (dimmed) while a re-send is in flight and
+    /// collapsible under an error.
+    pub previous: Option<Reply>,
+    /// Whether the previous reply's disclosure under an error is expanded.
+    pub previous_open: bool,
     pub find: ResponseFind,
     pub tab: Tab,
     pub request_tab: RequestTab,
     pub draft: Draft,
     pub method_menu: bool,
     pub method_menu_active: usize,
+    /// The highlighted row of whichever popup list is open (body mode, content type, header
+    /// content type, AI model, response history).
+    pub popup_active: usize,
     /// UI scale, `1.0` at the default size.
     pub zoom: f32,
     pub wrap: bool,
-    pub request_editor_height: f32,
+    /// `None` has no cap; `Some` is the upper bound the user dragged to. The pane hugs its
+    /// content below either.
+    pub request_editor_height: Option<f32>,
     pub body_mode_menu: bool,
     pub content_type_menu: bool,
     pub content_type_header_menu: Option<usize>,
     pub palette: Option<Palette>,
+    /// The last commands run, newest first, for the palette's Recent group.
+    pub recent: Vec<CommandId>,
     /// Lives outside `palette` so the input's edit accessor never has to unwrap.
     pub palette_query: TextEdit,
     pub cheat_sheet: bool,
-    pub notice: Option<String>,
+    /// The cheat sheet's search text.
+    pub cheat_query: TextEdit,
+    pub notice: Option<Toast>,
     pub runner: Option<Runner>,
     pub cancel: Option<Cancel>,
     /// `None` keeps tests and scenes away from the real disk.
@@ -160,23 +434,48 @@ pub struct State {
     pub prefs: Preferences,
     pub sidebar: Sidebar,
     pub open: Option<OpenRequest>,
+    /// The open-request load the active session is waiting for; results with an older value
+    /// belong to a request that is no longer open here and are dropped.
+    pub open_generation: u64,
+    pub next_open_generation: u64,
     pub autosave: Option<PendingSave>,
+    /// Bumped by every action but the per-frame tick and by every text edit, so per-frame work
+    /// can skip what has not changed. A theme change is an action too, which is why caches of
+    /// themed output may key on it.
+    pub revision: u64,
+    /// The revision the autosave check last looked at: equal means nothing changed since.
+    pub autosave_checked: Option<u64>,
+    /// The request body's highlight spans, kept between frames.
+    pub body_spans: std::cell::RefCell<crate::request_editor::BodySpans>,
     pub history: History,
     pub history_menu: bool,
     pub request_history: crate::request_history::RequestHistory,
     pub request_history_open: bool,
+    /// Search text and selected row (a real index into the history) of the history modal.
+    pub request_history_query: TextEdit,
+    pub request_history_selected: Option<usize>,
     /// The history file is read on first use, never at startup.
     pub request_history_loaded: bool,
     pub trash_open: bool,
     pub trash_entries: Vec<crate::trash::TrashEntry>,
+    /// The "Empty trash?" confirmation is up.
+    pub empty_trash_confirm: bool,
     pub environment_editor: bool,
+    /// The environment dropdown under the tab row.
+    pub environment_menu: bool,
+    /// The environment being renamed inline in the dialog's list, and its edit buffer.
+    pub environment_rename: Option<String>,
+    pub environment_rename_edit: TextEdit,
     pub environments: EnvironmentSet,
     pub environment_path: Option<std::path::PathBuf>,
     pub environment_name: TextEdit,
     pub environment_rows: Vec<VariableEdit>,
+    /// Selection and column widths of the dialog's variable table.
+    pub environment_table: rune_kit::TableState,
     pub preferences: bool,
     pub kept_edit: TextEdit,
     pub max_edit: TextEdit,
+    pub timeout_edit: TextEdit,
     /// Unix seconds; injectable so relative timestamps are stable in tests and scenes.
     pub clock: fn() -> u64,
     pub ai: crate::ai::AiState,
@@ -186,6 +485,26 @@ pub struct State {
     /// Every open request tab; the active one's session is the fields above.
     pub tabs: Vec<OpenTab>,
     pub active_tab: usize,
+    /// Tabs closed recently, newest last, so ⌘⇧T can bring them back.
+    pub closed_tabs: Vec<OpenTab>,
+    /// Closed blocks of the response body currently shown.
+    pub folds: crate::fold::FoldState,
+    /// The pointer is over the inline timing bar, so its breakdown is open.
+    pub timing_hover: bool,
+    /// The timing bar was pressed, so its breakdown stays open without the pointer.
+    pub timing_open: bool,
+    /// Which pane the user last worked in; ⌘F follows it when no text field holds focus.
+    pub body_focus: FindSource,
+    /// The pointer is over the "Truncated" badge, so its explanation is open.
+    pub truncated_hover: bool,
+    /// The "Truncated" badge was pressed, so its explanation stays open without the pointer.
+    pub truncated_open: bool,
+    /// Selection, sort and keyboard cursor of the response Headers table.
+    pub response_headers_table: rune_kit::TableState,
+    /// The same for the response Cookies table.
+    pub response_cookies_table: rune_kit::TableState,
+    /// The row context menu of either response table, when open.
+    pub response_table_menu: Option<ResponseTableMenu>,
 }
 
 fn unix_now() -> u64 {
@@ -213,21 +532,26 @@ impl State {
             flight: Flight::Idle,
             next_request_id: 0,
             outcome: None,
+            previous: None,
+            previous_open: false,
             find: ResponseFind::default(),
             tab: Tab::Body,
             request_tab: RequestTab::Headers,
             draft: Draft::default(),
             method_menu: false,
             method_menu_active: 0,
+            popup_active: 0,
             zoom: crate::zoom::DEFAULT,
             wrap: true,
-            request_editor_height: prefs::DEFAULT_REQUEST_EDITOR_HEIGHT,
+            request_editor_height: None,
             body_mode_menu: false,
             content_type_menu: false,
             content_type_header_menu: None,
             palette: None,
+            recent: Vec::new(),
             palette_query: TextEdit::new(""),
             cheat_sheet: false,
+            cheat_query: TextEdit::new(""),
             notice: None,
             runner: None,
             cancel: None,
@@ -235,28 +559,51 @@ impl State {
             prefs: Preferences::default(),
             sidebar: Sidebar::new(prefs::DEFAULT_SIDEBAR_WIDTH),
             open: None,
+            open_generation: 0,
+            next_open_generation: 1,
             autosave: None,
+            revision: 0,
+            autosave_checked: None,
+            body_spans: std::cell::RefCell::default(),
             history: History::default(),
             history_menu: false,
+            truncated_hover: false,
+            truncated_open: false,
             request_history: crate::request_history::RequestHistory::default(),
             request_history_open: false,
+            request_history_query: TextEdit::new(""),
+            request_history_selected: None,
             request_history_loaded: false,
             trash_open: false,
             trash_entries: Vec::new(),
+            empty_trash_confirm: false,
             environment_editor: false,
+            environment_menu: false,
+            environment_rename: None,
+            environment_rename_edit: TextEdit::new(""),
             environments: EnvironmentSet::default(),
             environment_path: None,
             environment_name: TextEdit::new(""),
             environment_rows: Vec::new(),
+            environment_table: rune_kit::TableState::new(),
             preferences: false,
             kept_edit: TextEdit::new(""),
             max_edit: TextEdit::new(""),
+            timeout_edit: TextEdit::new(""),
             clock: unix_now,
             ai: crate::ai::AiState::default(),
             themes: Vec::new(),
             themes_loaded: false,
             tabs: vec![OpenTab::default()],
             active_tab: 0,
+            closed_tabs: Vec::new(),
+            folds: crate::fold::FoldState::default(),
+            timing_hover: false,
+            timing_open: false,
+            body_focus: FindSource::Response,
+            response_headers_table: rune_kit::TableState::new().key("headers"),
+            response_cookies_table: rune_kit::TableState::new().key("cookies"),
+            response_table_menu: None,
         }
     }
 }
@@ -291,6 +638,12 @@ impl State {
             ..Self::with_theme(theme)
         }
     }
+
+    /// Records that the editor's inputs may have changed, so per-frame work keyed on
+    /// [`State::revision`] runs again. Wrapping is fine: a cache only compares equality.
+    pub fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
 }
 
 // Built once per user action and consumed immediately, so the size of the reply variant is harmless.
@@ -298,13 +651,20 @@ impl State {
 #[derive(Clone)]
 pub enum Action {
     Run(CommandId),
+    /// Open find on a source chosen from where focus is right now.
+    FindOpen {
+        focused: Option<String>,
+    },
     FindNext,
     FindPrevious,
     FindClose,
     FindResultsReady {
+        source: FindSource,
         query: String,
         generation: u64,
         hits: Vec<(usize, Range<usize>)>,
+        /// The exact request text that was searched, so results from before an edit are dropped.
+        text: Option<String>,
     },
     Completed {
         id: u64,
@@ -312,10 +672,20 @@ pub enum Action {
     },
     Tick(f64),
     SelectTab(Tab),
+    ToggleFold(usize),
+    FoldAll,
+    UnfoldAll,
+    /// The request body's folded view: show it or go back to editing.
+    ToggleBodyFold,
+    ToggleRequestFold(usize),
+    RequestFoldAll,
+    RequestFoldUnfoldAll,
+    TogglePreviousResponse,
     SelectRequestTab(RequestTab),
     OpenTabNew,
     OpenTabClose(usize),
     OpenTabSelect(usize),
+    ReopenTab,
     SetMethod(Method),
     MethodMenu(bool),
     MethodMenuMove(isize),
@@ -323,6 +693,7 @@ pub enum Action {
     PasteCurl(String),
     PostmanFile(Result<String, String>),
     PostmanExported(Result<String, String>),
+    BodySaved(Result<String, String>),
     AddHeader,
     RemoveHeader(usize),
     ToggleHeader(usize),
@@ -332,6 +703,7 @@ pub enum Action {
     RemovePathParam(usize),
     TogglePathParam(usize),
     SetAuthKind(AuthKind),
+    ToggleAuthReveal,
     ToggleApiKeyLocation,
     SetBodyMode(BodyMode),
     SetContentType(String),
@@ -345,26 +717,38 @@ pub enum Action {
     ChooseBinaryFile,
     BinaryFile(Option<std::path::PathBuf>),
     RequestEditorHeight(f32),
+    RequestEditorHeightReset,
     RequestEditorHeightSettled,
     AddFormField,
     RemoveFormField(usize),
     AddPart,
     RemovePart(usize),
-    TogglePartFile(usize),
+    SetPartFile {
+        index: usize,
+        file: bool,
+    },
+    ChoosePartFile(usize),
+    PartFile {
+        index: usize,
+        path: std::path::PathBuf,
+    },
     TogglePart(usize),
+    FormatBody,
     PaletteMove(isize),
     PaletteReset,
     PaletteRunSelected,
     PaletteRun(CommandId),
+    PaletteRunItem(PaletteItem),
     Dismiss,
     /// The window is closing: flush anything still waiting to reach disk.
     Quit,
     LoadWorkspace,
+    /// A worker finished opening a request: formatted draft, environments and history.
+    RequestLoaded(crate::sidebar::LoadedRequest),
     OpenNode(String),
     ClickNode(String),
     RenameCommit,
     RenameCancel,
-    ConfirmDelete,
     SidebarContextMenu {
         id: String,
         point: PointerPress,
@@ -375,15 +759,25 @@ pub enum Action {
     CopyItem,
     CutItem,
     PasteItem,
-    RequestDragStart(String),
-    RequestDragTarget(Option<String>),
-    RequestDragPoint([f32; 2]),
-    RequestDragEnd(bool),
+    ItemDragStart(String),
+    ItemDragTarget {
+        id: Option<String>,
+        row: Option<usize>,
+        side: crate::sidebar::DropSide,
+    },
+    ItemDragPoint([f32; 2]),
+    ItemDragEnd(bool),
     SidebarWidth(f32),
     SidebarWidthSettled,
     SidebarWidthReset,
     SetKept(u32),
     SetMaxResponseMb(u32),
+    /// The cap's +/- buttons: moves it and keeps the input in step.
+    StepMaxResponse(i32),
+    SetTimeout(u64),
+    ToggleVerifyTls,
+    ToggleFollowRedirects,
+    SetEditorFontSize(f32),
     CopyThemePrompt,
     CopyThemePath,
     ReloadTheme,
@@ -393,26 +787,55 @@ pub enum Action {
     EnvironmentMenu(bool),
     RequestHistoryOpen(bool),
     RequestHistoryReopen(usize),
+    RequestHistorySelect(usize),
+    RequestHistoryMove(isize),
+    RequestHistorySubmit,
     RequestHistoryClear,
     SetRequestHistoryKept(u32),
     TrashOpen(bool),
     TrashRestore(usize),
     TrashEmpty,
+    /// Puts trashed entries back where they came from (the undo toast's action).
+    UndoDelete(Vec<crate::trash::TrashEntry>),
+    /// Puts a deleted environment back, at its old place and active again.
+    UndoEnvironmentRemove {
+        index: usize,
+        environment: crate::environment::Environment,
+    },
+    /// Restores the request history a Clear wiped.
+    UndoRequestHistoryClear(crate::request_history::RequestHistory),
+    /// Asks before emptying Trash for good.
+    TrashEmptyAsk,
     EnvironmentSelect(String),
+    EnvironmentClear,
+    EnvironmentMenuToggle,
     EnvironmentAdd,
     EnvironmentRemove,
-    EnvironmentNameCommit,
+    EnvironmentRenameStart(String),
+    EnvironmentRenameCommit,
+    EnvironmentRenameCancel,
     AddEnvironmentVariable,
     RemoveEnvironmentVariable(usize),
+    ToggleEnvironmentVariableEnabled(usize),
+    ToggleEnvironmentVariableSecret(usize),
+    RevealEnvironmentVariable(usize),
     TreeKey(String),
+    /// The sidebar filter box changed; re-applies its text to the tree.
+    SidebarFilter,
     AiToggle,
     AiSend,
     AiCancel,
+    /// Starts a fresh AI conversation: clears the transcript, session and errors.
+    AiNewChat,
+    /// A starter prompt: fills the composer with it.
+    AiFill(String),
     AiWidth(f32),
     AiWidthSettled,
     AiWidthReset,
     AiModelMenu(bool),
     AiModelSelect(Option<String>),
+    /// Open or close the raw-JSON disclosure of one tool card.
+    AiToolToggle(String),
     SetAiDisabled(bool),
     ThemeSelect(String),
     ThemeDelete(String),
@@ -425,6 +848,29 @@ pub enum Action {
         generation: u64,
     },
     AiFailed(String),
+    /// Copy one cell of a response table (the row menu's "Copy value").
+    CopyResponseCell {
+        kind: ResponseTableKind,
+        row: usize,
+        column: usize,
+    },
+    /// Copy a whole response table row, columns joined by tabs.
+    CopyResponseRow {
+        kind: ResponseTableKind,
+        row: usize,
+    },
+    /// Copy the error card's text (class, hint and technical detail).
+    CopyErrorDetails(String),
+    /// The pointer entered or left the toast; the countdown pauses while it is over it.
+    ToastHover(bool),
+    /// A press on the toast's close button: an action toast has no deadline of its own.
+    ToastDismiss,
+    /// The pointer entered or left the "Truncated" badge.
+    TruncatedHover(bool),
+    /// A press on the "Truncated" badge: pins its explanation open or closed.
+    TruncatedToggle,
+    /// A press on the inline timing bar: pins its breakdown open or closed.
+    TimingToggle,
 }
 
 pub enum Effect {
@@ -435,6 +881,12 @@ pub enum Effect {
     },
     Cancel,
     Copy(String),
+    /// Read the clipboard and paste it as a cURL request.
+    PasteCurl,
+    SaveBody {
+        text: String,
+        file_name: String,
+    },
     WakeAfter(Duration),
     OpenPostman,
     ExportPostman {
@@ -442,12 +894,23 @@ pub enum Effect {
         file_name: String,
     },
     ChooseBinaryFile,
+    ChoosePartFile(usize),
     FindResponse {
         query: String,
         generation: u64,
         lines: Arc<Document>,
     },
+    /// Search the request body off the UI thread; it is plain text, not a prepared document.
+    FindRequest {
+        query: String,
+        generation: u64,
+        text: String,
+    },
     ScrollToResponseLine(usize),
+    /// Reveal a visible row of the folded request body.
+    ScrollToRequestRow(usize),
+    /// Reveal a line of the editable request body.
+    ScrollToRequestLine(usize),
     AiSend {
         text: String,
     },
@@ -456,6 +919,25 @@ pub enum Effect {
     LoadThemes,
     DeleteTheme {
         path: std::path::PathBuf,
+    },
+    /// Serialize and write a history snapshot off the UI thread.
+    SaveHistory {
+        path: std::path::PathBuf,
+        entries: Vec<crate::history::Entry>,
+        ticket: crate::history::SaveTicket,
+    },
+    /// Read a request's environments and history and format its body off the UI thread.
+    LoadRequest(crate::sidebar::OpenLoad),
+    /// Read the whole workspace off the UI thread.
+    LoadWorkspace {
+        generation: u64,
+        paths: crate::paths::Paths,
+        now: u64,
+    },
+    /// Apply a smaller retention limit to every stored history off the UI thread.
+    TrimHistories {
+        root: std::path::PathBuf,
+        keep: usize,
     },
 }
 
@@ -478,6 +960,19 @@ impl State {
         }
     }
 
+    /// The reply the response pane is showing: the previous one while a re-send runs, or under
+    /// an error when its disclosure is open, otherwise the finished reply.
+    pub fn shown_reply(&self) -> Option<&Reply> {
+        if self.is_sending() {
+            return self.previous.as_ref();
+        }
+        match &self.outcome {
+            Some(Outcome::Done(reply)) => Some(reply),
+            Some(Outcome::Failed(_)) if self.previous_open => self.previous.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn has_url(&self) -> bool {
         !self.url.text.trim().is_empty()
     }
@@ -490,19 +985,185 @@ impl State {
             || self.request_history_open
             || self.trash_open
             || self.environment_editor
+            || self.environment_menu
             || self.method_menu
             || self.body_mode_menu
             || self.content_type_menu
             || self.content_type_header_menu.is_some()
             || self.sidebar.context_point.is_some()
-            || !self.sidebar.confirm_delete.is_empty()
+            || self.empty_trash_confirm
     }
 
-    pub fn palette_matches(&self) -> Vec<&'static commands::Command> {
-        commands::ranked(&self.palette_query.text)
-            .into_iter()
-            .filter(|command| !(self.prefs.ai_disabled && command.id.is_ai()))
-            .collect()
+    /// Closes every modal overlay, so opening one can never stack on another.
+    pub fn close_overlays(&mut self) {
+        self.palette = None;
+        self.cheat_sheet = false;
+        self.cheat_query.focused = false;
+        self.preferences = false;
+        self.history_menu = false;
+        self.request_history_open = false;
+        self.trash_open = false;
+        self.environment_editor = false;
+        self.environment_menu = false;
+        self.method_menu = false;
+        self.body_mode_menu = false;
+        self.content_type_menu = false;
+        self.content_type_header_menu = None;
+        self.response_table_menu = None;
+        self.ai.model_menu = false;
+        self.empty_trash_confirm = false;
+        sidebar::close_context_menu(self);
+    }
+
+    /// Closes the popup lists anchored to controls (body mode, content type, model, history).
+    pub fn close_popups(&mut self) {
+        self.body_mode_menu = false;
+        self.content_type_menu = false;
+        self.content_type_header_menu = None;
+        self.ai.model_menu = false;
+        self.history_menu = false;
+    }
+
+    /// Closes only the overlay drawn on top. Layers paint in `views::view`'s order, so this
+    /// walks that order backwards: one Escape closes one thing.
+    pub fn dismiss_topmost(&mut self) {
+        if self.ai.model_menu {
+            self.ai.model_menu = false;
+        } else if self.content_type_header_menu.is_some() {
+            self.content_type_header_menu = None;
+        } else if self.content_type_menu {
+            self.content_type_menu = false;
+        } else if self.body_mode_menu {
+            self.body_mode_menu = false;
+        } else if self.method_menu {
+            self.method_menu = false;
+        } else if self.history_menu {
+            self.history_menu = false;
+        } else if self.response_table_menu.is_some() {
+            self.response_table_menu = None;
+        } else if self.truncated_open {
+            self.truncated_open = false;
+        } else if self.timing_open {
+            self.timing_open = false;
+        } else if self.environment_menu {
+            self.environment_menu = false;
+        } else if self.sidebar.context_point.is_some() {
+            sidebar::close_context_menu(self);
+        } else if self.empty_trash_confirm {
+            self.empty_trash_confirm = false;
+        } else if self.request_history_open {
+            self.request_history_open = false;
+        } else if self.trash_open {
+            self.trash_open = false;
+        } else if self.environment_editor {
+            self.environment_editor = false;
+        } else if self.preferences {
+            self.preferences = false;
+        } else if self.cheat_sheet {
+            self.cheat_sheet = false;
+            self.cheat_query.focused = false;
+        } else if self.palette.is_some() {
+            self.palette = None;
+        } else if self.find.open {
+            self.find.open = false;
+            self.find.query.focused = false;
+            self.find.return_to = None;
+        } else {
+            self.sidebar.drag_source = None;
+            self.sidebar.drag_target = None;
+        }
+    }
+
+    /// Every row the palette shows, in order, grouped by source: Recent, the command
+    /// groups, Requests and Environments. Hidden when disabled, so ↑/↓ never lands on a
+    /// row that cannot run.
+    pub fn palette_matches(&self) -> Vec<PaletteEntry> {
+        use commands::CommandGroup;
+
+        let scope = self
+            .palette
+            .as_ref()
+            .map_or(PaletteScope::All, |palette| palette.scope);
+        let query = self.palette_query.text.trim().to_lowercase();
+        let mut entries: Vec<PaletteEntry> = Vec::new();
+        let mut already: Vec<CommandId> = Vec::new();
+        if scope == PaletteScope::All {
+            if query.is_empty() {
+                for id in &self.recent {
+                    if !self.command_available(*id) {
+                        continue;
+                    }
+                    entries.push(PaletteEntry {
+                        group: "Recent".into(),
+                        title: commands::command(*id).title.into(),
+                        item: PaletteItem::Command(*id),
+                    });
+                    already.push(*id);
+                }
+            }
+            // `ranked` is the scorer: it decides both membership (no loose subsequences)
+            // and the order inside each group.
+            let ordered = commands::ranked(&query);
+            for group in CommandGroup::ALL {
+                for command in ordered.iter().filter(|command| {
+                    command.group == group
+                        && !already.contains(&command.id)
+                        && self.command_available(command.id)
+                }) {
+                    entries.push(PaletteEntry {
+                        group: group.title().into(),
+                        title: command.title.into(),
+                        item: PaletteItem::Command(command.id),
+                    });
+                }
+            }
+            for environment in self
+                .environments
+                .environments
+                .iter()
+                .filter(|env| query.is_empty() || env.name.to_lowercase().contains(&query))
+            {
+                entries.push(PaletteEntry {
+                    group: "Environments".into(),
+                    title: environment.name.clone(),
+                    item: PaletteItem::Environment(environment.name.clone()),
+                });
+            }
+        }
+        for id in self.sidebar.request_ids() {
+            let Some(node) = self.sidebar.tree.get(id) else {
+                continue;
+            };
+            if !query.is_empty() && commands::match_score(&query, &node.name).is_none() {
+                continue;
+            }
+            entries.push(PaletteEntry {
+                group: "Requests".into(),
+                title: node.name.clone(),
+                item: PaletteItem::Request(id.clone()),
+            });
+        }
+        entries
+    }
+
+    /// Rebuilds the open palette's rows after its query, scope or request list changed.
+    pub fn refresh_palette(&mut self) {
+        let matches = self.palette_matches();
+        if let Some(palette) = self.palette.as_mut() {
+            palette.matches = matches;
+        }
+    }
+
+    /// Whether a command can run now and is not hidden by a disabled feature.
+    fn command_available(&self, id: CommandId) -> bool {
+        !(self.prefs.ai_disabled && id.is_ai()) && commands::is_enabled(self, id)
+    }
+
+    /// The monospace style, scaled by the editor font size preference.
+    pub fn mono_font(&self) -> rune::TextStyle {
+        let mut font = self.theme.fonts.mono;
+        font.size = self.prefs.editor_font_size;
+        font
     }
 
     fn request(&self) -> Request {
@@ -570,13 +1231,18 @@ fn paste_curl(s: &mut State, text: &str) -> Vec<Effect> {
                 }
             }
             s.outcome = None;
-            s.notice = Some(if parsed.notes.is_empty() {
-                format!("Pasted {source_name} request")
-            } else {
-                parsed.notes.join(" · ")
-            });
+            s.previous = None;
+            s.previous_open = false;
+            s.notice = Some(
+                if parsed.notes.is_empty() {
+                    format!("Pasted {source_name} request")
+                } else {
+                    parsed.notes.join(" · ")
+                }
+                .into(),
+            );
         }
-        Err(error) => s.notice = Some(format!("Could not parse {source_name}: {error}")),
+        Err(error) => s.notice = Some(format!("Could not parse {source_name}: {error}").into()),
     }
     Vec::new()
 }
@@ -666,14 +1332,14 @@ fn import_postman(s: &mut State, result: Result<String, String>) -> Vec<Effect> 
     let json = match result {
         Ok(json) => json,
         Err(error) => {
-            s.notice = Some(format!("Could not read the collection: {error}"));
+            s.notice = Some(format!("Could not read the collection: {error}").into());
             return Vec::new();
         }
     };
     let imported = match apix_postman::import(&json) {
         Ok(imported) => imported,
         Err(error) => {
-            s.notice = Some(format!("Could not import the collection: {error}"));
+            s.notice = Some(format!("Could not import the collection: {error}").into());
             return Vec::new();
         }
     };
@@ -685,46 +1351,78 @@ fn import_postman(s: &mut State, result: Result<String, String>) -> Vec<Effect> 
     let warnings = imported.warnings.len();
     match apix_store::save_collection(&paths.collection_dir(&name), &imported.collection) {
         Ok(()) => {
+            let _ = apix_store::append_collection(paths.workspace(), &name);
             sidebar::reload_tree(s, None);
             let note = if warnings == 0 {
                 format!("Imported {name}")
             } else {
                 format!("Imported {name} · {warnings} warnings")
             };
-            s.notice = Some(note);
+            s.notice = Some(note.into());
         }
-        Err(error) => s.notice = Some(format!("Could not save the import: {error}")),
+        Err(error) => s.notice = Some(format!("Could not save the import: {error}").into()),
     }
     Vec::new()
 }
 
 pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
-    if !matches!(action, Action::Tick(_)) {
+    if !matches!(
+        action,
+        Action::Tick(_)
+            | Action::ToastHover(_)
+            | Action::TruncatedHover(_)
+            | Action::RequestLoaded(_)
+    ) {
         s.notice = None;
+        s.touch();
     }
     match action {
         Action::Run(id) => run_command(s, id),
-        Action::FindNext => step_response_find(s, false),
-        Action::FindPrevious => step_response_find(s, true),
+        Action::FindOpen { focused } => open_find(s, find_source(s, focused.as_deref())),
+        Action::FindNext => step_find(s, false),
+        Action::FindPrevious => step_find(s, true),
         Action::FindClose => {
             s.find.open = false;
             s.find.query.focused = false;
+            s.find.return_to = None;
             Vec::new()
         }
         Action::FindResultsReady {
+            source,
             query,
             generation,
             hits,
+            text,
         } => {
-            if s.find.open && s.find.generation == generation && s.find.query.text == query {
+            let text_matches = match (&text, source) {
+                (Some(searched), FindSource::Request) => *searched == s.draft.body.raw.text,
+                (None, FindSource::Response) => true,
+                _ => false,
+            };
+            if s.find.open
+                && s.find.generation == generation
+                && s.find.query.text == query
+                && s.find.source == source
+                && text_matches
+            {
                 s.find.pending = None;
                 s.find.results_query = Some(query);
                 s.find.hits = Arc::new(hits);
-                s.find.selected = 0;
-                if let Some((line, _)) = s.find.hits.first() {
-                    vec![Effect::ScrollToResponseLine(*line)]
+                s.find.request_hits = if source == FindSource::Request {
+                    Arc::new(crate::find_text::absolute_ranges(
+                        text.as_deref().unwrap_or_default(),
+                        &s.find.hits,
+                    ))
                 } else {
-                    Vec::new()
+                    Arc::new(Vec::new())
+                };
+                s.find.selected = 0;
+                match source {
+                    FindSource::Response => match s.find.hits.first() {
+                        Some((line, _)) => vec![Effect::ScrollToResponseLine(*line)],
+                        None => Vec::new(),
+                    },
+                    FindSource::Request => reveal_request_hit(s),
                 }
             } else {
                 Vec::new()
@@ -734,6 +1432,65 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::Tick(now) => tick(s, now),
         Action::SelectTab(tab) => {
             s.tab = tab;
+            s.response_table_menu = None;
+            s.body_focus = FindSource::Response;
+            Vec::new()
+        }
+        Action::ToggleFold(line) => {
+            let lines = s.reply().map(|reply| reply.lines.clone());
+            if let Some(lines) = lines {
+                s.folds.toggle(&lines, line);
+            }
+            Vec::new()
+        }
+        Action::FoldAll => {
+            let lines = s.reply().map(|reply| reply.lines.clone());
+            if let Some(lines) = lines {
+                s.folds.fold_all(&lines);
+            }
+            Vec::new()
+        }
+        Action::UnfoldAll => {
+            s.folds.unfold_all();
+            Vec::new()
+        }
+        Action::ToggleBodyFold => {
+            let body = &mut s.draft.body;
+            if body.fold.open {
+                body.fold.open = false;
+            } else if body.mode == BodyMode::Raw
+                && crate::body_fold::is_json(&body.content_type.text)
+                && !body.raw.text.trim().is_empty()
+                && body.raw.text.len() <= crate::theme::request_editor::MAX_BODY_FORMAT_BYTES
+            {
+                body.fold.open = true;
+                body.raw.focused = false;
+                s.body_focus = FindSource::Request;
+            } else {
+                s.notice = Some(
+                    "Folding needs a JSON body under the size cap; the body stays editable".into(),
+                );
+            }
+            Vec::new()
+        }
+        Action::ToggleRequestFold(line) => {
+            if let Some(document) = request_fold_document(s) {
+                s.draft.body.fold.toggle(&document, line);
+            }
+            Vec::new()
+        }
+        Action::RequestFoldAll => {
+            if let Some(document) = request_fold_document(s) {
+                s.draft.body.fold.fold_all(&document);
+            }
+            Vec::new()
+        }
+        Action::RequestFoldUnfoldAll => {
+            s.draft.body.fold.unfold_all();
+            Vec::new()
+        }
+        Action::TogglePreviousResponse => {
+            s.previous_open = !s.previous_open;
             Vec::new()
         }
         Action::SelectRequestTab(tab) => {
@@ -750,12 +1507,15 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         }
         Action::OpenTabClose(index) => {
             if !tabs::close(s, index) {
-                s.notice = Some("Cancel the running request before closing its tab".to_string());
+                s.notice = Some(Toast::warning(
+                    "Cancel the running request before closing its tab",
+                ));
             }
             Vec::new()
         }
-        Action::OpenTabSelect(index) => {
-            tabs::select(s, index);
+        Action::OpenTabSelect(index) => switch_tab(s, index),
+        Action::ReopenTab => {
+            tabs::reopen(s);
             Vec::new()
         }
         Action::SetMethod(method) => {
@@ -787,10 +1547,23 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         Action::PasteCurl(text) => paste_curl(s, &text),
         Action::PostmanFile(result) => import_postman(s, result),
         Action::PostmanExported(result) => {
-            s.notice = Some(match result {
-                Ok(path) => format!("Exported Postman collection to {path}"),
-                Err(error) => format!("Could not export Postman collection: {error}"),
-            });
+            s.notice = Some(
+                match result {
+                    Ok(path) => format!("Exported Postman collection to {path}"),
+                    Err(error) => format!("Could not export Postman collection: {error}"),
+                }
+                .into(),
+            );
+            Vec::new()
+        }
+        Action::BodySaved(result) => {
+            s.notice = Some(
+                match result {
+                    Ok(path) => format!("Saved response body to {path}"),
+                    Err(error) => format!("Could not save response body: {error}"),
+                }
+                .into(),
+            );
             Vec::new()
         }
         Action::AddHeader => {
@@ -843,6 +1616,11 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         }
         Action::SetAuthKind(kind) => {
             s.draft.auth.kind = kind;
+            s.draft.auth.revealed = false;
+            Vec::new()
+        }
+        Action::ToggleAuthReveal => {
+            s.draft.auth.revealed = !s.draft.auth.revealed;
             Vec::new()
         }
         Action::ToggleApiKeyLocation => {
@@ -866,6 +1644,14 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::ContentTypeHeaderMenu(index) => {
+            if let Some(at) = index
+                && let Some(header) = s.draft.headers.get(at)
+            {
+                s.popup_active = CONTENT_TYPES
+                    .iter()
+                    .position(|kind| *kind == header.value.text)
+                    .unwrap_or(0);
+            }
             s.content_type_header_menu = index;
             Vec::new()
         }
@@ -877,10 +1663,22 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::BodyModeMenu(open) => {
+            if open {
+                s.popup_active = BodyMode::ALL
+                    .iter()
+                    .position(|mode| *mode == s.draft.body.mode)
+                    .unwrap_or(0);
+            }
             s.body_mode_menu = open;
             Vec::new()
         }
         Action::ContentTypeMenu(open) => {
+            if open {
+                s.popup_active = CONTENT_TYPES
+                    .iter()
+                    .position(|kind| *kind == s.draft.body.content_type.text)
+                    .unwrap_or(0);
+            }
             s.content_type_menu = open;
             Vec::new()
         }
@@ -893,7 +1691,13 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::RequestEditorHeight(height) => {
-            s.request_editor_height = clamp_request_editor_height(height);
+            s.request_editor_height = Some(clamp_request_editor_height(height));
+            Vec::new()
+        }
+        Action::RequestEditorHeightReset => {
+            s.request_editor_height = None;
+            s.prefs.request_editor_height = None;
+            save_prefs(s);
             Vec::new()
         }
         Action::RequestEditorHeightSettled => {
@@ -924,10 +1728,22 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Action::TogglePartFile(at) => {
-            if let Some(part) = s.draft.body.parts.get_mut(at) {
-                part.file = !part.file;
+        Action::SetPartFile { index, file } => {
+            if let Some(part) = s.draft.body.parts.get_mut(index) {
+                part.file = file;
             }
+            Vec::new()
+        }
+        Action::ChoosePartFile(index) => vec![Effect::ChoosePartFile(index)],
+        Action::PartFile { index, path } => {
+            if let Some(part) = s.draft.body.parts.get_mut(index) {
+                part.file = true;
+                part.value = TextEdit::new(path.to_string_lossy().into_owned());
+            }
+            Vec::new()
+        }
+        Action::FormatBody => {
+            s.draft.format_body();
             Vec::new()
         }
         Action::TogglePart(at) => {
@@ -937,7 +1753,10 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::PaletteMove(delta) => {
-            let count = s.palette_matches().len();
+            let count = s
+                .palette
+                .as_ref()
+                .map_or(0, |palette| palette.matches.len());
             if let Some(palette) = s.palette.as_mut().filter(|_| count > 0) {
                 palette.selected =
                     (palette.selected as isize + delta).rem_euclid(count as isize) as usize;
@@ -948,34 +1767,47 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             if let Some(palette) = s.palette.as_mut() {
                 palette.selected = 0;
             }
+            s.refresh_palette();
             Vec::new()
         }
         Action::PaletteRunSelected => {
-            let matches = s.palette_matches();
             let selected = s.palette.as_ref().map_or(0, |palette| palette.selected);
-            match matches.get(selected) {
-                Some(command) => run_from_palette(s, command.id),
+            let entry = s
+                .palette
+                .as_ref()
+                .and_then(|palette| palette.matches.get(selected))
+                .cloned();
+            match entry {
+                Some(entry) => match entry.item {
+                    PaletteItem::Command(id) => run_from_palette(s, id),
+                    item => apply(s, Action::PaletteRunItem(item)),
+                },
                 None => Vec::new(),
             }
         }
         Action::PaletteRun(id) => run_from_palette(s, id),
-        Action::Dismiss => {
+        Action::PaletteRunItem(item) => {
             s.palette = None;
-            s.cheat_sheet = false;
-            s.preferences = false;
-            s.history_menu = false;
-            s.request_history_open = false;
-            s.trash_open = false;
-            s.environment_editor = false;
-            s.method_menu = false;
-            s.body_mode_menu = false;
-            s.content_type_menu = false;
-            s.find.open = false;
-            s.find.query.focused = false;
-            sidebar::close_context_menu(s);
-            s.sidebar.drag_source = None;
-            s.sidebar.drag_target = None;
-            s.sidebar.confirm_delete.clear();
+            match item {
+                PaletteItem::Command(id) => {
+                    if commands::is_enabled(s, id) {
+                        run_command(s, id)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                PaletteItem::Request(id) => sidebar::open_node(s, &id),
+                PaletteItem::Environment(name) => {
+                    s.environment_menu = false;
+                    s.environments.active = Some(name);
+                    sync_environment_rows(s);
+                    persist_environments(s);
+                    Vec::new()
+                }
+            }
+        }
+        Action::Dismiss => {
+            s.dismiss_topmost();
             persist_environments(s);
             Vec::new()
         }
@@ -983,14 +1815,15 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             sidebar::flush_autosave(s);
             Vec::new()
         }
-        Action::LoadWorkspace => {
-            sidebar::load_workspace(s);
+        Action::LoadWorkspace => sidebar::load_workspace(s),
+        Action::RequestLoaded(loaded) => {
+            deliver_request_loaded(s, loaded);
             Vec::new()
         }
         Action::OpenNode(id) => sidebar::open_node(s, &id),
         Action::ClickNode(id) => {
             sidebar::cancel_rename(s);
-            s.sidebar.keys = false;
+            s.sidebar.keys = true;
             s.sidebar.marked.clear();
             s.sidebar.tree.select(&id);
             sidebar::open_node(s, &id)
@@ -1003,8 +1836,8 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             sidebar::cancel_rename(s);
             Vec::new()
         }
-        Action::ConfirmDelete => {
-            sidebar::confirm_delete(s);
+        Action::TrashEmptyAsk => {
+            s.empty_trash_confirm = true;
             Vec::new()
         }
         Action::SidebarContextMenu { id, point } => {
@@ -1035,20 +1868,20 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             sidebar::paste_selection(s);
             Vec::new()
         }
-        Action::RequestDragStart(id) => {
-            sidebar::request_drag_start(s, &id);
+        Action::ItemDragStart(id) => {
+            sidebar::item_drag_start(s, &id);
             Vec::new()
         }
-        Action::RequestDragTarget(id) => {
-            sidebar::request_drag_target(s, id.as_deref());
+        Action::ItemDragTarget { id, row, side } => {
+            sidebar::item_drag_target(s, id.as_deref(), row, side);
             Vec::new()
         }
-        Action::RequestDragPoint(point) => {
-            sidebar::request_drag_point(s, point);
+        Action::ItemDragPoint(point) => {
+            sidebar::item_drag_point(s, point);
             Vec::new()
         }
-        Action::RequestDragEnd(cancelled) => {
-            sidebar::request_drag_end(s, cancelled);
+        Action::ItemDragEnd(cancelled) => {
+            sidebar::item_drag_end(s, cancelled);
             Vec::new()
         }
         Action::SidebarWidth(width) => {
@@ -1064,12 +1897,43 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             save_sidebar_width(s);
             Vec::new()
         }
-        Action::SetKept(n) => {
-            set_kept(s, n);
-            Vec::new()
-        }
+        Action::SetKept(n) => set_kept(s, n),
         Action::SetMaxResponseMb(mb) => {
             s.prefs.max_response_mb = mb.clamp(prefs::MIN_MAX_RESPONSE_MB, prefs::MAX_RESPONSE_MB);
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::StepMaxResponse(delta) => {
+            let current = s.prefs.max_response_mb as i32;
+            let value = (current + delta).clamp(
+                prefs::MIN_MAX_RESPONSE_MB as i32,
+                prefs::MAX_RESPONSE_MB as i32,
+            ) as u32;
+            s.prefs.max_response_mb = value;
+            // The stepper is not the text field: rewrite it so the input always shows the
+            // value that is actually in effect.
+            s.max_edit = TextEdit::new(value.to_string());
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::SetTimeout(seconds) => {
+            s.prefs.request_timeout_s = seconds.clamp(prefs::MIN_TIMEOUT_S, prefs::MAX_TIMEOUT_S);
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::ToggleVerifyTls => {
+            s.prefs.verify_tls = !s.prefs.verify_tls;
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::ToggleFollowRedirects => {
+            s.prefs.follow_redirects = !s.prefs.follow_redirects;
+            save_prefs(s);
+            Vec::new()
+        }
+        Action::SetEditorFontSize(size) => {
+            s.prefs.editor_font_size =
+                size.clamp(prefs::MIN_EDITOR_FONT_SIZE, prefs::MAX_EDITOR_FONT_SIZE);
             save_prefs(s);
             Vec::new()
         }
@@ -1083,6 +1947,9 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::HistoryMenu(open) => {
+            if open {
+                s.popup_active = s.history.viewing().unwrap_or(0);
+            }
             s.history_menu = open && !s.history.is_empty();
             Vec::new()
         }
@@ -1090,7 +1957,22 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.request_history_open = open;
             if open {
                 ensure_request_history(s);
+                s.request_history_query = TextEdit::new("");
+                s.request_history_query.focused = true;
+                s.request_history_selected = None;
             }
+            Vec::new()
+        }
+        Action::RequestHistorySelect(at) => {
+            s.request_history_selected = Some(at);
+            Vec::new()
+        }
+        Action::RequestHistoryMove(delta) => {
+            move_request_history_selection(s, delta);
+            Vec::new()
+        }
+        Action::RequestHistorySubmit => {
+            submit_request_history(s);
             Vec::new()
         }
         Action::RequestHistoryReopen(at) => {
@@ -1099,8 +1981,16 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
         }
         Action::RequestHistoryClear => {
             ensure_request_history(s);
+            let cleared = s.request_history.clone();
             s.request_history.clear();
+            s.request_history_selected = None;
             save_request_history(s);
+            if !cleared.is_empty() {
+                s.notice = Some(
+                    Toast::warning("Cleared request history")
+                        .with_action("Undo", Action::UndoRequestHistoryClear(cleared)),
+                );
+            }
             Vec::new()
         }
         Action::SetRequestHistoryKept(n) => {
@@ -1128,37 +2018,67 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             };
             match crate::trash::restore(&paths, &entry) {
                 Ok(rel) => {
-                    s.notice = Some(format!("Restored {}", entry.name));
+                    s.notice = Some(format!("Restored {}", entry.name).into());
                     s.trash_entries = crate::trash::list(&paths);
                     let id = crate::workspace::node_id(&entry.collection, &rel);
                     sidebar::reload_tree(s, Some(&id));
                 }
-                Err(error) => s.notice = Some(format!("Could not restore: {error}")),
+                Err(error) => s.notice = Some(format!("Could not restore: {error}").into()),
             }
             Vec::new()
         }
         Action::TrashEmpty => {
+            s.empty_trash_confirm = false;
             if let Some(paths) = &s.paths
                 && let Err(error) = crate::trash::empty(paths)
             {
-                s.notice = Some(format!("Could not empty Trash: {error}"));
+                s.notice = Some(format!("Could not empty Trash: {error}").into());
             }
             s.trash_entries.clear();
             Vec::new()
         }
+        Action::UndoDelete(entries) => undo_delete(s, entries),
+        Action::UndoEnvironmentRemove { index, environment } => {
+            let name = environment.name.clone();
+            let at = index.min(s.environments.environments.len());
+            s.environments.environments.insert(at, environment);
+            s.environments.active = Some(name);
+            sync_environment_rows(s);
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::UndoRequestHistoryClear(history) => {
+            s.request_history = history;
+            save_request_history(s);
+            Vec::new()
+        }
         Action::EnvironmentMenu(open) => {
             s.environment_editor = open;
+            s.environment_menu = false;
             if open {
                 s.url.focused = false;
                 s.environment_name = TextEdit::new("");
                 sync_environment_rows(s);
             } else {
+                s.environment_rename = None;
                 persist_environments(s);
             }
             Vec::new()
         }
+        Action::EnvironmentMenuToggle => {
+            s.environment_menu = !s.environment_menu;
+            Vec::new()
+        }
         Action::EnvironmentSelect(name) => {
+            s.environment_menu = false;
             s.environments.active = Some(name);
+            sync_environment_rows(s);
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::EnvironmentClear => {
+            s.environment_menu = false;
+            s.environments.active = None;
             sync_environment_rows(s);
             persist_environments(s);
             Vec::new()
@@ -1190,34 +2110,67 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             let Some(active) = s.environments.active.clone() else {
                 return Vec::new();
             };
-            s.environments.environments.retain(|env| env.name != active);
+            let Some(index) = s
+                .environments
+                .environments
+                .iter()
+                .position(|env| env.name == active)
+            else {
+                return Vec::new();
+            };
+            let environment = s.environments.environments.remove(index);
             s.environments.active = None;
             sync_environment_rows(s);
             persist_environments(s);
+            s.notice = Some(
+                Toast::warning(format!("Deleted environment “{active}”"))
+                    .with_action("Undo", Action::UndoEnvironmentRemove { index, environment }),
+            );
             Vec::new()
         }
-        Action::EnvironmentNameCommit => {
-            let new_name = s.environment_name.text.trim().to_string();
-            if new_name.is_empty() {
-                sync_environment_rows(s);
+        Action::EnvironmentRenameStart(name) => {
+            s.environment_rename = Some(name.clone());
+            s.environment_rename_edit = TextEdit::new(&name);
+            s.environment_rename_edit.focused = true;
+            Vec::new()
+        }
+        Action::EnvironmentRenameCommit => {
+            let Some(from) = s.environment_rename.take() else {
+                return Vec::new();
+            };
+            let new_name = s.environment_rename_edit.text.trim().to_string();
+            if new_name.is_empty() || new_name == from {
                 return Vec::new();
             }
-            let old_name = s.environments.active.clone();
-            if let Some(active) = old_name.clone()
-                && let Some(env) = s
-                    .environments
-                    .environments
-                    .iter_mut()
-                    .find(|env| env.name == active)
+            if s.environments
+                .environments
+                .iter()
+                .any(|env| env.name == new_name)
+            {
+                s.notice = Some("An environment with that name already exists".into());
+                s.environment_rename = Some(from);
+                return Vec::new();
+            }
+            if let Some(env) = s
+                .environments
+                .environments
+                .iter_mut()
+                .find(|env| env.name == from)
             {
                 env.name = new_name.clone();
             }
-            s.environments.active = Some(new_name);
-            s.environment_name = TextEdit::new("");
+            if s.environments.active.as_deref() == Some(from.as_str()) {
+                s.environments.active = Some(new_name);
+            }
             persist_environments(s);
             Vec::new()
         }
+        Action::EnvironmentRenameCancel => {
+            s.environment_rename = None;
+            Vec::new()
+        }
         Action::AddEnvironmentVariable => {
+            let variable = environment::Variable::default();
             if let Some(active) = s.environments.active.clone()
                 && let Some(env) = s
                     .environments
@@ -1225,15 +2178,33 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
                     .iter_mut()
                     .find(|env| env.name == active)
             {
-                env.variables.push(environment::Variable {
-                    name: String::new(),
-                    value: String::new(),
-                });
-                s.environment_rows.push(VariableEdit {
-                    name: TextEdit::new(""),
-                    value: TextEdit::new(""),
-                });
+                env.variables.push(variable.clone());
+                s.environment_rows
+                    .push(VariableEdit::from_variable(&variable));
                 persist_environments(s);
+            }
+            Vec::new()
+        }
+        Action::ToggleEnvironmentVariableEnabled(at) => {
+            if let Some(row) = s.environment_rows.get_mut(at) {
+                row.enabled = !row.enabled;
+            }
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::ToggleEnvironmentVariableSecret(at) => {
+            if let Some(row) = s.environment_rows.get_mut(at) {
+                row.secret = !row.secret;
+                if !row.secret {
+                    row.revealed = false;
+                }
+            }
+            persist_environments(s);
+            Vec::new()
+        }
+        Action::RevealEnvironmentVariable(at) => {
+            if let Some(row) = s.environment_rows.get_mut(at) {
+                row.revealed = !row.revealed;
             }
             Vec::new()
         }
@@ -1253,6 +2224,10 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::TreeKey(id) => sidebar::open_node(s, &id),
+        Action::SidebarFilter => {
+            sidebar::apply_filter(s);
+            Vec::new()
+        }
         Action::AiToggle => {
             if s.prefs.ai_disabled {
                 return Vec::new();
@@ -1272,8 +2247,18 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.ai.error = None;
             vec![Effect::AiSend { text }]
         }
+        Action::AiNewChat => {
+            s.ai.new_chat();
+            // End the live CLI session too: its context must not leak into the new chat.
+            vec![Effect::AiCancel]
+        }
+        Action::AiFill(text) => {
+            s.ai.input = TextEdit::new(&text);
+            s.ai.input.focused = true;
+            Vec::new()
+        }
         Action::AiWidth(width) => {
-            s.ai.width = crate::ai::AiState::clamp_width(width);
+            s.ai.width = crate::ai::AiState::requested_width(width);
             Vec::new()
         }
         Action::AiWidthSettled => {
@@ -1288,12 +2273,27 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::AiModelMenu(open) => {
+            if open {
+                s.popup_active =
+                    s.ai.model_choice
+                        .as_deref()
+                        .and_then(|choice| AI_MODELS.iter().position(|(_, value)| *value == choice))
+                        .unwrap_or(0);
+            }
             s.ai.model_menu = open;
             Vec::new()
         }
         Action::AiModelSelect(model) => {
             s.ai.model_choice = model;
             s.ai.model_menu = false;
+            Vec::new()
+        }
+        Action::AiToolToggle(id) => {
+            s.ai.tool_open = if s.ai.tool_open.as_deref() == Some(id.as_str()) {
+                None
+            } else {
+                Some(id)
+            };
             Vec::new()
         }
         Action::ThemeSelect(id) => select_theme(s, &id),
@@ -1341,7 +2341,118 @@ pub fn apply(s: &mut State, action: Action) -> Vec<Effect> {
             s.ai.notice(message);
             Vec::new()
         }
+        Action::CopyResponseCell { kind, row, column } => copy_response_cell(s, kind, row, column),
+        Action::CopyResponseRow { kind, row } => copy_response_row(s, kind, row),
+        Action::CopyErrorDetails(text) => {
+            s.notice = Some("Copied error details".into());
+            vec![Effect::Copy(redact::redact(&text).into_owned())]
+        }
+        Action::ToastHover(hovered) => {
+            if let Some(toast) = &mut s.notice {
+                toast.hovered = hovered;
+            }
+            toast_pause(s)
+        }
+        Action::ToastDismiss => {
+            s.notice = None;
+            Vec::new()
+        }
+        Action::TruncatedHover(hovered) => {
+            s.truncated_hover = hovered;
+            Vec::new()
+        }
+        Action::TruncatedToggle => {
+            s.truncated_open = !s.truncated_open;
+            Vec::new()
+        }
+        Action::TimingToggle => {
+            s.timing_open = !s.timing_open;
+            Vec::new()
+        }
     }
+}
+
+/// Applies a finished open to the active session, or to the parked tab that asked for it.
+/// The body is only replaced while it still holds what the open put there.
+pub(crate) fn deliver_request_loaded(s: &mut State, loaded: LoadedRequest) -> bool {
+    if s.open_generation != loaded.generation || s.open.is_none() {
+        return crate::tabs::deliver_parked_request_loaded(s, loaded);
+    }
+    if s.draft.body.same_content(&loaded.baseline_body) {
+        s.draft.body = loaded.draft.body;
+        // The worker's pretty-printed body replaces the draft: cached highlight spans keyed
+        // on the revision must rebuild, or they paint at the old byte offsets.
+        s.touch();
+    }
+    // An environment picked or edited while the file was read is newer than the read.
+    if s.environments.active.is_none() && s.environments.environments.is_empty() {
+        s.environments = loaded.environments;
+        s.environment_path = loaded.environment_path;
+        s.environment_rows.clear();
+        sync_environment_rows(s);
+    }
+    // A response that landed while the history was read is newer than everything on disk:
+    // keep it on screen and let the next open pick the stored entries up again.
+    if s.history.is_empty() {
+        s.history = loaded.history;
+        if let Some(entry) = s.history.show_newest() {
+            s.outcome = Some(Outcome::Done(Box::new(entry.reply())));
+        }
+    }
+    true
+}
+
+/// Freezes the toast countdown while the pointer is over it and resumes it with the time
+/// that was left. Nothing is scheduled while it is paused, so a hovered toast costs no wakes.
+fn toast_pause(s: &mut State) -> Vec<Effect> {
+    let now = (s.clock)() as f64;
+    let Some(toast) = &mut s.notice else {
+        return Vec::new();
+    };
+    if toast.action.is_some() {
+        return Vec::new();
+    }
+    if toast.hovered {
+        if let Some(due) = toast.due.take() {
+            toast.remaining = Some((due - now).max(0.0));
+        }
+        return Vec::new();
+    }
+    let remaining = toast
+        .remaining
+        .take()
+        .unwrap_or(TOAST_LIFETIME.as_secs_f64());
+    toast.due = Some(now + remaining);
+    vec![Effect::WakeAfter(Duration::from_secs_f64(remaining))]
+}
+
+fn copy_response_cell(
+    s: &mut State,
+    kind: ResponseTableKind,
+    row: usize,
+    column: usize,
+) -> Vec<Effect> {
+    s.response_table_menu = None;
+    let Some(reply) = s.shown_reply() else {
+        return Vec::new();
+    };
+    let Some(cells) = kind.row(reply, row) else {
+        return Vec::new();
+    };
+    cells
+        .get(column)
+        .map(|value| vec![Effect::Copy(value.clone())])
+        .unwrap_or_default()
+}
+
+fn copy_response_row(s: &mut State, kind: ResponseTableKind, row: usize) -> Vec<Effect> {
+    s.response_table_menu = None;
+    let Some(reply) = s.shown_reply() else {
+        return Vec::new();
+    };
+    kind.row(reply, row)
+        .map(|cells| vec![Effect::Copy(cells.join("\t"))])
+        .unwrap_or_default()
 }
 
 fn save_sidebar_width(s: &mut State) {
@@ -1381,7 +2492,7 @@ fn reload_theme(s: &mut State) -> Vec<Effect> {
     let theme = theme_for(&paths, id.as_deref());
     s.theme = theme;
     s.kit = theme.to_kit();
-    s.notice = Some("Theme reloaded".into());
+    s.notice = Some(Toast::success("Theme reloaded"));
     // The picker's names and swatches may have changed on disk too.
     s.themes_loaded = false;
     vec![Effect::LoadThemes]
@@ -1397,7 +2508,7 @@ fn reset_theme(s: &mut State) -> Vec<Effect> {
             }
             let backup = free_backup_path(&file);
             if let Err(error) = std::fs::rename(&file, &backup) {
-                s.notice = Some(format!("Could not back up the theme file: {error}"));
+                s.notice = Some(format!("Could not back up the theme file: {error}").into());
                 return Vec::new();
             }
             backups.push(backup.file_name().map_or_else(
@@ -1406,14 +2517,17 @@ fn reset_theme(s: &mut State) -> Vec<Effect> {
             ));
         }
     }
-    s.notice = Some(if backups.is_empty() {
-        "Theme reset to default".into()
-    } else {
-        format!(
-            "Theme reset to default. Your file is saved as {}",
-            backups.join(", ")
-        )
-    });
+    s.notice = Some(
+        if backups.is_empty() {
+            "Theme reset to default".to_string()
+        } else {
+            format!(
+                "Theme reset to default. Your file is saved as {}",
+                backups.join(", ")
+            )
+        }
+        .into(),
+    );
     s.theme = crate::theme::Theme::dark();
     s.kit = s.theme.to_kit();
     s.prefs.theme = None;
@@ -1555,7 +2669,7 @@ fn save_request_history(s: &mut State) {
     if let Err(error) =
         crate::request_history::save(&paths.request_history_file(), &s.request_history)
     {
-        s.notice = Some(format!("Could not save request history: {error}"));
+        s.notice = Some(format!("Could not save request history: {error}").into());
     }
 }
 
@@ -1584,6 +2698,37 @@ fn set_request_history_kept(s: &mut State, n: u32) {
     save_request_history(s);
 }
 
+/// The history entries the modal's search leaves visible, as real indices.
+fn request_history_visible(s: &State) -> Vec<usize> {
+    crate::request_history::matches(&s.request_history, &s.request_history_query.text)
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The highlighted row: the selected one when the search still shows it, else the first.
+fn request_history_cursor(s: &State, visible: &[usize]) -> Option<usize> {
+    crate::request_history::cursor(visible, s.request_history_selected)
+}
+
+fn move_request_history_selection(s: &mut State, delta: isize) {
+    let visible = request_history_visible(s);
+    let Some(current) = request_history_cursor(s, &visible) else {
+        s.request_history_selected = None;
+        return;
+    };
+    let position = visible.iter().position(|at| *at == current).unwrap_or(0);
+    let next = (position as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+    s.request_history_selected = Some(visible[next]);
+}
+
+fn submit_request_history(s: &mut State) {
+    let visible = request_history_visible(s);
+    if let Some(at) = request_history_cursor(s, &visible) {
+        reopen_request_history(s, at);
+    }
+}
+
 /// Opens a saved exchange as a draft: the request is editable and its response is shown.
 fn reopen_request_history(s: &mut State, at: usize) {
     ensure_request_history(s);
@@ -1597,6 +2742,9 @@ fn reopen_request_history(s: &mut State, at: usize) {
     s.method = entry.request.method.clone();
     s.url = TextEdit::new(&entry.request.url);
     s.draft = Draft::from_request(&entry.request);
+    s.previous = None;
+    s.previous_open = false;
+    reset_inline_disclosures(s);
     s.outcome = Some(Outcome::Done(Box::new(reply_from_history(&entry))));
 }
 
@@ -1620,6 +2768,7 @@ fn reply_from_history(entry: &crate::request_history::Entry) -> Reply {
             reason: String::new(),
             headers: entry.response_headers.clone(),
             body,
+            body_truncated: entry.body_truncated,
             timing: apix_core::Timing {
                 total: Duration::from_millis(entry.timing_ms),
                 ..Default::default()
@@ -1639,46 +2788,79 @@ fn persist_environments(s: &mut State) {
 }
 
 /// Applies a new limit, trimming what is kept in memory and on disk.
-fn set_kept(s: &mut State, n: u32) {
+fn set_kept(s: &mut State, n: u32) -> Vec<Effect> {
     let n = n.min(prefs::MAX_KEPT);
     s.prefs.responses_kept = n;
     s.history.trim(n as usize);
-    persist_history(s);
+    let mut effects: Vec<Effect> = persist_history(s).into_iter().collect();
     if let Some(paths) = s.paths.clone() {
-        history::trim_all(&paths.history_root(), n as usize);
+        let root = paths.history_root();
+        if s.runner.is_some() {
+            effects.push(Effect::TrimHistories {
+                root,
+                keep: n as usize,
+            });
+        } else {
+            history::trim_all(&root, n as usize);
+        }
     }
     save_prefs(s);
+    effects
 }
 
-fn persist_history(s: &State) {
+fn persist_history(s: &State) -> Option<Effect> {
     let (Some(paths), Some(open)) = (&s.paths, &s.open) else {
-        return;
+        return None;
     };
-    let _ = history::save(&paths.history_file(&open.collection, &open.rel), &s.history);
+    let path = paths.history_file(&open.collection, &open.rel);
+    if s.runner.is_none() {
+        // No worker (plain unit tests): write it here, exactly as before.
+        let _ = history::save(&path, &s.history);
+        return None;
+    }
+    let (entries, ticket) = history::stage(&path, &s.history);
+    Some(Effect::SaveHistory {
+        path,
+        entries,
+        ticket,
+    })
 }
 
 pub fn show_history(s: &mut State, at: usize) {
     if let Some(entry) = s.history.select(at) {
-        let reply = entry.reply.clone();
+        let reply = entry.reply();
         invalidate_response_find(s);
+        reset_inline_disclosures(s);
+        s.previous = None;
+        s.previous_open = false;
         s.outcome = Some(Outcome::Done(Box::new(reply)));
     }
 }
 
 fn step_history(s: &mut State, older: bool) {
     if let Some(entry) = s.history.step(older) {
-        let reply = entry.reply.clone();
+        let reply = entry.reply();
         invalidate_response_find(s);
+        reset_inline_disclosures(s);
+        s.previous = None;
+        s.previous_open = false;
         s.outcome = Some(Outcome::Done(Box::new(reply)));
     }
 }
 
+/// Closes the pinned timing and truncation disclosures: they describe one reply, so a newly
+/// shown reply starts with both closed.
+fn reset_inline_disclosures(s: &mut State) {
+    s.timing_hover = false;
+    s.timing_open = false;
+    s.truncated_hover = false;
+    s.truncated_open = false;
+}
+
 fn invalidate_response_find(s: &mut State) {
-    s.find.generation = s.find.generation.wrapping_add(1);
-    s.find.hits = Arc::new(Vec::new());
-    s.find.results_query = None;
-    s.find.selected = 0;
-    s.find.pending = None;
+    if s.find.source == FindSource::Response {
+        s.find.invalidate_hits();
+    }
 }
 
 fn run_from_palette(s: &mut State, id: CommandId) -> Vec<Effect> {
@@ -1690,29 +2872,79 @@ fn run_from_palette(s: &mut State, id: CommandId) -> Vec<Effect> {
     }
 }
 
-fn step_response_find(s: &mut State, previous: bool) -> Vec<Effect> {
+/// Which body ⌘F searches: the request while its editor (or folded view) has focus, else the
+/// response; with no response yet, a request body is the only thing there is to search.
+pub fn find_source(s: &State, focused: Option<&str>) -> FindSource {
+    if focused.is_some_and(focus_is_in_request_editor) {
+        return FindSource::Request;
+    }
+    if s.reply().is_some() {
+        return FindSource::Response;
+    }
+    let has_request_body = !s.draft.body.raw.text.trim().is_empty()
+        || !s.draft.body.graphql_query.text.trim().is_empty();
+    if has_request_body {
+        FindSource::Request
+    } else {
+        s.body_focus
+    }
+}
+
+/// Whether `key` names a control of the request editor's body surfaces (editable or folded).
+fn focus_is_in_request_editor(key: &str) -> bool {
+    key.starts_with("body-")
+        || key.starts_with("graphql-")
+        || key.starts_with("request-body")
+        || key.starts_with("request-fold")
+        || key == "req-tab-body"
+}
+
+/// Opens find on `source`, or refocuses its query when it is already open.
+fn open_find(s: &mut State, source: FindSource) -> Vec<Effect> {
+    s.find.open = true;
+    s.find.source = source;
+    s.url.focused = false;
+    s.find.refocus();
+    s.find.invalidate_hits();
+    step_find(s, false)
+}
+
+/// Searches or steps the body find. The source was chosen when ⌘F opened; a query with no
+/// results yet is sent to the worker (the response) or scanned off the UI thread (the request).
+fn step_find(s: &mut State, previous: bool) -> Vec<Effect> {
     let query = s.find.query.text.clone();
     if query.is_empty() || !s.find.open {
         return Vec::new();
     }
     if s.find.results_query.as_deref() != Some(query.as_str()) {
-        let Some(lines) = s.reply().map(|reply| reply.lines.clone()) else {
-            return Vec::new();
-        };
         s.find.generation = s.find.generation.wrapping_add(1);
         s.find.results_query = None;
         s.find.hits = Arc::new(Vec::new());
+        s.find.request_hits = Arc::new(Vec::new());
         s.find.selected = 0;
         // Marks the query as sent so the debounce waits for its results instead of re-sending.
         s.find.pending = Some(PendingFind {
             query: query.clone(),
+            source: s.find.source,
             due: None,
         });
-        return vec![Effect::FindResponse {
-            query,
-            generation: s.find.generation,
-            lines,
-        }];
+        let generation = s.find.generation;
+        return match s.find.source {
+            FindSource::Response => s
+                .reply()
+                .map(|reply| Effect::FindResponse {
+                    query,
+                    generation,
+                    lines: reply.lines.clone(),
+                })
+                .into_iter()
+                .collect(),
+            FindSource::Request => vec![Effect::FindRequest {
+                query,
+                generation,
+                text: s.draft.body.raw.text.clone(),
+            }],
+        };
     }
     if s.find.hits.is_empty() {
         return Vec::new();
@@ -1723,14 +2955,78 @@ fn step_response_find(s: &mut State, previous: bool) -> Vec<Effect> {
     } else {
         (s.find.selected + 1) % count
     };
-    vec![Effect::ScrollToResponseLine(s.find.hits[s.find.selected].0)]
+    match s.find.source {
+        FindSource::Response => vec![Effect::ScrollToResponseLine(s.find.hits[s.find.selected].0)],
+        FindSource::Request => reveal_request_hit(s),
+    }
+}
+
+/// Selects the current request-body hit and brings it on screen: in the folded view the block
+/// hiding it reopens and its row scrolls into view; the editable field scrolls to its line.
+fn reveal_request_hit(s: &mut State) -> Vec<Effect> {
+    let Some((line, _)) = s.find.hits.get(s.find.selected) else {
+        return Vec::new();
+    };
+    let line = *line;
+    select_request_hit(s);
+    if !s.draft.body.fold.open {
+        return vec![Effect::ScrollToRequestLine(line)];
+    }
+    let Some(document) = request_fold_document(s) else {
+        return Vec::new();
+    };
+    s.draft.body.fold.reveal(&document, line);
+    let row = s.draft.body.fold.snapshot(&document).row_of(line);
+    vec![Effect::ScrollToRequestRow(row)]
+}
+
+/// Selects the current request-body hit in the editable body, so Enter lands on a match.
+fn select_request_hit(s: &mut State) {
+    if let Some(range) = s.find.request_hits.get(s.find.selected).cloned() {
+        s.draft.body.raw.set_selection(range.start, range.end);
+    }
+}
+
+/// The folded document of the current body, if it can be folded right now.
+fn request_fold_document(s: &State) -> Option<Arc<Document>> {
+    s.draft
+        .body
+        .fold
+        .document(&s.draft.body.content_type.text, &s.draft.body.raw.text)
+}
+
+/// Switches tabs, saying why when a send holds the current one.
+fn switch_tab(s: &mut State, index: usize) -> Vec<Effect> {
+    if !tabs::select(s, index) && s.is_sending() && index != s.active_tab && index < s.tabs.len() {
+        s.notice = Some(Toast::warning(
+            "Cancel the running request before switching tabs",
+        ));
+    }
+    Vec::new()
+}
+
+fn cycle_tabs(s: &mut State, forward: bool) -> Vec<Effect> {
+    if !tabs::cycle(s, forward) && s.is_sending() && s.tabs.len() > 1 {
+        s.notice = Some(Toast::warning(
+            "Cancel the running request before switching tabs",
+        ));
+    }
+    Vec::new()
 }
 
 fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
+    s.recent.retain(|recent| *recent != id);
+    s.recent.insert(0, id);
+    s.recent.truncate(RECENT_COMMANDS);
     match id {
         CommandId::Send => send(s),
+        CommandId::Retry => send(s),
+        CommandId::PasteCurl => vec![Effect::PasteCurl],
         CommandId::Cancel => cancel(s),
         CommandId::FocusUrl => {
+            // The popup trigger keeps Rune's focus until the popup closes, so Enter would
+            // choose a menu row instead of reaching the URL field.
+            s.close_popups();
             s.sidebar.keys = false;
             let end = s.url.text.len();
             s.url.set_selection(0, end);
@@ -1748,11 +3044,24 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             None => Vec::new(),
         },
         CommandId::CopyAsCurl => {
-            let curl = apix_curl::to_curl(&s.request());
-            s.notice = Some("Copied request as curl".into());
-            vec![Effect::Copy(curl)]
+            let secrets = s.environments.secret_values();
+            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let plain = apix_curl::to_curl(&s.request());
+            let curl = redact::redact_with(&plain, &secret_refs);
+            s.notice = Some("Copied request as cURL (secrets redacted)".into());
+            vec![Effect::Copy(curl.into_owned())]
         }
+        CommandId::SaveBody => match s.reply() {
+            Some(reply) => {
+                let text = reply.lines.text().to_string();
+                let file_name = response_file_name(s);
+                s.notice = Some("Choose where to save the response body".into());
+                vec![Effect::SaveBody { text, file_name }]
+            }
+            None => Vec::new(),
+        },
         CommandId::ImportPostman => {
+            s.sidebar.pane.set_open(true);
             s.notice = Some("Choose a Postman collection".into());
             vec![Effect::OpenPostman]
         }
@@ -1764,14 +3073,14 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             let selected = s.sidebar.cursor().cloned();
             match export_selection(selected.as_ref(), &paths) {
                 Ok((name, json)) => {
-                    s.notice = Some(format!("Choose where to export {name}"));
+                    s.notice = Some(format!("Choose where to export {name}").into());
                     vec![Effect::ExportPostman {
                         json,
                         file_name: format!("{name}.postman_collection.json"),
                     }]
                 }
                 Err(error) => {
-                    s.notice = Some(error);
+                    s.notice = Some(error.into());
                     Vec::new()
                 }
             }
@@ -1784,29 +3093,36 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         }
         CommandId::Find => {
             if s.find.open {
-                s.find.open = false;
-                s.find.query.focused = false;
+                s.find.refocus();
                 Vec::new()
             } else {
-                s.find.open = true;
-                s.find.query.focused = true;
-                s.find.results_query = None;
-                step_response_find(s, false)
+                open_find(s, find_source(s, None))
             }
         }
-        CommandId::Palette => {
+        CommandId::FindNext => step_find(s, false),
+        CommandId::FindPrevious => step_find(s, true),
+        CommandId::Palette | CommandId::PaletteRequests => {
             let opening = s.palette.is_none();
-            s.cheat_sheet = false;
+            s.close_overlays();
             s.url.focused = false;
             s.palette_query = TextEdit::new("");
             s.palette_query.focused = opening;
-            s.palette = opening.then_some(Palette { selected: 0 });
+            let scope = if id == CommandId::PaletteRequests {
+                PaletteScope::Requests
+            } else {
+                PaletteScope::All
+            };
+            s.palette = opening.then_some(Palette::new(scope));
+            s.refresh_palette();
             Vec::new()
         }
         CommandId::CheatSheet => {
-            s.palette = None;
+            let opening = !s.cheat_sheet;
+            s.close_overlays();
             s.url.focused = false;
-            s.cheat_sheet = !s.cheat_sheet;
+            s.cheat_sheet = opening;
+            s.cheat_query = TextEdit::new("");
+            s.cheat_query.focused = s.cheat_sheet;
             Vec::new()
         }
         CommandId::ToggleSidebar => {
@@ -1820,25 +3136,30 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         CommandId::CloseTab => {
             let index = s.active_tab;
             if !tabs::close(s, index) {
-                s.notice = Some("Cancel the running request before closing its tab".to_string());
+                s.notice = Some(Toast::warning(
+                    "Cancel the running request before closing its tab",
+                ));
             }
+            Vec::new()
+        }
+        CommandId::DuplicateTab => {
+            tabs::duplicate(s);
             Vec::new()
         }
         CommandId::SaveRequest => {
             if s.open.is_some() {
                 sidebar::flush_autosave(s);
-                s.notice = Some("Saved".to_string());
+                s.notice = Some(Toast::success("Saved"));
             } else {
                 sidebar::save_as_new(s);
             }
             Vec::new()
         }
-        CommandId::NextTab => {
-            tabs::cycle(s, true);
-            Vec::new()
-        }
-        CommandId::PrevTab => {
-            tabs::cycle(s, false);
+        CommandId::NextTab => cycle_tabs(s, true),
+        CommandId::PrevTab => cycle_tabs(s, false),
+        CommandId::SelectTab(n) => switch_tab(s, n - 1),
+        CommandId::ReopenTab => {
+            tabs::reopen(s);
             Vec::new()
         }
         CommandId::FocusSidebar => {
@@ -1900,14 +3221,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             s.preferences = false;
             s.history_menu = false;
             s.url.focused = false;
-            s.environment_editor = opening;
-            if opening {
-                s.environment_name = TextEdit::new("");
-                sync_environment_rows(s);
-            } else {
-                persist_environments(s);
-            }
-            Vec::new()
+            apply(s, Action::EnvironmentMenu(opening))
         }
         CommandId::OpenRequestHistory => {
             let opening = !s.request_history_open;
@@ -1936,6 +3250,7 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
             s.url.focused = false;
             s.kept_edit = TextEdit::new(s.prefs.responses_kept.to_string());
             s.max_edit = TextEdit::new(s.prefs.max_response_mb.to_string());
+            s.timeout_edit = TextEdit::new(s.prefs.request_timeout_s.to_string());
             s.preferences = !s.preferences;
             if s.preferences && !s.themes_loaded {
                 vec![Effect::LoadThemes]
@@ -1957,7 +3272,33 @@ fn run_command(s: &mut State, id: CommandId) -> Vec<Effect> {
         }
         CommandId::AiToggle => apply(s, Action::AiToggle),
         CommandId::AiCancel => apply(s, Action::AiCancel),
+        CommandId::AiNewChat => apply(s, Action::AiNewChat),
+        CommandId::ResetRequestEditorHeight => apply(s, Action::RequestEditorHeightReset),
+        CommandId::ResetSidebarWidth => apply(s, Action::SidebarWidthReset),
+        CommandId::ResetAiPanelWidth => apply(s, Action::AiWidthReset),
+        CommandId::FoldAll => apply(s, Action::FoldAll),
+        CommandId::UnfoldAll => apply(s, Action::UnfoldAll),
+        CommandId::TogglePreviousResponse => apply(s, Action::TogglePreviousResponse),
+        CommandId::FormatBody => apply(s, Action::FormatBody),
     }
+}
+
+fn response_file_name(s: &State) -> String {
+    let content_type = s.reply().and_then(|reply| {
+        reply
+            .response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.to_ascii_lowercase())
+    });
+    let extension = match content_type.as_deref() {
+        Some(kind) if kind.contains("json") => "json",
+        Some(kind) if kind.contains("xml") => "xml",
+        Some(kind) if kind.contains("html") => "html",
+        _ => "txt",
+    };
+    format!("response.{extension}")
 }
 
 fn step_method(s: &mut State, step: isize) -> Vec<Effect> {
@@ -1981,12 +3322,19 @@ fn send(s: &mut State) -> Vec<Effect> {
     let expanded = environment::expand_request(&s.request(), &s.environments.active_variables());
     if !expanded.unresolved.is_empty() {
         let names = expanded.unresolved.join(", ");
-        s.notice = Some(format!("Unresolved variables: {names}"));
+        s.notice = Some(Toast::warning(format!("Unresolved variables: {names}")));
     }
     s.next_request_id += 1;
     invalidate_response_find(s);
+    s.truncated_hover = false;
+    s.truncated_open = false;
+    s.timing_open = false;
     let id = s.next_request_id;
-    s.outcome = None;
+    s.previous = match s.outcome.take() {
+        Some(Outcome::Done(reply)) => Some(*reply),
+        _ => None,
+    };
+    s.previous_open = false;
     s.flight = Flight::Sending {
         id,
         clock_start: None,
@@ -2008,7 +3356,11 @@ pub fn cancel(s: &mut State) -> Vec<Effect> {
         return Vec::new();
     }
     s.flight = Flight::Idle;
-    s.outcome = Some(Outcome::Failed(SendError::Cancelled));
+    s.previous_open = false;
+    s.outcome = Some(match s.previous.take() {
+        Some(reply) => Outcome::Done(Box::new(reply)),
+        None => Outcome::Failed(SendError::Cancelled),
+    });
     vec![Effect::Cancel]
 }
 
@@ -2026,36 +3378,46 @@ fn complete(s: &mut State, id: u64, result: Result<Reply, SendError>) -> Vec<Eff
     }
     s.flight = Flight::Idle;
     s.cancel = None;
-    s.outcome = Some(match result {
+    let mut effects = Vec::new();
+    match result {
         Ok(reply) => {
-            remember(s, &reply);
+            effects = remember(s, &reply);
             record_request_history(s, sent, &reply);
-            Outcome::Done(Box::new(reply))
+            s.previous = None;
+            s.previous_open = false;
+            s.outcome = Some(Outcome::Done(Box::new(reply)));
         }
+        Err(SendError::Cancelled) => match s.previous.take() {
+            Some(reply) => {
+                s.previous_open = false;
+                s.outcome = Some(Outcome::Done(Box::new(reply)));
+            }
+            None => {
+                s.history.clear_view();
+                s.outcome = Some(Outcome::Failed(SendError::Cancelled));
+            }
+        },
         Err(error) => {
             s.history.clear_view();
-            Outcome::Failed(error)
+            s.outcome = Some(Outcome::Failed(error));
         }
-    });
-    Vec::new()
+    }
+    effects
 }
 
-fn remember(s: &mut State, reply: &Reply) {
+fn remember(s: &mut State, reply: &Reply) -> Vec<Effect> {
     if s.open.is_none() || s.prefs.responses_kept == 0 {
-        return;
+        return Vec::new();
     }
-    let entry = Entry {
-        at: (s.clock)(),
-        reply: reply.clone(),
-        truncated: false,
-    };
+    let entry = Entry::new((s.clock)(), reply.clone(), false);
     s.history.push(entry, s.prefs.responses_kept as usize);
-    persist_history(s);
+    persist_history(s).into_iter().collect()
 }
 
 fn tick(s: &mut State, now: f64) -> Vec<Effect> {
     let mut effects = sidebar::autosave_tick(s, now);
     effects.extend(find_tick(s, now));
+    effects.extend(toast_tick(s));
     let Flight::Sending {
         clock_start,
         elapsed,
@@ -2083,22 +3445,117 @@ fn find_tick(s: &mut State, now: f64) -> Vec<Effect> {
         return Vec::new();
     }
     match &s.find.pending {
-        Some(pending) if pending.query == query => match pending.due {
-            Some(due) if now >= due => {
-                s.find.pending = Some(PendingFind {
-                    query: query.clone(),
-                    due: None,
-                });
-                step_response_find(s, false)
+        Some(pending) if pending.query == query && pending.source == s.find.source => {
+            match pending.due {
+                Some(due) if now >= due => {
+                    s.find.pending = Some(PendingFind {
+                        query: query.clone(),
+                        source: s.find.source,
+                        due: None,
+                    });
+                    step_find(s, false)
+                }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
-        },
+        }
         _ => {
             s.find.pending = Some(PendingFind {
                 query,
+                source: s.find.source,
                 due: Some(now + FIND_DEBOUNCE.as_secs_f64()),
             });
             vec![Effect::WakeAfter(FIND_DEBOUNCE)]
+        }
+    }
+}
+
+/// Puts trashed entries back and reloads the tree to the last restored row.
+fn undo_delete(s: &mut State, entries: Vec<crate::trash::TrashEntry>) -> Vec<Effect> {
+    let Some(paths) = s.paths.clone() else {
+        return Vec::new();
+    };
+    let mut restored = 0;
+    let mut selected = None;
+    for entry in &entries {
+        // Deleting the last collection makes the workspace seed a fresh empty one on reload;
+        // an empty directory must not push the undo onto a "-restored" name.
+        if entry.collection.is_empty() {
+            let target = paths.workspace().join(&entry.rel);
+            let only_meta = std::fs::read_dir(&target)
+                .map(|mut dir| {
+                    dir.all(|child| {
+                        child
+                            .map(|child| child.file_name().to_string_lossy() == "_folder.toml")
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if only_meta {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+        }
+        match crate::trash::restore(&paths, entry) {
+            Ok(rel) => {
+                restored += 1;
+                selected = Some(crate::workspace::node_id(&entry.collection, &rel));
+            }
+            Err(error) => s.notice = Some(format!("Could not restore: {error}").into()),
+        }
+    }
+    if let Some(id) = selected {
+        sidebar::reload_tree(s, Some(&id));
+    }
+    if restored > 0 {
+        s.notice = Some(
+            if restored == 1 {
+                "Restored the deleted item".to_string()
+            } else {
+                format!("Restored {restored} items")
+            }
+            .into(),
+        );
+    }
+    if s.trash_open {
+        s.trash_entries = crate::trash::list(&paths);
+    }
+    Vec::new()
+}
+
+/// Arms and expires the toast's deadline. A wake is only scheduled while a toast is up, so
+/// once it dismisses nothing runs again: idle CPU stays at zero.
+fn toast_tick(s: &mut State) -> Vec<Effect> {
+    let now = (s.clock)() as f64;
+    let Some(toast) = &mut s.notice else {
+        return Vec::new();
+    };
+    // A toast with an action waits for that action (or the next action, which clears the
+    // notice) instead of expiring: Tab can land on its button without a key event the view
+    // ever sees, so a deadline could unmount the button while it holds focus.
+    if toast.action.is_some() {
+        toast.due = None;
+        return Vec::new();
+    }
+    if toast.hovered {
+        if let Some(due) = toast.due.take() {
+            toast.remaining = Some((due - now).max(0.0));
+        }
+        return Vec::new();
+    }
+    match toast.due {
+        Some(due) if now >= due => {
+            s.notice = None;
+            Vec::new()
+        }
+        Some(due) => vec![Effect::WakeAfter(Duration::from_secs_f64(
+            (due - now).max(0.05),
+        ))],
+        None => {
+            let remaining = toast
+                .remaining
+                .take()
+                .unwrap_or(TOAST_LIFETIME.as_secs_f64());
+            toast.due = Some(now + remaining);
+            vec![Effect::WakeAfter(Duration::from_secs_f64(remaining))]
         }
     }
 }
@@ -2184,6 +3641,69 @@ mod tests {
         assert_eq!(cookies[0].raw, headers[0].1);
         assert_eq!(cookies[1].name, "theme");
         assert_eq!(cookies[1].attributes, vec![("Secure".into(), None)]);
+    }
+
+    #[test]
+    fn response_table_menu_copies_one_cell_and_the_whole_row() {
+        let mut s = typed("https://api.test/cookies");
+        let mut r = reply("");
+        r.response.headers = vec![(
+            "Set-Cookie".into(),
+            "session=abc; Domain=example.com; Path=/api".into(),
+        )];
+        s.outcome = Some(Outcome::Done(Box::new(r)));
+        let effects = apply(
+            &mut s,
+            Action::CopyResponseCell {
+                kind: ResponseTableKind::Cookies,
+                row: 0,
+                column: 2,
+            },
+        );
+        assert!(matches!(effects.as_slice(), [Effect::Copy(value)] if value == "example.com"));
+        let effects = apply(
+            &mut s,
+            Action::CopyResponseRow {
+                kind: ResponseTableKind::Cookies,
+                row: 0,
+            },
+        );
+        assert!(
+            matches!(effects.as_slice(), [Effect::Copy(value)] if value == "session\tabc\texample.com\t/api\t")
+        );
+    }
+
+    #[test]
+    fn shown_reply_is_the_previous_one_while_a_resend_runs() {
+        let mut s = typed("https://api.test/again");
+        s.outcome = Some(Outcome::Done(Box::new(reply("old"))));
+        assert_eq!(s.shown_reply().map(|r| r.response.status), Some(200));
+        s.previous = s.outcome.take().and_then(|outcome| match outcome {
+            Outcome::Done(reply) => Some(*reply),
+            _ => None,
+        });
+        s.flight = Flight::Sending {
+            id: 1,
+            clock_start: None,
+            elapsed: 0.0,
+            request: Box::new(Request::default()),
+        };
+        assert!(s.shown_reply().is_some(), "the previous reply stays shown");
+        s.previous = None;
+        assert!(s.shown_reply().is_none());
+    }
+
+    #[test]
+    fn response_tab_counts_only_count_what_is_there() {
+        let headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Set-Cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+        ];
+        assert_eq!(response_header_count(&headers), 3);
+        assert_eq!(response_cookie_count(&headers), 2);
+        assert_eq!(response_header_count(&[]), 0);
+        assert_eq!(response_cookie_count(&[]), 0);
     }
 
     #[test]
@@ -2333,7 +3853,7 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::Copy(text)] if text == "line1\nline2"));
         assert_eq!(s.notice.as_deref(), Some("Copied response body"));
         apply(&mut s, Action::SelectTab(Tab::Headers));
-        assert_eq!(s.notice, None, "any later action clears the notice");
+        assert!(s.notice.is_none(), "any later action clears the notice");
     }
 
     #[test]
@@ -2373,9 +3893,11 @@ mod tests {
         let effects = apply(
             &mut s,
             Action::FindResultsReady {
+                source: FindSource::Response,
                 query: query.clone(),
                 generation: *generation,
                 hits,
+                text: None,
             },
         );
         assert!(matches!(
@@ -2411,9 +3933,11 @@ mod tests {
         let effects = apply(
             &mut s,
             Action::FindResultsReady {
+                source: FindSource::Response,
                 query: "first".into(),
                 generation: 0,
                 hits: vec![(0, 0..5)],
+                text: None,
             },
         );
         assert!(effects.is_empty());
@@ -2422,11 +3946,8 @@ mod tests {
     }
 
     #[test]
-    fn the_default_split_is_half_the_space_below_the_titlebar() {
-        assert_eq!(
-            State::default().request_editor_height,
-            (crate::theme::layout::DEFAULT_WINDOW_HEIGHT - crate::theme::layout::TITLEBAR) / 2.0
-        );
+    fn the_request_editor_starts_in_auto_height() {
+        assert_eq!(State::default().request_editor_height, None);
     }
 
     #[test]
@@ -2435,10 +3956,42 @@ mod tests {
         apply(&mut s, Action::RequestEditorHeight(10_000.0));
         assert_eq!(
             s.request_editor_height,
-            crate::theme::request_editor::MAX_HEIGHT
+            Some(crate::theme::request_editor::MAX_HEIGHT)
         );
         apply(&mut s, Action::RequestEditorHeightSettled);
         assert_eq!(s.prefs.request_editor_height, s.request_editor_height);
+        apply(&mut s, Action::RequestEditorHeightReset);
+        assert_eq!(s.request_editor_height, None);
+        assert_eq!(s.prefs.request_editor_height, None);
+    }
+
+    #[test]
+    fn pressing_the_inline_disclosures_pins_and_unpins_them() {
+        let mut s = State::default();
+        assert!(!s.timing_open && !s.truncated_open);
+        apply(&mut s, Action::TimingToggle);
+        apply(&mut s, Action::TruncatedToggle);
+        assert!(s.timing_open && s.truncated_open);
+        apply(&mut s, Action::TimingToggle);
+        apply(&mut s, Action::TruncatedToggle);
+        assert!(!s.timing_open && !s.truncated_open);
+    }
+
+    #[test]
+    fn the_width_reset_commands_restore_the_defaults() {
+        let mut s = State::default();
+        apply(&mut s, Action::SidebarWidth(320.0));
+        apply(&mut s, Action::AiWidth(420.0));
+        apply(
+            &mut s,
+            Action::Run(crate::commands::CommandId::ResetSidebarWidth),
+        );
+        assert_eq!(s.sidebar.pane.width(), s.sidebar.pane.default_width());
+        apply(
+            &mut s,
+            Action::Run(crate::commands::CommandId::ResetAiPanelWidth),
+        );
+        assert_eq!(s.ai.width, crate::theme::ai::PANEL_WIDTH);
     }
 
     #[test]
@@ -2511,6 +4064,50 @@ mod tests {
     }
 
     #[test]
+    fn the_palette_lists_recent_first_and_each_group_once() {
+        let s = State {
+            recent: vec![CommandId::ZoomIn],
+            palette: Some(Palette::new(PaletteScope::All)),
+            ..State::default()
+        };
+        let entries = s.palette_matches();
+        assert_eq!(entries[0].group, "Recent");
+        assert_eq!(entries[0].title, "Zoom in");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.item, PaletteItem::Command(CommandId::ZoomIn)))
+                .count(),
+            1,
+            "a recent command is not listed again under its own group"
+        );
+        let mut groups: Vec<&str> = Vec::new();
+        for entry in &entries {
+            if groups.last() != Some(&entry.group.as_str()) {
+                assert!(
+                    !groups.contains(&entry.group.as_str()),
+                    "{} split",
+                    entry.group
+                );
+                groups.push(&entry.group);
+            }
+        }
+    }
+
+    #[test]
+    fn the_requests_scope_hides_commands_and_environments() {
+        let s = State {
+            palette: Some(Palette::new(PaletteScope::Requests)),
+            ..State::default()
+        };
+        assert!(
+            s.palette_matches()
+                .iter()
+                .all(|entry| matches!(entry.item, PaletteItem::Request(_)))
+        );
+    }
+
+    #[test]
     fn a_disabled_palette_command_closes_the_palette_without_running() {
         let mut s = State::default();
         apply(&mut s, Action::Run(CommandId::Palette));
@@ -2526,6 +4123,49 @@ mod tests {
         apply(&mut s, Action::Run(CommandId::CheatSheet));
         apply(&mut s, Action::Dismiss);
         assert!(!s.overlay_open());
+    }
+
+    #[test]
+    fn dismiss_closes_only_the_topmost_overlay() {
+        let mut s = State {
+            preferences: true,
+            palette: Some(Palette::new(PaletteScope::All)),
+            ..State::default()
+        };
+        apply(&mut s, Action::Dismiss);
+        assert!(!s.preferences, "the sheet painted on top goes first");
+        assert!(s.palette.is_some(), "the palette under it stays");
+        apply(&mut s, Action::Dismiss);
+        assert!(s.palette.is_none());
+    }
+
+    #[test]
+    fn opening_the_palette_closes_the_sheet_under_it() {
+        let mut s = State::default();
+        apply(&mut s, Action::Run(CommandId::Preferences));
+        assert!(s.preferences);
+        apply(&mut s, Action::Run(CommandId::Palette));
+        assert!(s.palette.is_some());
+        assert!(!s.preferences, "only one overlay is ever open");
+    }
+
+    #[test]
+    fn delete_and_rename_wait_for_the_sidebar_to_own_the_keys() {
+        let (_dir, mut s) = with_open_request();
+        s.sidebar.keys = false;
+        assert!(!commands::is_enabled(&s, CommandId::DeleteItem));
+        assert!(!commands::is_enabled(&s, CommandId::RenameItem));
+        s.sidebar.keys = true;
+        assert!(commands::is_enabled(&s, CommandId::DeleteItem));
+        assert!(commands::is_enabled(&s, CommandId::RenameItem));
+    }
+
+    #[test]
+    fn find_needs_a_body_to_search() {
+        assert!(!commands::is_enabled(&State::default(), CommandId::Find));
+        let mut s = State::default();
+        s.draft.body.raw = TextEdit::new("{}");
+        assert!(commands::is_enabled(&s, CommandId::Find));
     }
 
     /// A workspace with Scratch/ping.toml open, ready to send.
@@ -2635,14 +4275,7 @@ mod tests {
         let other = Paths::under(dir.path()).history_file("Scratch", "other.toml");
         let mut elsewhere = History::default();
         for at in 1..=4 {
-            elsewhere.push(
-                Entry {
-                    at,
-                    reply: reply("x"),
-                    truncated: false,
-                },
-                5,
-            );
+            elsewhere.push(Entry::new(at, reply("x"), false), 5);
         }
         history::save(&other, &elsewhere).unwrap();
 
@@ -2693,9 +4326,11 @@ mod tests {
         apply(
             &mut s,
             Action::FindResultsReady {
+                source: FindSource::Response,
                 query: "alphab".into(),
                 generation,
                 hits: Vec::new(),
+                text: None,
             },
         );
         assert!(
@@ -2908,7 +4543,38 @@ mod tests {
         assert_eq!(copied.len(), 1);
         assert!(copied[0].contains("-H 'X-Key: secret'"));
         assert!(copied[0].contains("--data-raw"));
-        assert_eq!(s.notice.as_deref(), Some("Copied request as curl"));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("Copied request as cURL (secrets redacted)")
+        );
+    }
+
+    #[test]
+    fn copy_as_curl_redacts_auth_headers_and_environment_secrets() {
+        let mut s = typed("https://api.test/x?key=env-secret-456");
+        apply(&mut s, Action::AddHeader);
+        s.draft.headers[0].name = TextEdit::new("Authorization");
+        s.draft.headers[0].value = TextEdit::new("Bearer secret-token-123");
+        s.environments = EnvironmentSet {
+            active: Some("Local".into()),
+            environments: vec![environment::Environment {
+                name: "Local".into(),
+                variables: vec![environment::Variable {
+                    name: "apiKey".into(),
+                    value: "env-secret-456".into(),
+                    secret: true,
+                    enabled: true,
+                }],
+            }],
+        };
+
+        let effects = apply(&mut s, Action::Run(CommandId::CopyAsCurl));
+        let [Effect::Copy(copied)] = effects.as_slice() else {
+            panic!("expected one copied curl");
+        };
+        assert!(!copied.contains("secret-token-123"), "{copied}");
+        assert!(!copied.contains("env-secret-456"), "{copied}");
+        assert!(copied.contains("Authorization: ••••"), "{copied}");
     }
 
     #[test]
@@ -3031,6 +4697,32 @@ mod tests {
                 if file_name == "group.postman_collection.json"
                     && apix_postman::import(json).is_ok()
         ));
+    }
+
+    #[test]
+    fn save_body_command_names_the_file_after_the_content_type() {
+        let mut s = typed("https://api.test/users");
+        apply(&mut s, Action::Run(CommandId::Send));
+        let id = sending(&s);
+        let mut answer = reply("{\"a\":1}");
+        answer.response.headers = vec![("content-type".into(), "application/json".into())];
+        apply(
+            &mut s,
+            Action::Completed {
+                id,
+                result: Ok(answer),
+            },
+        );
+        let effects = apply(&mut s, Action::Run(CommandId::SaveBody));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SaveBody { text, file_name }]
+                if text == "{\"a\":1}" && file_name == "response.json"
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("Choose where to save the response body")
+        );
     }
 
     #[test]
@@ -3172,12 +4864,37 @@ mod tests {
         apply(&mut s, Action::AddPart);
         assert_eq!(s.draft.body.parts.len(), 1);
         assert!(!s.draft.body.parts[0].file);
-        apply(&mut s, Action::TogglePartFile(0));
+        apply(
+            &mut s,
+            Action::SetPartFile {
+                index: 0,
+                file: true,
+            },
+        );
         assert!(s.draft.body.parts[0].file);
         apply(&mut s, Action::TogglePart(0));
         assert!(!s.draft.body.parts[0].enabled);
-        apply(&mut s, Action::TogglePartFile(9));
+        apply(
+            &mut s,
+            Action::SetPartFile {
+                index: 9,
+                file: true,
+            },
+        );
         apply(&mut s, Action::TogglePart(9));
+        assert!(matches!(
+            apply(&mut s, Action::ChoosePartFile(0)).as_slice(),
+            [Effect::ChoosePartFile(0)]
+        ));
+        apply(
+            &mut s,
+            Action::PartFile {
+                index: 0,
+                path: "/tmp/a.txt".into(),
+            },
+        );
+        assert!(s.draft.body.parts[0].file);
+        assert_eq!(s.draft.body.parts[0].value.text, "/tmp/a.txt");
         apply(&mut s, Action::RemovePart(0));
         assert!(s.draft.body.parts.is_empty());
         apply(&mut s, Action::RemovePart(9));
@@ -3387,5 +5104,172 @@ mod tests {
         assert!(!s.find.query.focused);
         apply(&mut s, Action::FindPrevious);
         apply(&mut s, Action::FindNext);
+    }
+
+    #[test]
+    fn delivering_a_pretty_printed_request_body_bumps_the_revision() {
+        let mut s = typed("https://api.test/items");
+        s.open = Some(OpenRequest {
+            collection: "Scratch".into(),
+            rel: "items.toml".into(),
+            saved: Request::default(),
+        });
+        s.open_generation = 7;
+        s.draft.body.mode = BodyMode::Raw;
+        s.draft.body.content_type = TextEdit::new("application/json");
+        s.draft.body.raw = TextEdit::new(r#"{"a":1}"#);
+        let baseline_body = s.draft.body.clone();
+        let before = s.revision;
+
+        let mut draft = Draft::default();
+        draft.body.mode = BodyMode::Raw;
+        draft.body.content_type = TextEdit::new("application/json");
+        draft.body.raw = TextEdit::new("{\n  \"a\": 1\n}");
+        let loaded = LoadedRequest {
+            generation: 7,
+            draft,
+            baseline_body,
+            environments: EnvironmentSet::default(),
+            environment_path: None,
+            history: History::default(),
+        };
+
+        assert!(deliver_request_loaded(&mut s, loaded));
+        assert_eq!(s.draft.body.raw.text, "{\n  \"a\": 1\n}");
+        assert_ne!(
+            s.revision, before,
+            "a replaced body invalidates the span cache keyed on the revision"
+        );
+    }
+
+    #[test]
+    fn find_follows_focus_then_the_surface_with_content() {
+        let mut s = typed("https://api.test/x");
+        s.draft.body.raw = TextEdit::new("{\"a\":1}");
+        assert_eq!(find_source(&s, Some("body-raw-input")), FindSource::Request);
+
+        s.outcome = Some(Outcome::Done(Box::new(reply("{}"))));
+        assert_eq!(
+            find_source(&s, Some("body")),
+            FindSource::Response,
+            "a non-body focus follows the response"
+        );
+
+        let empty = typed("https://api.test/x");
+        assert_eq!(find_source(&empty, Some("url")), FindSource::Response);
+
+        let mut body_only = typed("https://api.test/x");
+        body_only.draft.body.raw = TextEdit::new("{\"a\":1}");
+        assert_eq!(
+            find_source(&body_only, Some("url")),
+            FindSource::Request,
+            "with no response, the body is the only surface"
+        );
+    }
+
+    static TOAST_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn toast_clock() -> u64 {
+        TOAST_NOW.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_toast_schedules_one_wake_then_stops_once_it_is_gone() {
+        use std::sync::atomic::Ordering;
+
+        TOAST_NOW.store(1000, Ordering::Relaxed);
+        let mut s = State {
+            clock: toast_clock,
+            notice: Some(Toast::info("Deleted “x”")),
+            ..State::default()
+        };
+
+        let armed = apply(&mut s, Action::Tick(1000.0));
+        assert!(matches!(armed.as_slice(), [Effect::WakeAfter(d)] if *d == TOAST_LIFETIME));
+
+        TOAST_NOW.store(1002, Ordering::Relaxed);
+        let waiting = apply(&mut s, Action::Tick(1002.0));
+        assert!(
+            matches!(waiting.as_slice(), [Effect::WakeAfter(d)] if *d == Duration::from_secs(2))
+        );
+
+        TOAST_NOW.store(1004, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::Tick(1004.0)).is_empty());
+        assert!(s.notice.is_none());
+        assert!(
+            apply(&mut s, Action::Tick(1005.0)).is_empty(),
+            "no wake is scheduled after the toast is gone"
+        );
+    }
+
+    static HOVER_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn hover_clock() -> u64 {
+        HOVER_NOW.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn hovering_the_toast_pauses_its_countdown_and_leaving_resumes_it() {
+        use std::sync::atomic::Ordering;
+
+        HOVER_NOW.store(1000, Ordering::Relaxed);
+        let mut s = State {
+            clock: hover_clock,
+            notice: Some(Toast::info("Deleted “x”")),
+            ..State::default()
+        };
+        apply(&mut s, Action::Tick(1000.0));
+
+        HOVER_NOW.store(1001, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::ToastHover(true)).is_empty());
+        assert!(s.notice.is_some(), "hovering must not dismiss the toast");
+
+        HOVER_NOW.store(1003, Ordering::Relaxed);
+        assert!(
+            apply(&mut s, Action::Tick(1003.0)).is_empty(),
+            "no wake is scheduled while the pointer holds the toast"
+        );
+
+        let resumed = apply(&mut s, Action::ToastHover(false));
+        assert!(
+            matches!(resumed.as_slice(), [Effect::WakeAfter(d)] if *d == Duration::from_secs(3)),
+            "leaving resumes the three seconds that were left"
+        );
+
+        HOVER_NOW.store(1006, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::Tick(1006.0)).is_empty());
+        assert!(s.notice.is_none());
+    }
+
+    #[test]
+    fn an_action_toast_waits_for_its_action_instead_of_expiring() {
+        use std::sync::atomic::Ordering;
+
+        HOVER_NOW.store(2000, Ordering::Relaxed);
+        let mut s = State {
+            clock: hover_clock,
+            notice: Some(
+                Toast::danger("Deleted “x”").with_action("Undo", Action::UndoDelete(Vec::new())),
+            ),
+            ..State::default()
+        };
+        assert!(
+            apply(&mut s, Action::Tick(2000.0)).is_empty(),
+            "an action toast arms no deadline, so no wake is scheduled"
+        );
+        assert!(s.notice.as_ref().and_then(|toast| toast.due).is_none());
+
+        HOVER_NOW.store(9999, Ordering::Relaxed);
+        assert!(apply(&mut s, Action::Tick(9999.0)).is_empty());
+        assert!(
+            s.notice.is_some(),
+            "Undo stays until it runs or another action dismisses the toast"
+        );
+
+        assert!(
+            apply(&mut s, Action::ToastDismiss).is_empty(),
+            "closing the toast schedules nothing"
+        );
+        assert!(s.notice.is_none(), "the close button dismisses it");
     }
 }

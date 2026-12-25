@@ -9,12 +9,18 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_KEPT: u32 = 5;
 pub const MAX_KEPT: u32 = 50;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 248.0;
-pub const DEFAULT_REQUEST_EDITOR_HEIGHT: f32 = crate::theme::request_editor::HEIGHT;
 pub const DEFAULT_MAX_RESPONSE_MB: u32 = 32;
 pub const MIN_MAX_RESPONSE_MB: u32 = 1;
 pub const MAX_RESPONSE_MB: u32 = 256;
 pub const DEFAULT_REQUEST_HISTORY_KEPT: u32 = 25;
 pub const MAX_REQUEST_HISTORY_KEPT: u32 = 100;
+pub const DEFAULT_TIMEOUT_S: u64 = 60;
+pub const MIN_TIMEOUT_S: u64 = 1;
+pub const MAX_TIMEOUT_S: u64 = 600;
+/// Matches the theme's monospace size, so the default changes nothing.
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 12.5;
+pub const MIN_EDITOR_FONT_SIZE: f32 = 10.0;
+pub const MAX_EDITOR_FONT_SIZE: f32 = 20.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,12 +33,19 @@ pub struct Preferences {
     /// The selected theme: `None` is Default dark, `light` is Default light, anything else
     /// names a file in the themes folder.
     pub theme: Option<String>,
-    pub request_editor_height: f32,
+    pub request_editor_height: Option<f32>,
     pub wrap_response: bool,
     /// Cap on a response body, in MiB. Requests are never capped.
     pub max_response_mb: u32,
     /// Sent request/response pairs kept in the global history.
     pub request_history_kept: u32,
+    /// Seconds before a request gives up.
+    pub request_timeout_s: u64,
+    /// Check the server's certificate (off only for self-signed local hosts).
+    pub verify_tls: bool,
+    pub follow_redirects: bool,
+    /// Point size of the response body and other monospace editors.
+    pub editor_font_size: f32,
 }
 
 impl Default for Preferences {
@@ -43,10 +56,14 @@ impl Default for Preferences {
             ai_panel_width: crate::theme::ai::PANEL_WIDTH,
             ai_disabled: false,
             theme: None,
-            request_editor_height: DEFAULT_REQUEST_EDITOR_HEIGHT,
+            request_editor_height: None,
             wrap_response: true,
             max_response_mb: DEFAULT_MAX_RESPONSE_MB,
             request_history_kept: DEFAULT_REQUEST_HISTORY_KEPT,
+            request_timeout_s: DEFAULT_TIMEOUT_S,
+            verify_tls: true,
+            follow_redirects: true,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
         }
     }
 }
@@ -58,17 +75,25 @@ impl Preferences {
         self.max_response_mb = self
             .max_response_mb
             .clamp(MIN_MAX_RESPONSE_MB, MAX_RESPONSE_MB);
+        self.request_timeout_s = self.request_timeout_s.clamp(MIN_TIMEOUT_S, MAX_TIMEOUT_S);
+        self.editor_font_size = if self.editor_font_size.is_finite() {
+            self.editor_font_size
+                .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE)
+        } else {
+            DEFAULT_EDITOR_FONT_SIZE
+        };
         if !self.sidebar_width.is_finite() {
             self.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
         }
-        self.ai_panel_width = crate::ai::AiState::clamp_width(self.ai_panel_width);
-        if !self.request_editor_height.is_finite() {
-            self.request_editor_height = DEFAULT_REQUEST_EDITOR_HEIGHT;
-        }
-        self.request_editor_height = self.request_editor_height.clamp(
-            crate::theme::request_editor::MIN_HEIGHT,
-            crate::theme::request_editor::MAX_HEIGHT,
-        );
+        self.ai_panel_width = crate::ai::AiState::requested_width(self.ai_panel_width);
+        self.request_editor_height = self.request_editor_height.and_then(|height| {
+            height.is_finite().then(|| {
+                height.clamp(
+                    crate::theme::request_editor::MIN_HEIGHT,
+                    crate::theme::request_editor::MAX_HEIGHT,
+                )
+            })
+        });
         self
     }
 
@@ -113,10 +138,14 @@ mod tests {
             ai_panel_width: 420.0,
             ai_disabled: true,
             theme: Some("light".into()),
-            request_editor_height: 320.0,
+            request_editor_height: Some(320.0),
             wrap_response: false,
             max_response_mb: 64,
             request_history_kept: 12,
+            request_timeout_s: 15,
+            verify_tls: false,
+            follow_redirects: false,
+            editor_font_size: 16.0,
         };
         prefs.save(&file).unwrap();
         assert_eq!(Preferences::load(&file), prefs);
@@ -142,7 +171,7 @@ mod tests {
         let loaded = Preferences::load(&file);
         assert_eq!(
             loaded.request_editor_height,
-            crate::theme::request_editor::MAX_HEIGHT
+            Some(crate::theme::request_editor::MAX_HEIGHT)
         );
         assert!(!loaded.wrap_response);
     }
@@ -186,7 +215,7 @@ mod tests {
         fs::write(&file, "sidebar_width = nan\nrequest_editor_height = inf\n").unwrap();
         let loaded = Preferences::load(&file);
         assert_eq!(loaded.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
-        assert_eq!(loaded.request_editor_height, DEFAULT_REQUEST_EDITOR_HEIGHT);
+        assert_eq!(loaded.request_editor_height, None);
     }
 
     #[test]
@@ -196,8 +225,47 @@ mod tests {
         fs::write(&file, "request_editor_height = 1.0\n").unwrap();
         assert_eq!(
             Preferences::load(&file).request_editor_height,
-            crate::theme::request_editor::MIN_HEIGHT
+            Some(crate::theme::request_editor::MIN_HEIGHT)
         );
+    }
+
+    #[test]
+    fn an_old_saved_height_loads_as_explicit_and_a_missing_one_is_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.toml");
+        fs::write(&file, "request_editor_height = 280.0\n").unwrap();
+        assert_eq!(Preferences::load(&file).request_editor_height, Some(280.0));
+        fs::write(&file, "responses_kept = 3\n").unwrap();
+        assert_eq!(Preferences::load(&file).request_editor_height, None);
+    }
+
+    #[test]
+    fn the_editor_font_default_matches_the_themes_mono_size() {
+        assert_eq!(
+            DEFAULT_EDITOR_FONT_SIZE,
+            crate::theme::Theme::dark().fonts.mono.size
+        );
+    }
+
+    #[test]
+    fn network_and_editor_settings_default_and_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.toml");
+        let defaults = Preferences::load(&file);
+        assert_eq!(defaults.request_timeout_s, DEFAULT_TIMEOUT_S);
+        assert!(defaults.verify_tls);
+        assert!(defaults.follow_redirects);
+        assert_eq!(defaults.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
+
+        fs::write(
+            &file,
+            "request_timeout_s = 9000\neditor_font_size = 99.0\nverify_tls = false\n",
+        )
+        .unwrap();
+        let loaded = Preferences::load(&file);
+        assert_eq!(loaded.request_timeout_s, MAX_TIMEOUT_S);
+        assert_eq!(loaded.editor_font_size, MAX_EDITOR_FONT_SIZE);
+        assert!(!loaded.verify_tls);
     }
 
     #[test]
@@ -208,7 +276,7 @@ mod tests {
         let loaded = Preferences::load(&file);
         assert_eq!(loaded.responses_kept, 7);
         assert_eq!(loaded.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
-        assert_eq!(loaded.request_editor_height, DEFAULT_REQUEST_EDITOR_HEIGHT);
+        assert_eq!(loaded.request_editor_height, None);
         assert!(loaded.wrap_response);
         fs::write(&file, "responses_kept = \"many\"").unwrap();
         assert_eq!(Preferences::load(&file), Preferences::default());

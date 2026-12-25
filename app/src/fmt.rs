@@ -1,8 +1,22 @@
-//! Human-readable durations and sizes.
+//! Human-readable durations and sizes, and the body formatter behind ⌘⇧F.
 
 use std::time::Duration;
 
 use apix_core::Size;
+
+/// Pretty-print `text` for `content_type` when the formatter knows it and changes something;
+/// otherwise the text is returned untouched.
+pub fn format_body(text: &str, content_type: &str) -> String {
+    if text.len() > crate::theme::request_editor::MAX_BODY_FORMAT_BYTES {
+        return text.to_owned();
+    }
+    let document = apix_format::Document::prepare(Some(content_type), text.as_bytes());
+    if document.kind() == apix_format::Kind::Json && document.text() != text {
+        document.text().to_owned()
+    } else {
+        text.to_owned()
+    }
+}
 
 pub fn duration(value: Duration) -> String {
     let micros = value.as_micros();
@@ -80,6 +94,16 @@ mod tests {
             size_summary(&compressed),
             "2.0 KB body (1.0 KB on wire) · 300 B headers"
         );
+    }
+
+    #[test]
+    fn formatting_pretty_prints_json_and_leaves_other_types_alone() {
+        assert_eq!(
+            format_body(r#"{"a":1,"b":[2]}"#, "application/json"),
+            "{\n  \"a\": 1,\n  \"b\": [\n    2\n  ]\n}"
+        );
+        assert_eq!(format_body("a=1&b=2", "text/plain"), "a=1&b=2");
+        assert_eq!(format_body("  kept  ", "application/json"), "  kept  ");
     }
 
     #[test]

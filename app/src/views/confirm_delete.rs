@@ -1,4 +1,5 @@
-//! "Delete 'name'?" confirmation for sidebar items.
+//! "Empty trash?" confirmation. Deleting a single request does not ask: it moves to Trash
+//! at once and offers Undo in the toast. Emptying Trash cannot be undone, so it asks first.
 
 use rune::{El, Tx, col, el, row, text};
 
@@ -9,22 +10,11 @@ use super::{dismiss, overlay};
 
 pub fn view(s: &State, max_height: f32) -> [El; 2] {
     let t = &s.theme;
-    let nodes: Vec<_> = s
-        .sidebar
-        .confirm_delete
-        .iter()
-        .filter_map(|id| s.sidebar.tree.get(id))
-        .collect();
-    let name = match nodes.as_slice() {
-        [] => "this item".to_string(),
-        [one] => one.name.clone(),
-        [first, rest @ ..] => format!("{} and {} more", first.name, rest.len()),
-    };
-    let has_folder = nodes.iter().any(|node| !node.is_request());
-    let detail = if has_folder {
-        "Everything inside is moved to Trash too. It is kept for 14 days."
+    let count = s.trash_entries.len();
+    let detail = if count == 1 {
+        "The item in Trash is deleted for good. This cannot be undone."
     } else {
-        "It is kept in Trash for 14 days, then deleted."
+        "Everything in Trash is deleted for good. This cannot be undone."
     };
     let button = |key: &'static str, label: &'static str, fill, on_fill| {
         row()
@@ -44,7 +34,7 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
     let panel = col()
         .key("confirm-delete")
         .role("alertdialog")
-        .label("Confirm move to Trash")
+        .label("Confirm empty trash")
         .w(380.0)
         .radius(t.radii.large)
         .fill(t.surface_raised)
@@ -53,9 +43,13 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
         .gap(t.spacing.small)
         .modal(true, dismiss)
         .child(
-            text(format!("Move \"{name}\" to Trash?"))
-                .font(t.fonts.title)
-                .color(t.text),
+            text(match count {
+                0 => "Empty trash?".to_string(),
+                1 => "Empty trash? One item.".to_string(),
+                n => format!("Empty trash? {n} items."),
+            })
+            .font(t.fonts.title)
+            .color(t.text),
         )
         .child(text(detail).font(t.fonts.ui).color(t.text_muted))
         .child(
@@ -66,16 +60,16 @@ pub fn view(s: &State, max_height: f32) -> [El; 2] {
                 .justify_end()
                 .child(el().grow(1.0))
                 .child(
-                    button("confirm-delete-cancel", "Cancel", t.hover, t.text).on_press_tx(
-                        |s: &mut State, tx: &mut Tx| effects::dispatch(s, Action::Dismiss, tx),
-                    ),
-                )
-                .child(
-                    button("confirm-delete-yes", "Move to Trash", t.error, t.on_accent)
+                    button("confirm-delete-cancel", "Cancel", t.hover, t.text)
                         .default_button()
                         .on_press_tx(|s: &mut State, tx: &mut Tx| {
-                            effects::dispatch(s, Action::ConfirmDelete, tx)
+                            effects::dispatch(s, Action::Dismiss, tx)
                         }),
+                )
+                .child(
+                    button("confirm-delete-yes", "Empty trash", t.error, t.on_accent).on_press_tx(
+                        |s: &mut State, tx: &mut Tx| effects::dispatch(s, Action::TrashEmpty, tx),
+                    ),
                 ),
         );
     overlay(t, "confirm-delete", panel, max_height)

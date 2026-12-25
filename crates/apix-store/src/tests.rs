@@ -275,6 +275,98 @@ fn reorder_persists_and_new_requests_join_existing_order() {
 }
 
 #[test]
+fn mixed_requests_and_folders_share_one_order_list() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    create_folder(root, Path::new(""), "Users").unwrap();
+    create_request(root, Path::new(""), &request("Ping")).unwrap();
+    create_folder(root, Path::new(""), "Archive").unwrap();
+
+    reorder(
+        root,
+        Path::new(""),
+        vec!["archive".into(), "ping".into(), "users".into()],
+    )
+    .unwrap();
+
+    let loaded = load_collection(root).unwrap();
+    assert_eq!(
+        names(&loaded.collection.items),
+        ["Archive/", "Ping", "Users/"]
+    );
+    assert_eq!(read_order(root), ["archive", "ping", "users"]);
+}
+
+#[test]
+fn collection_order_defaults_to_the_visible_listing_and_appends_new_ones() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["Beta", "Alpha"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    assert_eq!(
+        collection_order(root).unwrap(),
+        ["Alpha", "Beta"],
+        "no stored order yet: the alphabetical listing is the visible order"
+    );
+
+    set_collection_order(root, vec!["Beta".into(), "Alpha".into()]).unwrap();
+    assert_eq!(collection_order(root).unwrap(), ["Beta", "Alpha"]);
+
+    fs::create_dir_all(root.join("Gamma")).unwrap();
+    assert_eq!(
+        collection_order(root).unwrap(),
+        ["Beta", "Alpha", "Gamma"],
+        "a new collection lands last"
+    );
+}
+
+#[test]
+fn a_duplicated_collection_sits_after_its_original() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["Alpha", "Beta"] {
+        save_collection(
+            &root.join(name),
+            &Collection {
+                name: name.into(),
+                items: vec![],
+            },
+        )
+        .unwrap();
+    }
+    set_collection_order(root, vec!["Beta".into(), "Alpha".into()]).unwrap();
+
+    let copy = duplicate_collection(root, "Alpha").unwrap();
+    assert_eq!(copy, Path::new("alpha-copy"));
+    assert_eq!(
+        collection_order(root).unwrap(),
+        ["Beta", "Alpha", "alpha-copy"]
+    );
+}
+
+#[test]
+fn renaming_a_collection_keeps_its_place_in_the_workspace_order() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["Alpha", "Beta"] {
+        save_collection(
+            &root.join(name),
+            &Collection {
+                name: name.into(),
+                items: vec![],
+            },
+        )
+        .unwrap();
+    }
+    set_collection_order(root, vec!["Beta".into(), "Alpha".into()]).unwrap();
+
+    let renamed = rename_collection(root, "Alpha", "Zulu").unwrap();
+    assert_eq!(renamed, Path::new("zulu"));
+    assert_eq!(collection_order(root).unwrap(), ["Beta", "zulu"]);
+}
+
+#[test]
 fn create_request_and_folder_handle_collisions() {
     let dir = TempDir::new().unwrap();
     let first = create_request(dir.path(), Path::new(""), &request("Same")).unwrap();
@@ -356,6 +448,66 @@ fn duplicate_folder_copies_the_whole_subtree_with_a_unique_name() {
 
     let second = duplicate_folder(root, &source).unwrap();
     assert_eq!(second, Path::new("users-copy-2"));
+}
+
+#[test]
+fn rename_collection_moves_the_directory_and_keeps_its_contents() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let scratch = root.join("Scratch");
+    save_collection(
+        &scratch,
+        &Collection {
+            name: "Scratch".into(),
+            items: vec![Item::Request(request("Ping"))],
+        },
+    )
+    .unwrap();
+
+    let renamed = rename_collection(root, "Scratch", "Playground").unwrap();
+    assert_eq!(renamed, Path::new("playground"));
+    assert!(!scratch.exists());
+    let loaded = load_collection(&root.join("playground")).unwrap();
+    assert_eq!(loaded.collection.name, "Playground");
+    assert_eq!(names(&loaded.collection.items), ["Ping"]);
+}
+
+#[test]
+fn duplicate_collection_copies_the_tree_under_a_unique_copy_name() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let scratch = root.join("Scratch");
+    save_collection(
+        &scratch,
+        &Collection {
+            name: "Scratch".into(),
+            items: vec![
+                Item::Request(request("Ping")),
+                Item::Folder {
+                    name: "Users".into(),
+                    items: vec![Item::Request(request("List"))],
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let first = duplicate_collection(root, "Scratch").unwrap();
+    let second = duplicate_collection(root, "Scratch").unwrap();
+    assert_eq!(first, Path::new("scratch-copy"));
+    assert_eq!(second, Path::new("scratch-copy-2"));
+
+    let loaded = load_collection(&root.join("scratch-copy")).unwrap();
+    assert_eq!(loaded.collection.name, "Scratch copy");
+    assert_eq!(names(&loaded.collection.items), ["Ping", "Users/"]);
+    let Item::Folder { items, .. } = &loaded.collection.items[1] else {
+        panic!()
+    };
+    assert_eq!(names(items), ["List"]);
+    assert!(
+        load_collection(&scratch).is_ok(),
+        "the source collection stays"
+    );
 }
 
 #[test]
@@ -516,12 +668,16 @@ impl ExistsIn for PathBuf {
 fn read_order(dir: &Path) -> Vec<String> {
     let text = fs::read_to_string(dir.join("_folder.toml")).unwrap();
     let value: toml::Value = toml::from_str(&text).unwrap();
-    value["order"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect()
+    value
+        .get("order")
+        .and_then(|order| order.as_array())
+        .map(|order| {
+            order
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]
@@ -548,6 +704,42 @@ fn move_folder_moves_children_along() {
     let moved = move_item(dir.path(), &a, &b).unwrap();
     assert_eq!(moved, Path::new("b/a"));
     assert!(dir.path().join("b/a/r.toml").exists());
+}
+
+#[test]
+fn move_folder_between_collections_moves_its_files_and_updates_both_orders() {
+    let source = TempDir::new().unwrap();
+    let dest = TempDir::new().unwrap();
+    let a = create_folder(source.path(), Path::new(""), "A").unwrap();
+    create_request(source.path(), &a, &request("r")).unwrap();
+    let target = create_folder(dest.path(), Path::new(""), "Target").unwrap();
+    create_request(dest.path(), &target, &request("keep")).unwrap();
+    reorder(dest.path(), &target, vec!["keep".into()]).unwrap();
+    reorder(source.path(), Path::new(""), vec!["a".into()]).unwrap();
+    reorder(dest.path(), Path::new(""), vec!["target".into()]).unwrap();
+
+    let moved = move_item_between(source.path(), &a, dest.path(), &target).unwrap();
+
+    assert_eq!(moved, Path::new("target/a"));
+    assert!(!source.path().join("a").exists());
+    assert!(dest.path().join("target/a/r.toml").exists());
+    assert!(read_order(source.path()).is_empty());
+    assert_eq!(read_order(&dest.path().join("target")), ["keep", "a"]);
+}
+
+#[test]
+fn moving_a_folder_to_a_sibling_with_the_same_slug_gets_a_counter() {
+    let dir = TempDir::new().unwrap();
+    let left = create_folder(dir.path(), Path::new(""), "Left").unwrap();
+    let right = create_folder(dir.path(), Path::new(""), "Right").unwrap();
+    let inside_left = create_folder(dir.path(), &left, "Shared").unwrap();
+    create_folder(dir.path(), &right, "Shared").unwrap();
+
+    let moved = move_item(dir.path(), &inside_left, &right).unwrap();
+
+    assert_eq!(moved, Path::new("right/shared-2"));
+    assert!(dir.path().join("right/shared").is_dir());
+    assert!(dir.path().join("right/shared-2").is_dir());
 }
 
 #[test]

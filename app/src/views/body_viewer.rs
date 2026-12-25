@@ -4,12 +4,66 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use apix_format::Document;
-use rune::{El, Span, TextHighlight, col, row, text};
+use rune::{Cursor, El, Span, TextHighlight, col, row, text};
 
-use crate::state::State;
-use crate::theme::Theme;
+use crate::effects;
+use crate::fold;
+use crate::state::{Action, FindSource, State};
+use crate::theme::{Theme, alpha};
 
 pub const ROW_HEIGHT: f32 = 18.0;
+
+/// Which body a viewer draws: the response or the folded request body. It picks the fold
+/// state, the find results and the element keys, so the two viewers never collide.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Viewer {
+    Response,
+    Request,
+}
+
+impl Viewer {
+    fn source(self) -> FindSource {
+        match self {
+            Self::Response => FindSource::Response,
+            Self::Request => FindSource::Request,
+        }
+    }
+
+    fn row_key(self, index: usize) -> String {
+        match self {
+            Self::Response => format!("l{index}"),
+            Self::Request => format!("request-l{index}"),
+        }
+    }
+
+    fn fold_key(self, line: usize) -> String {
+        match self {
+            Self::Response => format!("fold-{line}"),
+            Self::Request => format!("request-fold-{line}"),
+        }
+    }
+
+    fn scroll_key(self) -> &'static str {
+        match self {
+            Self::Response => "body",
+            Self::Request => "request-body-view",
+        }
+    }
+
+    fn rows_key(self) -> &'static str {
+        match self {
+            Self::Response => "body-rows",
+            Self::Request => "request-body-rows",
+        }
+    }
+
+    fn fold_action(self, line: usize) -> Action {
+        match self {
+            Self::Response => Action::ToggleFold(line),
+            Self::Request => Action::ToggleRequestFold(line),
+        }
+    }
+}
 const MAX_ROW_WIDTH: f32 = 60_000.0;
 /// Longest line shaped in a row. Text is shaped in full before any clipping, so one
 /// pathological line (a base64 blob, a minified body served as text/plain) would stall the
@@ -17,10 +71,39 @@ const MAX_ROW_WIDTH: f32 = 60_000.0;
 const MAX_LINE_CHARS: usize = 20_000;
 /// Room for the "… N more" suffix past the cap, so the row's scroll extent shows it whole.
 const CAP_SUFFIX_CHARS: usize = 16;
+/// The fold chevron lane in front of the line numbers: a fixed column so every chevron
+/// lines up whatever the line number's digit count.
+const FOLD_LANE: f32 = 12.0;
 
-fn gutter_width(t: &Theme, count: usize) -> f32 {
-    let digits = count.max(1).to_string().len().max(3) as f32;
-    digits * t.fonts.mono.size * 0.6 + t.spacing.large
+fn gutter_width(t: &Theme, mono_size: f32, count: usize) -> f32 {
+    let digits = count.max(1).to_string().len() as f32;
+    FOLD_LANE + digits * mono_size * 0.6 + t.spacing.medium
+}
+
+/// The chevron that closes or reopens a block; an empty lane for lines that open nothing.
+fn fold_marker(t: &Theme, viewer: Viewer, line: usize, foldable: bool, closed: bool) -> El {
+    let lane = row().w(FOLD_LANE).shrink().center().a11y_hidden();
+    if !foldable {
+        return lane;
+    }
+    lane.key(viewer.fold_key(line))
+        .role("button")
+        .label(if closed {
+            "Expand block"
+        } else {
+            "Collapse block"
+        })
+        .cursor(Cursor::Pointer)
+        .radius(t.radii.small)
+        .hover(t.hover)
+        .focusable(true)
+        .focus_ring(t.metrics.focus_ring_width, 0.0, t.focus_ring)
+        .child(
+            text(if closed { "▸" } else { "▾" })
+                .font(t.fonts.small)
+                .color(t.text_faint),
+        )
+        .on_press_tx(move |s, tx| effects::dispatch(s, viewer.fold_action(line), tx))
 }
 
 /// The row's text and, when it was cut, the byte length of the prefix it shows.
@@ -61,52 +144,88 @@ fn line_spans(theme: &Theme, document: &Document, index: usize, cap: Option<usiz
 }
 
 pub fn view(s: &State, document: &Arc<Document>) -> El {
+    view_with(s, document, Viewer::Response)
+}
+
+/// The folded request body, drawn read-only with the response's folding and find machinery.
+pub fn request_view(s: &State, document: &Arc<Document>) -> El {
+    view_with(s, document, Viewer::Request)
+}
+
+fn view_with(s: &State, document: &Arc<Document>, viewer: Viewer) -> El {
     let count = document.line_count();
     let t = &s.theme;
-    let gutter = gutter_width(t, count);
+    let mono = s.mono_font();
+    let gutter = gutter_width(t, mono.size, count);
     let wrap = s.wrap;
-    let longest = content_chars(document) as f32 * t.fonts.mono.size * 0.6;
+    let longest = content_chars(document) as f32 * mono.size * 0.6;
     let content_width = (gutter + longest + t.spacing.x_large).min(MAX_ROW_WIDTH);
     let shared = document.clone();
     let theme = s.theme;
-    let matches =
-        if s.find.open && s.find.results_query.as_deref() == Some(s.find.query.text.as_str()) {
-            s.find.hits.clone()
-        } else {
-            Arc::new(Vec::new())
-        };
+    let matches = if s.find.open
+        && s.find.source == viewer.source()
+        && s.find.results_query.as_deref() == Some(s.find.query.text.as_str())
+    {
+        s.find.hits.clone()
+    } else {
+        Arc::new(Vec::new())
+    };
     let selected = s.find.selected as u64;
     let find_generation = s.find.generation;
+    let folds = match viewer {
+        Viewer::Response => s.folds.snapshot_for(document),
+        Viewer::Request => s.draft.body.fold.snapshot(document),
+    };
+    let visible = count - folds.hidden();
+    let fold_version = folds.version();
 
     let rows = col()
-        .key("body-rows")
+        .key(viewer.rows_key())
         .w_full()
+        .selection_group(true)
         .virtual_rows(
-            count,
+            visible,
             ROW_HEIGHT,
-            |_: &State, i: usize| Cow::Owned(format!("l{i}")),
+            move |_: &State, i: usize| Cow::Owned(viewer.row_key(i)),
             move |_: &State, i: usize| {
-                let (shown, cap) = shown_line(shared.line(i));
+                let line = folds.source_line(i);
+                let closed = folds.get(line);
+                let (shown, cap) = shown_line(shared.line(line));
+                let shown = match closed {
+                    Some(end) => format!("{shown} … {}", shared.line(end).trim()),
+                    None => shown.into_owned(),
+                };
+                let foldable = fold::is_foldable(shared.line(line));
                 let number = row()
                     .w(gutter)
                     .shrink()
-                    .justify_end()
                     .pr(theme.spacing.medium)
+                    .child(fold_marker(
+                        &theme,
+                        viewer,
+                        line,
+                        foldable,
+                        closed.is_some(),
+                    ))
                     .child(
-                        text((i + 1).to_string())
-                            .font(theme.fonts.mono)
-                            .color(theme.text_faint)
-                            .selectable(false),
+                        row().grow(1.0).justify_end().child(
+                            text((line + 1).to_string())
+                                .font(mono)
+                                .color(theme.text_faint)
+                                .selectable(false),
+                        ),
                     );
-                let mut body = text(shown.into_owned())
-                    .font(theme.fonts.mono)
+                let mut body = text(shown)
+                    .font(mono)
                     .color(theme.syntax.plain)
-                    .spans(line_spans(&theme, shared.as_ref(), i, cap))
+                    .selectable(true)
+                    .selection_color(theme.selection)
+                    .spans(line_spans(&theme, shared.as_ref(), line, cap))
                     .text_highlights({
-                        let start = matches.partition_point(|(line, _)| *line < i);
+                        let start = matches.partition_point(|(hit, _)| *hit < line);
                         matches[start..]
                             .iter()
-                            .take_while(|(line, _)| *line == i)
+                            .take_while(|(hit, _)| *hit == line)
                             .enumerate()
                             .filter_map(move |(offset, (_, range))| {
                                 let end = cap.map_or(range.end, |at| range.end.min(at));
@@ -115,9 +234,12 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
                                 }
                                 let index = start + offset;
                                 Some(if index == selected as usize {
-                                    TextHighlight::new(range.start..end, theme.accent.alpha(0.58))
-                                        .color(theme.on_accent)
-                                        .ring(theme.focus_ring, theme.metrics.focus_ring_width)
+                                    TextHighlight::new(
+                                        range.start..end,
+                                        theme.accent.alpha(alpha::MATCH),
+                                    )
+                                    .color(theme.on_accent)
+                                    .ring(theme.focus_ring, theme.metrics.focus_ring_width)
                                 } else {
                                     TextHighlight::new(range.start..end, theme.selection)
                                         .color(theme.text)
@@ -138,10 +260,13 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
         )
         .growth(rune::GrowthSpec::default())
         .virtual_rows_version(
-            s.next_request_id.wrapping_mul(2)
-                ^ u64::from(wrap)
+            match viewer {
+                Viewer::Response => s.next_request_id.wrapping_mul(2),
+                Viewer::Request => s.revision.rotate_left(7),
+            } ^ u64::from(wrap)
                 ^ selected.rotate_left(11)
-                ^ find_generation.rotate_left(23),
+                ^ find_generation.rotate_left(23)
+                ^ fold_version.rotate_left(29),
         );
 
     let scroller = if wrap {
@@ -152,7 +277,9 @@ pub fn view(s: &State, document: &Arc<Document>) -> El {
         col().scroll_xy()
     };
     scroller
-        .key("body")
+        .key(viewer.scroll_key())
+        // A focus target for find to hand focus back to, and for Tab to scroll with.
+        .focusable(true)
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -202,6 +329,81 @@ mod tests {
              {touched} in {elapsed:?} ({:?}/frame)",
             document.line_count(),
             elapsed / frames as u32
+        );
+
+        // Fold all of a 200k-line document with thousands of outermost blocks, then time the
+        // per-frame row loop: the old algorithm cloned the map, summed and hashed it and
+        // scanned it per row; the new one clones a handle and binary-searches the prefix index.
+        let mut text = String::with_capacity(200_000 * 8);
+        for _ in 0..200_000 / 4 {
+            text.push_str("{\n  \"a\": 1,\n  \"b\": 2\n}\n");
+        }
+        let folded = Document::from_text_exact(Kind::Json, &text);
+        let mut folds = crate::fold::FoldState::default();
+        folds.fold_all(&folded);
+        let snapshot = folds.snapshot_for(&folded);
+        assert_eq!(folded.line_count(), 200_000);
+        let collapsed = snapshot.collapsed().clone();
+        let rows = folded.line_count() - snapshot.hidden();
+        let frames = 100;
+        let window = 60;
+
+        fn old_hidden(collapsed: &std::collections::BTreeMap<usize, usize>) -> usize {
+            collapsed
+                .iter()
+                .map(|(start, end)| end - start)
+                .sum::<usize>()
+        }
+        fn old_source_line(
+            index: usize,
+            collapsed: &std::collections::BTreeMap<usize, usize>,
+        ) -> usize {
+            let mut line = index;
+            for (start, end) in collapsed {
+                if line > *start {
+                    line += end - start;
+                } else {
+                    break;
+                }
+            }
+            line
+        }
+
+        let started = Instant::now();
+        let mut checksum = 0usize;
+        for frame in 0..frames {
+            let first = (frame * 977) % (rows - window);
+            let map = collapsed.clone();
+            checksum += old_hidden(&map);
+            checksum += map
+                .keys()
+                .fold(0u64, |hash, line| hash.wrapping_mul(31) ^ *line as u64)
+                as usize;
+            for row in 0..window {
+                let line = old_source_line(first + row, &map);
+                checksum += line + map.get(&line).copied().unwrap_or(0);
+            }
+        }
+        let before = started.elapsed();
+
+        let started = Instant::now();
+        for frame in 0..frames {
+            let first = (frame * 977) % (rows - window);
+            let view = folds.snapshot_for(&folded);
+            checksum += view.hidden() + view.version() as usize;
+            for row in 0..window {
+                let line = view.source_line(first + row);
+                checksum += line + view.get(line).unwrap_or(0);
+            }
+        }
+        let after = started.elapsed();
+        println!(
+            "fold all: {} blocks over {} rows; {frames} frames x {window} rows before \
+             {before:?} ({:?}/frame), after {after:?} ({:?}/frame), checksum {checksum}",
+            snapshot.len(),
+            rows,
+            before / frames as u32,
+            after / frames as u32
         );
 
         let giant = Document::from_text(

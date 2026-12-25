@@ -269,6 +269,8 @@ pub struct MetricsConfig {
     pub ai_composer_max_height: f32,
     /// Characters of a tool result the AI transcript shows.
     pub ai_tool_result_preview: f32,
+    /// How far one arrow key moves a resize grip.
+    pub resize_step: f32,
 }
 
 fn parse(value: &str, fallback: Color) -> Color {
@@ -384,6 +386,7 @@ impl ThemeConfig {
                 ai_message_gap: theme.metrics.ai_message_gap,
                 ai_composer_max_height: theme.metrics.ai_composer_max_height,
                 ai_tool_result_preview: theme.metrics.ai_tool_result_preview,
+                resize_step: theme.metrics.resize_step,
             },
         }
     }
@@ -490,6 +493,7 @@ impl ThemeConfig {
                 ai_message_gap: self.metrics.ai_message_gap,
                 ai_composer_max_height: self.metrics.ai_composer_max_height,
                 ai_tool_result_preview: self.metrics.ai_tool_result_preview,
+                resize_step: self.metrics.resize_step,
             },
         }
     }
@@ -1036,6 +1040,12 @@ impl ThemeConfig {
             "Characters of a tool result the AI transcript shows.",
             "ai_tool_result_preview",
             number(self.metrics.ai_tool_result_preview),
+        );
+        push_key(
+            &mut out,
+            "How far one arrow key moves a resize grip.",
+            "resize_step",
+            number(self.metrics.resize_step),
         );
         push_key(
             &mut out,

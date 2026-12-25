@@ -1,40 +1,55 @@
-//! Keyboard-first search controls for the active response body.
+//! Keyboard-first search controls for the body in focus, floating over it.
 
-use rune::{El, Key, KeyEvent, Tx, row, text, text_input};
+use rune::{Align, El, Key, KeyEvent, Side, Tx, icon, row, text, text_input};
 
 use crate::commands;
 use crate::effects;
 use crate::state::{Action, State};
-use crate::theme::request_editor as size;
+use crate::theme::find as size;
+
+use super::icons;
 
 pub fn view(s: &State) -> El {
     let t = &s.theme;
+    let target = s.find.source.label();
     let label = if s.find.results_query.as_deref() == Some(s.find.query.text.as_str()) {
         if s.find.hits.is_empty() {
             "No matches".to_string()
         } else {
-            format!("{} of {}", s.find.selected + 1, s.find.hits.len())
+            format!("{}/{}", s.find.selected + 1, s.find.hits.len())
         }
     } else {
-        "Enter to search".to_string()
+        "–".to_string()
     };
-    row()
+    let mut bar = row()
         .key("response-find")
-        .w_full()
-        .h(size::ROW_HEIGHT + t.spacing.x_small)
+        .w(size::BAR_WIDTH)
+        .h(size::HEIGHT)
         .gap(t.spacing.small)
-        .px(t.spacing.large)
+        .px(t.spacing.small)
         .center_y()
-        .fill(t.surface)
+        .radius(t.radii.medium)
+        .fill(t.surface_raised)
+        .border(t.metrics.hairline_border_width, t.border);
+    if let Some(target) = s.find.return_to.clone() {
+        bar = bar.focus_return(target);
+    }
+    let bar = bar
+        .child(icon(s.kit.glyph.search, size::ICON).color(t.text_muted))
         .child(
             text_input(&s.find.query, t.fonts.mono)
                 .color(t.text)
                 .caret(t.text, t.selection)
                 .key("response-find-input")
-                .label("Find in response")
+                .label(format!("Find in {target}"))
                 .single_line()
+                .h(size::INPUT_HEIGHT)
+                .px(t.spacing.small)
+                .radius(t.radii.small)
+                .fill(t.surface)
+                .border(t.metrics.hairline_border_width, t.border)
                 .grow(1.0)
-                .placeholder("Find in response", t.text_faint)
+                .placeholder(format!("Find in {target}"), t.text_faint)
                 .on_edit(|s: &mut State| &mut s.find.query)
                 .on_input_key(
                     |s: &mut State, event: &KeyEvent, tx: &mut Tx| match event.key {
@@ -56,8 +71,10 @@ pub fn view(s: &State) -> El {
                 ),
         )
         .child(
-            text(label)
+            text(label.clone())
                 .key("response-find-count")
+                .role("status")
+                .label(label)
                 .font(t.fonts.small)
                 .color(t.text_muted),
         )
@@ -65,30 +82,47 @@ pub fn view(s: &State) -> El {
             s,
             "response-find-previous",
             "Previous match",
-            "↑",
+            &icons::ARROW_UP,
+            "⇧↵",
             Action::FindPrevious,
         ))
         .child(button(
             s,
             "response-find-next",
             "Next match",
-            "↓",
+            &icons::ARROW_DOWN,
+            "↵",
             Action::FindNext,
         ))
         .child(button(
             s,
             "response-find-close",
             "Close find",
-            "×",
+            &icons::CLOSE,
+            "esc",
             Action::FindClose,
-        ))
+        ));
+    row()
+        .w(size::BAR_WIDTH + t.spacing.small)
+        .pr(t.spacing.small)
+        .anchored(
+            match s.find.source {
+                crate::state::FindSource::Request => "request-tabs",
+                crate::state::FindSource::Response => "tabs",
+            },
+            Side::Bottom,
+            Align::End,
+            t.spacing.x_small,
+        )
+        .child(bar)
 }
 
 fn button(
     s: &State,
     key: &'static str,
     label: &'static str,
-    glyph: &'static str,
+    glyph: &'static rune::Icon,
+    hint: &'static str,
     action: Action,
 ) -> El {
     let t = &s.theme;
@@ -96,7 +130,8 @@ fn button(
         .key(key)
         .role("button")
         .label(label)
-        .size(size::ICON_BUTTON, size::ICON_BUTTON)
+        .help(format!("{label} ({hint})"))
+        .size(size::BUTTON, size::BUTTON)
         .center()
         .radius(t.radii.small)
         .hover(t.hover)
@@ -106,6 +141,6 @@ fn button(
             t.metrics.focus_ring_gap,
             t.focus_ring,
         )
-        .child(text(glyph).font(t.fonts.ui_medium).color(t.text_muted))
+        .child(icon(glyph, size::ICON).color(t.text_muted))
         .on_press_tx(move |s, tx| effects::dispatch(s, action.clone(), tx))
 }
