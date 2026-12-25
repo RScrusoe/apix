@@ -23,7 +23,7 @@ make reopen   # close the running app, rebuild, relaunch
 make open     # launch the last build without rebuilding
 ```
 
-The bundle is written to `.build/apix.app`.
+The bundle is written to `.build/apix.app`. `make package` builds the release zip without launching the app.
 
 ## Test
 

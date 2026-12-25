@@ -38,7 +38,9 @@ close_previous() {
 rebuild() {
     cd "$project_root"
     sh "$project_root/scripts/prepare-rune.sh"
-    cargo build --release -p apix
+    # Release binaries are published, so keep local paths out of panic messages.
+    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$project_root=/src" \
+        cargo build --locked --release -p apix
 
     mkdir -p "$contents/MacOS"
     cp "$binary" "$app_executable"
@@ -73,6 +75,7 @@ rebuild() {
 </plist>
 PLIST
     chmod 755 "$app_executable"
+    codesign --force --sign - "$app_bundle" >/dev/null 2>&1
 }
 
 case "$mode" in
@@ -84,8 +87,12 @@ case "$mode" in
         rebuild
         open_existing
         ;;
+    package)
+        rebuild
+        ditto -c -k --keepParent "$app_bundle" "$project_root/.build/apix-macos-arm64.zip"
+        ;;
     *)
-        echo "Usage: $0 [open|reopen]" >&2
+        echo "Usage: $0 [open|reopen|package]" >&2
         exit 2
         ;;
 esac
